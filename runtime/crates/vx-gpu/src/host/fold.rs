@@ -64,11 +64,15 @@ pub(crate) fn queue_prelude<T>(work: &mut Vec<PreludeWork<T>>, sync: bool, mut f
     }
 }
 
-/// A folded list's barrier calls join `work`, in order; a full global
-/// barrier right behind another full one is dropped.
+/// A folded list's barrier calls join `work`, in order; empty batches are
+/// discarded without breaking adjacency tracking, and a full global barrier
+/// right behind another full one is dropped.
 pub(crate) fn queue_prelude_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
     let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
+        if batch.is_empty() {
+            return false;
+        }
         let full = batch.full();
         !(std::mem::replace(&mut previous_full, full) && full)
     };
@@ -583,6 +587,83 @@ mod tests {
         ];
         // The second wait is behind fills: kept.
         assert_eq!(model(&runs, true).0, vec![ours(&["sync", "fill 1", "fill 2", "sync", "fill 3"]), Sent::Title(2)]);
+    }
+
+    #[test]
+    fn queue_prelude_barriers_drops_empty_batches_without_breaking_full_dedup() {
+        use PreludeWork::{Sync, TitleBarriers};
+
+        let full = || Batch::new(&[FULL], &[]);
+        let empty = Batch::default;
+
+        // Only empty batches must leave the prelude empty (no no-op prelude list).
+        let mut prelude: Vec<PreludeWork<u32>> = Vec::new();
+        queue_prelude_barriers(&mut prelude, vec![empty(), empty()]);
+        assert!(prelude.is_empty());
+
+        // Empty batch between two FULL barriers must not defeat duplicate-FULL elision.
+        queue_prelude_barriers(&mut prelude, vec![full(), empty(), full()]);
+        assert!(matches!(prelude.as_slice(), [TitleBarriers(b)] if b.len() == 1 && b[0].full()));
+        assert!(ends_in_full_wait(&prelude));
+
+        // A Sync behind [full, empty] is still redundant.
+        queue_prelude(&mut prelude, true, vec![]);
+        assert!(matches!(prelude.as_slice(), [TitleBarriers(b)] if b.len() == 1 && b[0].full()));
+
+        // A leading empty batch behind Sync must not let a trailing FULL survive.
+        let mut synced: Vec<PreludeWork<u32>> = Vec::new();
+        queue_prelude(&mut synced, true, vec![]);
+        queue_prelude_barriers(&mut synced, vec![empty(), full()]);
+        assert!(matches!(synced.as_slice(), [Sync]));
+    }
+
+    #[test]
+    fn writes_only_elision_collapses_consecutive_write_marks_and_preserves_barrier_folding() {
+        let barrier = |name| Run {
+            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            barriers: vec![name],
+            ..Run::default()
+        };
+        let writes_only = |write_mark| Run {
+            facts: RunFacts { elide: true, write_mark, ..RunFacts::default() },
+            ..Run::default()
+        };
+
+        // Consecutive write marks with a GPU-empty writes-only run in between produce
+        // identical group ends so `plan_group_actions` reuses the previous fence mark.
+        let runs = [
+            Run { facts: RunFacts { write_mark: true, ..RunFacts::default() }, ..Run::default() },
+            writes_only(true),
+            Run::default(),
+        ];
+        let (sent, ends) = model(&runs, true);
+        assert_eq!(sent, vec![Sent::Title(0), Sent::Title(2)]);
+        assert_eq!(ends, vec![1, 1]);
+        assert_eq!(
+            plan_group_actions(&ends, true).collect::<Vec<_>>(),
+            vec![GroupAction::ExecuteAndSignal(0, 1), GroupAction::ReusePreviousMark]
+        );
+
+        // A writes-only run without a write mark lets adjacent barrier-only runs fold.
+        let across_unmarked = [barrier("a"), writes_only(false), barrier("b")];
+        assert_eq!(model(&across_unmarked, true), (vec![ours(&["a", "b"])], vec![]));
+
+        // A writes-only run with a write mark stops folding so barriers never cross the mark.
+        let across_marked = [barrier("a"), writes_only(true), barrier("b")];
+        assert_eq!(model(&across_marked, true), (vec![Sent::Title(0), Sent::Title(2)], vec![1]));
+
+        // A barrier-only run that ends a fence group folds into preceding barrier work
+        // and flushes right before the group end.
+        let marked_barrier = [
+            barrier("a"),
+            Run {
+                facts: RunFacts { barriers_only: true, write_mark: true, ..RunFacts::default() },
+                barriers: vec!["b"],
+                ..Run::default()
+            },
+            Run::default(),
+        ];
+        assert_eq!(model(&marked_barrier, true), (vec![ours(&["a", "b"]), Sent::Title(2)], vec![1]));
     }
 
     #[test]

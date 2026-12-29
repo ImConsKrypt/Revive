@@ -112,3 +112,35 @@ html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opaci
 .page-warmup .copy-bar i { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--accent-muted), var(--accent)); transition: width 0.35s var(--ease); }
 .page-warmup .copy-bar.indet i { animation: wu-sweep 1.4s ease-in-out infinite; background: rgba(var(--ink-rgb), 0.22); }
 .page-warmup .copy-bar span { position: relative; z-index: 1; display: block; padding: 0 10px; font: 12px/20px var(--font-mono); color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* AOT DXC Shader Pack card. */
+.page-warmup .pack-head { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.page-warmup .pack-head .grow { flex: 1 1 236px; min-width: 0; overflow-wrap: anywhere; }
+.page-warmup .pack-head .hstack { max-width: 100%; }
+.page-warmup .pack-head .icon-tile.ok { color: var(--status-ok); background: var(--status-ok-surface); border-color: var(--status-ok-border); }
+.page-warmup .pack-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 18px; }
+.page-warmup .pack-title.ok { color: var(--status-ok); }
+.page-warmup .pack-title.warn { color: var(--status-warn); }
+.page-warmup .pack-title.err { color: var(--accent-hover); }
+.page-warmup .pack-desc { margin: 12px 0 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary); }
+.page-warmup .pack-hint { display: flex; align-items: flex-start; gap: 7px; margin-top: 10px; font-size: 12.5px; color: var(--text-secondary); }
+.page-warmup .pack-hint svg { flex: none; margin-top: 2px; color: var(--text-muted); }
+.page-warmup .pack-hint.warn svg { color: var(--status-warn); }
+.page-warmup .pack-bar { position: relative; height: 7px; margin-top: 14px; border-radius: 4px; overflow: hidden; background: rgba(var(--ink-rgb), 0.1); }
+.page-warmup .pack-bar i { position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent-muted), var(--accent-hover)); transform-origin: left; transition: transform 0.25s linear; }
+.page-warmup .pack-bar.indet i { width: 38%; animation: wu-pingpong 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate; }
+.page-warmup.wu-still .pack-bar.indet i { animation-play-state: paused; }
+html.reduce .page-warmup .pack-bar i { transition: none; }
+html.reduce .page-warmup .pack-bar.indet i { animation: none; width: 100%; opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) {
+  .page-warmup .pack-bar i { transition: none; }
+  .page-warmup .pack-bar.indet i { animation: none; width: 100%; opacity: 0.55; }
+}
+.page-warmup .pack-count { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.page-warmup .pack-count > :first-child { margin-right: auto; }
+.page-warmup .pack-count b { color: var(--text-primary); min-width: 4ch; text-align: right; }
+.page-warmup .pack-time { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.page-warmup .pack-results { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--border-subtle); font-size: 13px; }
+.page-warmup .pack-results > div { display: flex; align-items: baseline; gap: 7px; }
+.page-warmup .pack-results dt { color: var(--text-secondary); }
+.page-warmup .pack-results dd { margin: 0; font: 600 14px/1.3 var(--font-semi); font-variant-numeric: tabular-nums; }

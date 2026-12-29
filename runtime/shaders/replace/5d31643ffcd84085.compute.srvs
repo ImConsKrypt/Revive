@@ -1,0 +1,6 @@
+# 5d31643ffcd84085: Root ByteAddressBuffer SRVs in space1 (t_reg table_root_slot entry max_bytes) - 8 root DWORDs
+shift 6
+128 0 9 1780
+129 0 8 2012
+130 0 6 16
+131 1 2 76

@@ -1,0 +1,5 @@
+# Root SRVs in space1: t_reg table_root_slot entry max_bytes
+shift 10
+128 0 55 1524
+129 1 1 36
+130 1 5 76

@@ -184,6 +184,10 @@ samplers from the console's sampler words. One the translation uses for comparis
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
+- **Killed lanes (pixel).** The translation has them leave at the kill or go on, by host and program
+  (`vx_shader::emit::kills_leave_at_kill`), and the wrong one can lose an AMD device or a live lane's
+  gradients. A replacement written for one of the two is named with it in `KILLS` (`shader_replace.rs`), and
+  is left out on a host whose translation does the other.
 
 ## Ray tracing
 

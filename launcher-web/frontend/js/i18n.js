@@ -40,6 +40,7 @@ export function t(text, vars = {}) {
 // Texts the backend builds around a value: the table's key has {0} for it (itself translated).
 const BUILT = [
   [/^(\d+) pipelines prepared\.$/, '{0} pipelines prepared.'],
+  [/^(\d+) shaders packed\.$/, '{0} shaders packed.'],
   [/^(\d+) fps cap$/, '{0} fps cap'],
   [/^frame generation (.+)$/, 'frame generation {0}'],
   [/^(.+) \(auto\)$/, '{0} (auto)'],

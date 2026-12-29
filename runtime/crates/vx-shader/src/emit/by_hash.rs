@@ -510,6 +510,13 @@ impl OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
+/// Whether `hash` has an explicit per-shader `OptProfile` pin in
+/// `by_hash/profiles.rs` (including `NoHoist*`, `*Remat*`, and `Standard`
+/// hot-loop register-pressure guards).
+pub(crate) fn is_no_hoist_pinned(hash: u64) -> bool {
+    PROFILES.iter().any(|&(h, _)| h == hash)
+}
+
 struct EnvProfiles {
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,

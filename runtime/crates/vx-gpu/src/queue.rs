@@ -267,6 +267,144 @@ fn stands_at_value(stands: bool) {
     }
 }
 
+/// Outcome of checking whether a queue must emit a D3D12
+/// `ID3D12CommandQueue::Wait(fence, value)` on a monotonic fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitDecision {
+    /// Target value is `0` (initial fence state) — no GPU wait needed.
+    Zero,
+    /// This queue already waited on (or observed completion of) `>= value` on
+    /// this monotonic fence — skip both `GetCompletedValue()` and `Queue::Wait`.
+    AlreadyWaited,
+    /// The fence has already completed `>= value` on the GPU — skip `Queue::Wait`.
+    AlreadyCompleted { completed: u64 },
+    /// Caller must issue `ID3D12CommandQueue::Wait(fence, value)` and then
+    /// advance its watermark to `value`.
+    IssueWait,
+}
+
+/// Decides whether a D3D12 `ID3D12CommandQueue::Wait(fence, value)` is needed
+/// on a guaranteed-monotonic internal host fence (`fences[GRAPHICS]`,
+/// `fences[COMPUTE]`, `copy_fence`, `tiles_fence`, etc.).
+///
+/// When `elide` is true and `completed() >= value` (ignoring the D3D12
+/// device-removed sentinel `u64::MAX`), advances `*watermark` to
+/// `(*watermark).max(done)` so subsequent waits for any value `<= done` skip
+/// both `GetCompletedValue()` and `Queue::Wait`.
+pub(crate) fn plan_monotonic_wait(
+    elide: bool,
+    watermark: &mut u64,
+    value: u64,
+    completed: impl FnOnce() -> u64,
+) -> WaitDecision {
+    if value == 0 {
+        return WaitDecision::Zero;
+    }
+    if value <= *watermark {
+        return WaitDecision::AlreadyWaited;
+    }
+    let done = completed();
+    if done >= value {
+        if elide && done != u64::MAX {
+            *watermark = (*watermark).max(done);
+        }
+        return WaitDecision::AlreadyCompleted { completed: done };
+    }
+    WaitDecision::IssueWait
+}
+
+/// Returns true when a wait on a monotonic fence at `value` can be elided
+/// without a persistent per-fence watermark (value is `0`, or `elide` is on
+/// and `completed() >= value`).
+pub(crate) fn should_elide_completed_wait(
+    elide: bool,
+    value: u64,
+    completed: impl FnOnce() -> u64,
+) -> bool {
+    if value == 0 {
+        return true;
+    }
+    elide && completed() >= value
+}
+
+/// Per-fence wait watermark tracker that safely handles non-monotonic fence
+/// rewinds (`Signal(val < last_signalled)`): any rewind resets every queue's
+/// cached watermark for that fence back to `0` so no post-rewind wait can ever
+/// be falsely elided.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RewindSafeFenceTrack<const N: usize> {
+    last_signalled: u64,
+    waited: [u64; N],
+}
+
+#[cfg(test)]
+impl<const N: usize> RewindSafeFenceTrack<N> {
+    const fn new(initial: u64) -> Self {
+        Self {
+            last_signalled: initial,
+            waited: [0; N],
+        }
+    }
+
+    /// Records a signal to `value`. If `value < last_signalled`, invalidates
+    /// every queue's tracked watermark and returns `true`.
+    fn on_signal(&mut self, value: u64) -> bool {
+        let rewound = value < self.last_signalled;
+        if rewound {
+            self.waited = [0; N];
+        }
+        self.last_signalled = value;
+        rewound
+    }
+
+    fn plan_wait(
+        &mut self,
+        queue: usize,
+        elide: bool,
+        value: u64,
+        completed: impl FnOnce() -> u64,
+    ) -> WaitDecision {
+        plan_monotonic_wait(elide, &mut self.waited[queue], value, completed)
+    }
+
+    fn commit_wait(&mut self, queue: usize, value: u64) {
+        self.waited[queue] = self.waited[queue].max(value);
+    }
+}
+
+/// Pure gap check for coalescing two `Held::Run` parts on host queue `hq`:
+/// given `after` of the current run, `other_ready` (highest `other_hq` fence
+/// already free on `hq` without adding a wait or `bracketed` stall), and the
+/// next run's `next_after`, verifies that `next_after[other_hq]` and every
+/// intervening wait in `gap` are already satisfied within `free_other`.
+/// Returns the updated `after` watermark pair on merge, or `None` to stop.
+fn plan_coalesce_gap(
+    hq: usize,
+    after: [u64; 2],
+    other_ready: u64,
+    next_after: [u64; 2],
+    gap: impl IntoIterator<Item = Option<[u64; 2]>>,
+) -> Option<[u64; 2]> {
+    let other_hq = 1 - hq;
+    let free_other = after[other_hq].max(other_ready);
+    if next_after[other_hq] > free_other {
+        return None;
+    }
+    let mut extra_after = after;
+    for met in gap {
+        let met_after = met?;
+        if met_after[other_hq] > free_other {
+            return None;
+        }
+        extra_after[hq] = extra_after[hq].max(met_after[hq]);
+        extra_after[other_hq] = extra_after[other_hq].max(met_after[other_hq]);
+    }
+    extra_after[hq] = extra_after[hq].max(next_after[hq]);
+    extra_after[other_hq] = extra_after[other_hq].max(next_after[other_hq]);
+    Some(extra_after)
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -784,53 +922,70 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         #[cfg(feature = "diagnostics")]
                         let _released = crate::heapfeed::Released::part();
                         // Coalesce immediately following `Held::Run` parts separated only by
-                        // already-met `Held::Value` waits that require no stricter cross-queue
-                        // wait than `after[other_hq]`, eliminating redundant `Host::submit`,
-                        // `card_before`, `copyback`, and `ExecuteCommandLists` boundaries.
+                        // already-met `Held::Value` (and, with
+                        // `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS`, already-met `Held::Wait`)
+                        // waits that require no stricter cross-queue wait than
+                        // `after[other_hq].max(other_ready)`, eliminating redundant
+                        // `Host::submit`, `card_before`, `copyback`, and
+                        // `ExecuteCommandLists` boundaries without weakening ordering or
+                        // delaying async-compute overlap.
                         if crate::host::late() {
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
                             let hq = crate::queues::for_kind(kind);
-                            let other_hq = 1 - hq;
+                            let elide = crate::submitcpu::elide_redundant_queue_waits();
+                            let other_ready = if elide {
+                                crate::host::host().map_or(0, |host| host.other_queue_coalesce_floor(hq))
+                            } else {
+                                0
+                            };
                             loop {
-                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                                let Some(Held::Run(_, _, next_after)) = held.get(waits) else {
+                                let waits = held
+                                    .iter()
+                                    .take_while(|h| {
+                                        matches!(h, Held::Value(_))
+                                            || (elide && matches!(h, Held::Wait(..)))
+                                    })
+                                    .count();
+                                let Some(next_after) = (match held.get(waits) {
+                                    Some(Held::Run(_, next_order, _))
+                                        if elide && order.len() + next_order.len() > 64 =>
+                                    {
+                                        None
+                                    }
+                                    Some(Held::Run(_, _, a)) => Some(*a),
+                                    _ => None,
+                                }) else {
                                     break;
                                 };
-                                if next_after[other_hq] > after[other_hq] {
-                                    break;
-                                }
-                                let mut extra_after = after;
-                                let mut can_merge = true;
-                                for h in &held[..waits] {
-                                    if let Held::Value(w) = h {
-                                        match value_met(w) {
-                                            Some(met_after) if met_after[other_hq] <= extra_after[other_hq] => {
-                                                extra_after[hq] = extra_after[hq].max(met_after[hq]);
-                                            }
-                                            _ => {
-                                                can_merge = false;
-                                                break;
-                                            }
+                                let Some(merged_after) = plan_coalesce_gap(
+                                    hq,
+                                    after,
+                                    other_ready,
+                                    next_after,
+                                    held[..waits].iter().map(|h| match h {
+                                        Held::Value(w) => value_met(w),
+                                        Held::Wait(fence, value) => {
+                                            (crate::fence::value(fence.as_this()) >= *value).then_some([0; 2])
                                         }
-                                    }
-                                }
-                                if !can_merge {
+                                        _ => None,
+                                    }),
+                                ) else {
                                     break;
-                                }
+                                };
                                 #[cfg(feature = "diagnostics")]
                                 if waits > 0 {
                                     crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                                 }
+                                if elide {
+                                    crate::submitcpu::runs_coalesced();
+                                }
                                 held.drain(..waits);
-                                if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                if let Held::Run(next_lists, next_order, _) = held.remove(0) {
                                     let base = lists.len();
                                     lists.extend(next_lists);
                                     order.extend(next_order.into_iter().map(|i| base + i));
-                                    for (a, b) in extra_after.iter_mut().zip(next_after) {
-                                        *a = (*a).max(b);
-                                    }
-                                    after = extra_after;
+                                    after = merged_after;
                                 }
                             }
                         }
@@ -2395,6 +2550,247 @@ mod tests {
         assert_eq!(crate::fence::value(progress), 20);
         assert!(!lock(&WAITING).contains(&(q as usize)));
 
+        release_com(q);
+        release_com(gate1);
+        release_com(gate2);
+        release_com(progress);
+    }
+
+    #[test]
+    fn monotonic_wait_elides_zero_watermark_and_completed_values() {
+        let mut watermark = 0u64;
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 0, || panic!("zero never queries")),
+            WaitDecision::Zero
+        );
+        assert_eq!(watermark, 0);
+
+        // Incomplete fence requires an actual Queue::Wait.
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 5, || 2),
+            WaitDecision::IssueWait
+        );
+        watermark = watermark.max(5);
+
+        // Repeat waits at or below watermark skip both GetCompletedValue() and Queue::Wait.
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 5, || panic!("watermark hit must not query")),
+            WaitDecision::AlreadyWaited
+        );
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 3, || panic!("watermark hit must not query")),
+            WaitDecision::AlreadyWaited
+        );
+
+        // Already-completed fence advances watermark to completed when elide is ON.
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 8, || 12),
+            WaitDecision::AlreadyCompleted { completed: 12 }
+        );
+        assert_eq!(watermark, 12);
+
+        // Subsequent waits up to 12 now hit the watermark with zero fence queries.
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 10, || panic!("advanced watermark must not query")),
+            WaitDecision::AlreadyWaited
+        );
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 12, || panic!("advanced watermark must not query")),
+            WaitDecision::AlreadyWaited
+        );
+
+        // Wait above 12 queries again and issues a GPU wait when still incomplete.
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 13, || 12),
+            WaitDecision::IssueWait
+        );
+
+        // With kill switch OFF (`elide = false`), AlreadyCompleted does not advance watermark.
+        let mut legacy = 5u64;
+        assert_eq!(
+            plan_monotonic_wait(false, &mut legacy, 8, || 12),
+            WaitDecision::AlreadyCompleted { completed: 12 }
+        );
+        assert_eq!(legacy, 5);
+        let mut queried = 0usize;
+        assert_eq!(
+            plan_monotonic_wait(false, &mut legacy, 10, || {
+                queried += 1;
+                12
+            }),
+            WaitDecision::AlreadyCompleted { completed: 12 }
+        );
+        assert_eq!(queried, 1);
+    }
+
+    #[test]
+    fn monotonic_wait_never_poisons_watermark_on_device_removed_u64_max() {
+        let mut watermark = 4u64;
+        assert_eq!(
+            plan_monotonic_wait(true, &mut watermark, 9, || u64::MAX),
+            WaitDecision::AlreadyCompleted { completed: u64::MAX }
+        );
+        assert_eq!(watermark, 4);
+    }
+
+    #[test]
+    fn should_elide_completed_wait_respects_kill_switch_and_zero() {
+        assert!(should_elide_completed_wait(false, 0, || panic!("zero never queries")));
+        assert!(should_elide_completed_wait(true, 0, || panic!("zero never queries")));
+        assert!(!should_elide_completed_wait(false, 4, || panic!("disabled must not query")));
+        assert!(!should_elide_completed_wait(true, 4, || 3));
+        assert!(should_elide_completed_wait(true, 4, || 4));
+        assert!(should_elide_completed_wait(true, 4, || 9));
+    }
+
+    #[test]
+    fn non_monotonic_title_fence_rewind_invalidates_all_queue_watermarks() {
+        let mut track = RewindSafeFenceTrack::<3>::new(0);
+        assert!(!track.on_signal(10));
+
+        // Direct (0), Compute (1), and Copy (2) queues establish watermarks.
+        assert_eq!(
+            track.plan_wait(0, true, 10, || 10),
+            WaitDecision::AlreadyCompleted { completed: 10 }
+        );
+        assert_eq!(
+            track.plan_wait(1, true, 8, || 10),
+            WaitDecision::AlreadyCompleted { completed: 10 }
+        );
+        assert_eq!(track.plan_wait(2, true, 10, || 6), WaitDecision::IssueWait);
+        track.commit_wait(2, 10);
+
+        // Before any rewind, repeat waits <= 10 hit the watermark on every queue.
+        for q in 0..3 {
+            assert_eq!(
+                track.plan_wait(q, true, 8, || panic!("watermark should satisfy before rewind")),
+                WaitDecision::AlreadyWaited
+            );
+        }
+
+        // Non-monotonic title Signal(2) rewinds the fence and resets EVERY queue watermark.
+        assert!(track.on_signal(2));
+        assert_eq!(track.plan_wait(0, true, 5, || 2), WaitDecision::IssueWait);
+        assert_eq!(track.plan_wait(1, true, 5, || 2), WaitDecision::IssueWait);
+        assert_eq!(
+            track.plan_wait(2, true, 2, || 2),
+            WaitDecision::AlreadyCompleted { completed: 2 }
+        );
+        assert_eq!(track.plan_wait(2, true, 3, || 2), WaitDecision::IssueWait);
+
+        // Subsequent monotonic advance does not invalidate watermarks.
+        assert!(!track.on_signal(5));
+        assert_eq!(
+            track.plan_wait(2, true, 2, || panic!("watermark 2 must survive monotonic signal")),
+            WaitDecision::AlreadyWaited
+        );
+        assert_eq!(
+            track.plan_wait(0, true, 5, || 5),
+            WaitDecision::AlreadyCompleted { completed: 5 }
+        );
+    }
+
+    #[test]
+    fn held_run_coalescing_respects_cross_queue_waits_and_rewound_title_fences() {
+        let compute = crate::queues::COMPUTE;
+        let graphics = crate::queues::GRAPHICS;
+
+        // Same-queue wait merges and takes elementwise max.
+        assert_eq!(
+            plan_coalesce_gap(compute, [3, 4], 0, [2, 9], [Some([1, 7])]),
+            Some([3, 9])
+        );
+
+        // Stricter cross-queue wait without `other_ready` refuses to merge
+        // (preserves async-compute overlap for the earlier run).
+        assert_eq!(
+            plan_coalesce_gap(compute, [0, 0], 0, [0, 0], [Some([10, 0])]),
+            None
+        );
+        assert_eq!(
+            plan_coalesce_gap(compute, [0, 0], 0, [10, 0], []),
+            None
+        );
+
+        // When `other_ready` covers the cross-queue fence (already ordered or
+        // other queue idle), coalescing succeeds with zero extra GPU wait.
+        assert_eq!(
+            plan_coalesce_gap(compute, [0, 2], 10, [8, 5], [Some([10, 4]), Some([0, 0])]),
+            Some([10, 5])
+        );
+
+        // Cross-queue wait strictly above `other_ready` still refuses to merge.
+        assert_eq!(
+            plan_coalesce_gap(compute, [0, 2], 10, [0, 5], [Some([11, 4])]),
+            None
+        );
+
+        // Any unmet wait (None, e.g. a rewound title fence or unmet value wait) blocks merge.
+        assert_eq!(
+            plan_coalesce_gap(graphics, [0, 5], 10, [0, 0], [Some([0, 0]), None]),
+            None
+        );
+    }
+
+    #[test]
+    fn held_fence_wait_blocks_drain_after_non_monotonic_rewind() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj);
+        };
+
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        let gate1 = make_fence(0);
+        // gate2 starts ABOVE the waited value (10 >= 5), then rewinds to 2 before drain.
+        let gate2 = make_fence(10);
+        let progress = make_fence(0);
+
+        assert_eq!(wait(q, gate1, 5), S_OK);
+        assert_eq!(signal(q, progress, 1), S_OK);
+        assert_eq!(wait(q, gate2, 5), S_OK);
+        assert_eq!(signal(q, progress, 2), S_OK);
+
+        // Rewind gate2 below 5 while queued behind gate1.
+        crate::fence::set(gate2, 2);
+
+        {
+            let _guard = releasing(Releaser::Fence);
+            crate::fence::set(gate1, 5);
+            drain_held_with(false, |_, _| {});
+            // gate1 drained progress=1, then stopped at rewound gate2 (2 < 5).
+            assert_eq!(crate::fence::value(progress), 1);
+
+            crate::fence::set(gate2, 5);
+            drain_held_with(false, |_, _| {});
+            assert_eq!(crate::fence::value(progress), 2);
+        }
+
+        assert!(!lock(&WAITING).contains(&(q as usize)));
         release_com(q);
         release_com(gate1);
         release_com(gate2);

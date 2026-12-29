@@ -1743,9 +1743,13 @@ impl Module {
             return;
         }
         let tree = self.dominator_tree();
-        let uniform_ints = self.wave_uniform_int_scalars();
-        let (cross_idx, words, _, live_out, mut peaks, peak) =
-            self.compute_liveness_info_for(&tree, uniform_ints.as_deref());
+        let mut uniform_ints = self.wave_uniform_int_scalars();
+        let mut live = self.compute_liveness_info_for(&tree, uniform_ints.as_deref());
+        // First, on the blocks as they are: what follows only reorders inside a block.
+        if remat && cross_block_remat_opt() {
+            self.remat_across_bottlenecks(&tree, &mut uniform_ints, &mut live);
+        }
+        let (cross_idx, words, _, live_out, mut peaks, peak) = live;
         if remat && self.splits_at_reads(peak) {
             let effects = self.effects();
             let index_kinds = self.heap_index_kinds();
@@ -2276,6 +2280,1002 @@ impl Module {
     }
 }
 
+/// Fewest live values of the whole program that make
+/// [`Module::remat_across_bottlenecks`] run: programs below it are left exactly as they
+/// are, with not one instruction more.
+const REMAT_PEAK: usize = 92;
+/// The same for a program the console compiled to [`REMAT_NATIVE_VGPRS`] registers or
+/// more.
+const REMAT_PEAK_NATIVE: usize = 84;
+const REMAT_NATIVE_VGPRS: u32 = 80;
+/// A further round is not worth its instructions once the program holds fewer.
+const REMAT_ENOUGH: usize = 64;
+/// A block is a bottleneck when it holds at most this many values fewer than the
+/// fullest block of the program.
+const REMAT_HOT_MARGIN: usize = 16;
+/// The most bottlenecks one round looks at, fullest first.
+const REMAT_HOT_BLOCKS: usize = 32;
+/// The most instructions computed again for one value at one place.
+const REMAT_TREE_OPS: usize = 4;
+/// The most places one value is computed again at.
+const REMAT_MAX_SITES: usize = 3;
+const REMAT_ROUNDS: usize = 3;
+/// The most reachability sets one round builds (one per bottleneck and defining block).
+const REMAT_REACH_SETS: usize = 512;
+
+/// The `dx.op` families that read their operands of the lane they run in alone (the
+/// `unary` ones too, but for the derivatives).
+const OWN_LANE_OPS: &[&str] = &[
+    "unaryBits",
+    "binary",
+    "tertiary",
+    "legacyF16ToF32",
+    "legacyF32ToF16",
+    "makeDouble",
+    "splitDouble",
+    "createHandleFromBinding",
+    "createHandleFromHeap",
+    "annotateHandle",
+    "cbufferLoadLegacy",
+    "rawBufferLoad",
+    "rawBufferStore",
+    "bufferLoad",
+    "bufferStore",
+    "textureLoad",
+    "textureStore",
+    "textureGather",
+    "sampleLevel",
+    "sampleGrad",
+    "sampleCmpLevelZero",
+    "getDimensions",
+    "storeOutput",
+    "storeVertexOutput",
+    "storePrimitiveOutput",
+    "setMeshOutputCounts",
+    "emitIndices",
+    "discard",
+    "atomicBinOp",
+    "atomicCompareExchange",
+];
+
+/// What [`Module::compute_liveness_info_for`] returns: each cross-block value's bit,
+/// the words of a block's bit set, the sets live into and out of each block, each
+/// block's fullest point and the fullest of the program.
+type Liveness = (Vec<u32>, usize, Vec<u64>, Vec<u64>, Vec<usize>, usize);
+
+/// `VICTORYX_CROSS_BLOCK_REMAT` (on unless set to `0`, `off`, `false` or `no`):
+/// [`Module::remat_across_bottlenecks`].
+fn cross_block_remat_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CROSS_BLOCK_REMAT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vx_core::switch::on_unless_off("VICTORYX_CROSS_BLOCK_REMAT"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch as the tests of this thread take it (`None`: as the process says).
+    pub(crate) static TEST_CROSS_BLOCK_REMAT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// What the pass did on this thread since the last reset.
+    pub(crate) static REMAT_STATS: std::cell::Cell<RematStats> =
+        const { std::cell::Cell::new(RematStats::ZERO) };
+    /// Makes every round fail its measurement, to test that it is undone.
+    pub(crate) static TEST_REMAT_UNDO: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The copies of the rounds kept on this thread: original, copy and the copy's block.
+    pub(crate) static REMAT_COPIES: std::cell::RefCell<Vec<(u32, u32, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Counters of [`Module::remat_across_bottlenecks`] for the tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RematStats {
+    /// Programs over the threshold.
+    pub(crate) programs: usize,
+    /// The fullest block of the last such program before and after.
+    pub(crate) peak_before: usize,
+    pub(crate) peak_after: usize,
+    /// Values no longer held across a bottleneck, instructions added for them and
+    /// instructions removed.
+    pub(crate) moved: usize,
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
+    /// Rounds kept and rounds undone.
+    pub(crate) kept: usize,
+    pub(crate) undone: usize,
+}
+
+#[cfg(test)]
+impl RematStats {
+    pub(crate) const ZERO: Self = Self {
+        programs: 0,
+        peak_before: 0,
+        peak_after: 0,
+        moved: 0,
+        added: 0,
+        removed: 0,
+        kept: 0,
+        undone: 0,
+    };
+}
+
+#[cfg(test)]
+fn remat_note(f: impl FnOnce(&mut RematStats)) {
+    REMAT_STATS.with(|s| {
+        let mut now = s.get();
+        f(&mut now);
+        s.set(now);
+    });
+}
+
+/// The counters and the number of copies noted, as they stand.
+#[cfg(test)]
+fn remat_mark() -> (RematStats, usize) {
+    (REMAT_STATS.get(), REMAT_COPIES.with(|c| c.borrow().len()))
+}
+
+/// Takes the counters back to `mark` for `rounds` rounds that stood and were undone.
+#[cfg(test)]
+fn remat_rewind((stats, copies): (RematStats, usize), rounds: usize) {
+    let undone = REMAT_STATS.get().undone + rounds;
+    REMAT_STATS.set(RematStats { undone, ..stats });
+    REMAT_COPIES.with(|c| c.borrow_mut().truncate(copies));
+}
+
+/// Dominance in constant time: each block's span in a walk of the dominator tree.
+struct DomSpans {
+    enter: Vec<u32>,
+    last: Vec<u32>,
+}
+
+impl DomSpans {
+    fn of(tree: &Tree) -> Self {
+        let n = tree.number.len();
+        let (mut enter, mut last) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+        if n == 0 {
+            return Self { enter, last };
+        }
+        let mut clock = 0u32;
+        let mut stack = vec![(0usize, 0usize)];
+        enter[0] = 0;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match tree.children[b].get(k) {
+                Some(&c) => {
+                    clock += 1;
+                    enter[c] = clock;
+                    stack.push((c, 0));
+                }
+                None => {
+                    last[b] = clock;
+                    stack.pop();
+                }
+            }
+        }
+        Self { enter, last }
+    }
+
+    /// Whether `a` dominates `b` (never, of a block the entry does not reach).
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.enter[a] <= self.enter[b] && self.enter[b] <= self.last[a]
+    }
+}
+
+/// The natural loops of a reducible flow graph.
+struct LoopNest {
+    /// Per block: the innermost loop it is in (`u32::MAX`: none).
+    innermost: Vec<u32>,
+    /// Per loop: the loop around it (`u32::MAX`: none).
+    parent: Vec<u32>,
+}
+
+impl LoopNest {
+    /// `None` for a flow graph with a retreating edge that is no back edge: its cycles
+    /// are no natural loops, and nothing here says how often a block of one runs.
+    fn of(tree: &Tree, spans: &DomSpans) -> Option<Self> {
+        let n = tree.number.len();
+        let mut innermost = vec![u32::MAX; n];
+        let mut parent = Vec::new();
+        let mut mark = vec![u32::MAX; n];
+        let mut work = Vec::new();
+        // Headers in reverse postorder: a loop comes after every loop around it.
+        for &h in &tree.order {
+            work.clear();
+            for &p in &tree.preds[h] {
+                if tree.number[p] < tree.number[h] {
+                    continue;
+                }
+                if !spans.dominates(h, p) {
+                    return None;
+                }
+                work.push(p);
+            }
+            if work.is_empty() {
+                continue;
+            }
+            let id = parent.len() as u32;
+            parent.push(innermost[h]);
+            mark[h] = id;
+            innermost[h] = id;
+            let mut at = 0;
+            while at < work.len() {
+                let b = work[at];
+                at += 1;
+                if mark[b] == id {
+                    continue;
+                }
+                mark[b] = id;
+                innermost[b] = id;
+                work.extend(tree.preds[b].iter().copied().filter(|&p| mark[p] != id));
+            }
+        }
+        Some(Self { innermost, parent })
+    }
+
+    /// Whether every loop around `at` is around `def` too. With `def` dominating `at`,
+    /// `at` then runs at most once each time `def` does.
+    fn no_deeper(&self, at: usize, def: usize) -> bool {
+        let want = self.innermost[at];
+        if want == u32::MAX {
+            return true;
+        }
+        let mut l = self.innermost[def];
+        while l != u32::MAX {
+            if l == want {
+                return true;
+            }
+            l = self.parent[l as usize];
+        }
+        false
+    }
+}
+
+/// Where one read of a value stands in its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadAt {
+    /// In this instruction of the block's body.
+    Inst(u32),
+    /// In this phi of a successor, on the edge from the block.
+    Join(u32),
+}
+
+/// One place a value is computed again at, and the reads that take it from there.
+struct RematSite {
+    /// The dominator of the reads right below the dominators of the bottleneck: the
+    /// place stays in this block's part of the dominator tree.
+    top: usize,
+    at: usize,
+    reads: Vec<(usize, ReadAt)>,
+    /// The instructions computed again there, each after the ones it reads.
+    order: Vec<u32>,
+}
+
+impl RematSite {
+    /// Adds a read in block `u`, below `top`, to the place of `top` in `found`, or to a
+    /// new one. `false` when that is one place too many.
+    fn take(found: &mut Vec<Self>, tree: &Tree, top: usize, u: usize, at: ReadAt) -> bool {
+        if let Some(site) = found.iter_mut().find(|site| site.top == top) {
+            site.at = tree.common(site.at, u);
+            site.reads.push((u, at));
+        } else if found.len() < REMAT_MAX_SITES {
+            found.push(Self {
+                top,
+                at: u,
+                reads: vec![(u, at)],
+                order: Vec::new(),
+            });
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// What takes one round of [`Module::remat_across_bottlenecks`] back.
+struct RematUndo {
+    /// The blocks as they were.
+    blocks: Vec<super::super::Block>,
+    /// The instructions whose reads the round changed, each as it was.
+    ops: Vec<(u32, Op)>,
+    /// How many instructions there were.
+    insts: usize,
+}
+
+/// What one round of [`Module::remat_across_bottlenecks`] knows of the program.
+struct RematScope<'a> {
+    effects: &'a [Effect],
+    kinds: &'a [u8],
+    nest: &'a LoopNest,
+    /// Per instruction: its block.
+    home: &'a [usize],
+    live: &'a Liveness,
+    uniform: Option<&'a [bool]>,
+}
+
+/// Cross-block rematerialization below register bottlenecks
+/// (`VICTORYX_CROSS_BLOCK_REMAT`).
+impl Module {
+    /// Whether the program holds enough values at once for
+    /// [`Self::remat_across_bottlenecks`]. Never a program the console ran in fewer
+    /// than 64 registers ([`Self::wave_uniform_int_scalars`]).
+    fn bottlenecked(&self, peak: usize) -> bool {
+        match self.native_vgprs {
+            Some(v) if v < 64 => false,
+            Some(v) if v >= REMAT_NATIVE_VGPRS => peak >= REMAT_PEAK_NATIVE,
+            _ => peak >= REMAT_PEAK,
+        }
+    }
+
+    fn is_handle(&self, id: u32) -> bool {
+        matches!(&self.types[self.insts[id as usize].ty.0 as usize],
+            TypeDef::Struct(Some(name), _) if name == "dx.types.Handle")
+    }
+
+    /// Whether `id` may be computed again in a block its own dominates: its result is
+    /// the same bits there, for every lane, whatever ran in between. Integer arithmetic
+    /// that cannot trap, casts of integers and of bits (to a float too: one rounding,
+    /// of the operand alone), constant buffer reads (a shader writes none) and the
+    /// handles of uniform descriptors. Never float arithmetic (a driver may fuse or
+    /// round it by what stands next to it), a cast of a float's value, a shift by a
+    /// value, a division, a read of memory a shader writes, a wave, quad or derivative
+    /// operation, a stage input ([`Self::place_stage_inputs`] owns those), anything
+    /// with an undefined operand, nor the index of a non-uniform handle
+    /// ([`Self::heap_index_kinds`]).
+    fn remat_node(&self, effects: &[Effect], kinds: &[u8], id: u32) -> bool {
+        if kinds[id as usize] & NON_UNIFORM_INDEX != 0 {
+            return false;
+        }
+        let inst = &self.insts[id as usize];
+        let mut defined = true;
+        for_each_operand(&inst.op, |v| defined &= !self.undef_value(v));
+        if !defined {
+            return false;
+        }
+        let uniform_handle = |v: V| {
+            [
+                "dx.op.createHandleFromHeap",
+                "dx.op.createHandleFromBinding",
+            ]
+            .iter()
+            .filter_map(|name| self.call_args(v, name))
+            .any(|args| matches!(args.get(3).and_then(|&f| self.int_k(f)), Some((_, 0))))
+        };
+        match &inst.op {
+            Op::Cast(
+                Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::UiToFp | Cast::SiToFp,
+                _,
+            ) => true,
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..) => {
+                self.int_bits(inst.ty).is_some_and(|bits| bits > 1)
+            }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, by, _) => {
+                self.int_bits(inst.ty).is_some_and(|bits| {
+                    bits > 1 && self.int_k(*by).is_some_and(|(_, k)| k < u64::from(bits))
+                })
+            }
+            Op::Extract(V::Inst(src), _) => {
+                self.is_cbuffer_load(*src) && self.class(effects, *src) == Effect::Pure
+            }
+            Op::Call(f, args) => {
+                effects[*f as usize] == Effect::Pure
+                    && match self.funcs[*f as usize].name.as_str() {
+                        "dx.op.createHandleFromHeap" | "dx.op.createHandleFromBinding" => {
+                            uniform_handle(V::Inst(id))
+                        }
+                        "dx.op.annotateHandle" => args.get(1).is_some_and(|&h| uniform_handle(h)),
+                        "dx.op.binary.i32" => {
+                            args.len() == 3
+                                && args
+                                    .first()
+                                    .and_then(|&v| self.int_value(v))
+                                    .is_some_and(|code| matches!(code, 37..=40))
+                        }
+                        name => name.starts_with("dx.op.cbufferLoadLegacy."),
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `user` reads its operands of other lanes than its own, or is not known
+    /// to read its own alone: the screen-space derivatives, the samples that take
+    /// them, and the wave and quad operations. A value they read must be made
+    /// wherever all the lanes they read from run.
+    fn reads_other_lanes(&self, effects: &[Effect], user: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[user as usize].op else {
+            return false;
+        };
+        if effects[*f as usize] == Effect::Lanes {
+            return true;
+        }
+        let Some(name) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
+            return true;
+        };
+        match name.split('.').next().unwrap_or(name) {
+            "unary" => args
+                .first()
+                .and_then(|&v| self.int_value(v))
+                .is_none_or(|code| matches!(code, 83..=86)),
+            family => !OWN_LANE_OPS.contains(&family),
+        }
+    }
+
+    /// Whether a copy of an instruction placed at the top of block `at` may read `u`
+    /// for nothing: `u` holds no register of a thread, or one it holds there anyway.
+    /// Never a value this round moves, nor a loaded struct (its lanes count from the
+    /// load, [`Self::held_across_reads`]).
+    fn remat_leaf(&self, scope: &RematScope, moving: &[bool], u: u32, at: usize) -> bool {
+        let i = u as usize;
+        if moving[i] {
+            return false;
+        }
+        match &self.types[self.insts[i].ty.0 as usize] {
+            TypeDef::Struct(..) if !self.is_handle(u) => return false,
+            TypeDef::Void | TypeDef::Array(..) | TypeDef::Vector(..) => return false,
+            _ => {}
+        }
+        if !self.is_counted_scalar_with(u, scope.uniform) {
+            return true;
+        }
+        let (cross_idx, words, live_in, ..) = scope.live;
+        let ci = cross_idx[i];
+        ci != u32::MAX && live_in[at * words + ci as usize / 64] & (1 << (ci & 63)) != 0
+    }
+
+    /// Lists in `order` what computing `id` again at the top of block `at` takes,
+    /// operands first, and in `leaves` what those copies read as it stands. `false`
+    /// when that is more than [`REMAT_TREE_OPS`] instructions, or one of them may not
+    /// be computed again there.
+    #[allow(clippy::too_many_arguments)]
+    fn grow_remat(
+        &self,
+        scope: &RematScope,
+        moving: &[bool],
+        planned: &rustc_hash::FxHashSet<(usize, u32)>,
+        id: u32,
+        at: usize,
+        depth: usize,
+        order: &mut Vec<u32>,
+        leaves: &mut Vec<u32>,
+    ) -> bool {
+        // (a copy of an earlier value of this round at the same place serves this one too)
+        if planned.contains(&(at, id)) || order.contains(&id) {
+            return true;
+        }
+        let i = id as usize;
+        if depth >= REMAT_TREE_OPS
+            || order.len() >= REMAT_TREE_OPS
+            || scope.home[i] == usize::MAX
+            || !self.remat_node(scope.effects, scope.kinds, id)
+            // No more often than where it is computed now.
+            || !scope.nest.no_deeper(at, scope.home[i])
+        {
+            return false;
+        }
+        // An annotation goes with the handle it annotates.
+        let whole = self
+            .call_args(V::Inst(id), "dx.op.annotateHandle")
+            .is_some();
+        let mut reads = Vec::new();
+        for_each_operand(&self.insts[i].op, |v| {
+            if let V::Inst(u) = v
+                && !reads.contains(&u)
+            {
+                reads.push(u);
+            }
+        });
+        for u in reads {
+            if !whole && self.remat_leaf(scope, moving, u, at) {
+                if !leaves.contains(&u) {
+                    leaves.push(u);
+                }
+            } else if !self.grow_remat(scope, moving, planned, u, at, depth + 1, order, leaves) {
+                return false;
+            }
+        }
+        order.push(id);
+        order.len() <= REMAT_TREE_OPS
+    }
+
+    /// The blocks control reaches from the end of `from` without entering `wall`.
+    fn reach_avoiding(&self, from: usize, wall: usize) -> Vec<u64> {
+        let mut seen = vec![0u64; self.blocks.len().div_ceil(64)];
+        let mut work = vec![from];
+        while let Some(b) = work.pop() {
+            for &s in super::successors(self.blocks[b].term).iter() {
+                if s != wall && seen[s / 64] & (1 << (s % 64)) == 0 {
+                    seen[s / 64] |= 1 << (s % 64);
+                    work.push(s);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Shortens the lives of cheap pure values that are held across the fullest blocks
+    /// of a program without being read there: each is computed again below the
+    /// bottleneck, at the nearest common dominator of the reads behind it, and those
+    /// reads take the copy. A value with no read left is removed where it was made.
+    ///
+    /// Only what [`Self::remat_node`] allows is computed again, in a block its
+    /// defining block dominates (the copy runs only where the original had run, on the
+    /// same lanes or fewer) and that no loop is around unless it is around the
+    /// defining block too. A scalar read by something that reads other lanes
+    /// ([`Self::reads_other_lanes`]) stays where it is, and so does everything in a
+    /// flow graph with a cycle that is no natural loop. A copy is placed only where it
+    /// reads values held there anyway, and only in a block that has instructions
+    /// already: an empty block stays empty for [`Self::forward`] and the writer's
+    /// latches.
+    ///
+    /// Each round is measured. It stands only if the bottlenecks hold fewer values
+    /// after it, the fullest block is no fuller and no other block is raised to within
+    /// [`REMAT_HOT_MARGIN`] of the old peak; otherwise it is undone, to the
+    /// instruction. And the rounds that stand are kept only up to the last one that
+    /// brought the fullest block of the program down (a round may only make room for
+    /// the next): a program is given more instructions for a lower peak, or none.
+    ///
+    /// `uniform` and `live` are the program's as it stands, and are again on return.
+    pub(super) fn remat_across_bottlenecks(
+        &mut self,
+        tree: &Tree,
+        uniform: &mut Option<Vec<bool>>,
+        live: &mut Liveness,
+    ) -> bool {
+        if tree.order.len() < 3 || !self.bottlenecked(live.5) {
+            return false;
+        }
+        let spans = DomSpans::of(tree);
+        let Some(nest) = LoopNest::of(tree, &spans) else {
+            return false;
+        };
+        #[cfg(test)]
+        remat_note(|s| {
+            s.programs += 1;
+            s.peak_before = live.5;
+        });
+        #[cfg(test)]
+        let mut mark = remat_mark();
+        let mut changed = false;
+        // The rounds since the fullest block last came down, each with its way back.
+        let mut trial: Vec<RematUndo> = Vec::new();
+        for _ in 0..REMAT_ROUNDS {
+            if live.5 < REMAT_ENOUGH {
+                break;
+            }
+            let Some((facts, now, undo)) =
+                self.remat_round(tree, &spans, &nest, live, uniform.as_deref())
+            else {
+                break;
+            };
+            let lower = now.5 < live.5;
+            (*uniform, *live) = (facts, now);
+            if lower {
+                trial.clear();
+                changed = true;
+                #[cfg(test)]
+                {
+                    mark = remat_mark();
+                }
+            } else {
+                trial.push(undo);
+            }
+        }
+        if !trial.is_empty() {
+            #[cfg(test)]
+            remat_rewind(mark, trial.len());
+            for undo in trial.into_iter().rev() {
+                self.remat_undo(undo);
+            }
+            *uniform = self.wave_uniform_int_scalars();
+            *live = self.compute_liveness_info_for(tree, uniform.as_deref());
+        }
+        #[cfg(test)]
+        remat_note(|s| s.peak_after = live.5);
+        changed
+    }
+
+    /// One round of [`Self::remat_across_bottlenecks`]: the program's new facts and what
+    /// takes the round back if it stands, `None` if nothing was found or it was undone.
+    fn remat_round(
+        &mut self,
+        tree: &Tree,
+        spans: &DomSpans,
+        nest: &LoopNest,
+        live: &Liveness,
+        uniform: Option<&[bool]>,
+    ) -> Option<(Option<Vec<bool>>, Liveness, RematUndo)> {
+        let (cross_idx, words, live_in, live_out, peaks, peak) = live;
+        let (words, peak) = (*words, *peak);
+        let (nb, ni) = (self.blocks.len(), self.insts.len());
+        if words == 0 {
+            return None;
+        }
+        let floor = peak.saturating_sub(REMAT_HOT_MARGIN);
+        let mut hot: Vec<usize> = tree
+            .order
+            .iter()
+            .copied()
+            .filter(|&b| peaks[b] >= floor)
+            .collect();
+        hot.sort_by_key(|&b| (std::cmp::Reverse(peaks[b]), tree.number[b]));
+        hot.truncate(REMAT_HOT_BLOCKS);
+
+        let mut home = vec![usize::MAX; ni];
+        let mut place = vec![0u32; ni];
+        let mut next = 0u32;
+        for &b in &tree.order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[id as usize] = b;
+                place[id as usize] = next;
+                next += 1;
+            }
+        }
+        let mut crossing = vec![u32::MAX; words * 64];
+        for (id, &ci) in cross_idx.iter().enumerate() {
+            if ci != u32::MAX {
+                crossing[ci as usize] = id as u32;
+            }
+        }
+        let effects = self.effects();
+        let kinds = self.heap_index_kinds();
+
+        // The values a bottleneck holds from its first instruction to its last and
+        // reads nowhere, each with the fullest block that holds it so.
+        let mut over = vec![usize::MAX; ni];
+        let mut roots = Vec::new();
+        let mut read_here = rustc_hash::FxHashSet::default();
+        for &b in &hot {
+            read_here.clear();
+            {
+                let mut note = |v: V| {
+                    if let V::Inst(u) = v {
+                        read_here.insert(u);
+                    }
+                };
+                for &id in &self.blocks[b].body {
+                    for_each_operand(&self.insts[id as usize].op, &mut note);
+                }
+                if let Some(Term::CondBr(c, _, _)) = self.blocks[b].term {
+                    note(c);
+                }
+                for &s in super::successors(self.blocks[b].term).iter() {
+                    for &p in &self.blocks[s].phis {
+                        if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                            for &(v, from) in incoming {
+                                if from == b {
+                                    note(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for w in 0..words {
+                let mut bits = live_in[b * words + w] & live_out[b * words + w];
+                while bits != 0 {
+                    let id = crossing[w * 64 + bits.trailing_zeros() as usize];
+                    bits &= bits - 1;
+                    let i = id as usize;
+                    if over[i] == usize::MAX
+                        && home[i] != b
+                        && home[i] != usize::MAX
+                        && !read_here.contains(&id)
+                        && !matches!(self.insts[i].op, Op::Phi(_))
+                        && self.int_bits(self.insts[i].ty) != Some(1)
+                        && self.remat_node(&effects, &kinds, id)
+                    {
+                        over[i] = b;
+                        roots.push(id);
+                    }
+                }
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        // In the order they are made: a value before the ones computed from it.
+        roots.sort_unstable_by_key(|&v| place[v as usize]);
+        let mut slot = vec![u32::MAX; ni];
+        for (k, &v) in roots.iter().enumerate() {
+            slot[v as usize] = k as u32;
+        }
+
+        // Every read of them, and how often each instruction is read at all.
+        let mut sites: Vec<Vec<(usize, ReadAt)>> = vec![Vec::new(); roots.len()];
+        let mut uses = vec![0u32; ni];
+        for &b in &tree.order {
+            let mut read = |v: V, from: usize, at: ReadAt| {
+                if let V::Inst(u) = v {
+                    uses[u as usize] += 1;
+                    if slot[u as usize] != u32::MAX {
+                        sites[slot[u as usize] as usize].push((from, at));
+                    }
+                }
+            };
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for &(v, from) in incoming {
+                        read(v, from, ReadAt::Join(p));
+                    }
+                }
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    read(v, b, ReadAt::Inst(id))
+                });
+            }
+            // (a condition is counted as read, and is none of them: they are no `i1`)
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = self.blocks[b].term {
+                uses[c as usize] += 1;
+            }
+        }
+
+        let scope = RematScope {
+            effects: &effects,
+            kinds: &kinds,
+            nest,
+            home: &home,
+            live,
+            uniform,
+        };
+        // Values this round moves, values its copies read as they stand (those stay),
+        // and what is computed again where.
+        let mut moving = vec![false; ni];
+        let mut pinned = vec![false; ni];
+        let mut planned = rustc_hash::FxHashSet::default();
+        let mut reach: FxHashMap<(usize, usize), Vec<u64>> = FxHashMap::default();
+        let mut plans: Vec<(u32, Vec<RematSite>)> = Vec::new();
+        for (k, &v) in roots.iter().enumerate() {
+            let i = v as usize;
+            if pinned[i] {
+                continue;
+            }
+            let (b, d) = (over[i], home[i]);
+            if !reach.contains_key(&(b, d)) {
+                if reach.len() == REMAT_REACH_SETS {
+                    continue;
+                }
+                reach.insert((b, d), self.reach_avoiding(b, d));
+            }
+            let behind = &reach[&(b, d)];
+            let scalar = !self.is_handle(v);
+            let mut list = std::mem::take(&mut sites[k]);
+            list.sort_unstable();
+            list.dedup();
+            let mut found: Vec<RematSite> = Vec::new();
+            let mut ok = true;
+            for &(u, at) in &list {
+                // A read control cannot reach from the bottleneck with this value still
+                // the one made last keeps the original.
+                if tree.number[u] == usize::MAX || behind[u / 64] & (1 << (u % 64)) == 0 {
+                    continue;
+                }
+                // (a scalar read across lanes must stay where all of them made it)
+                let crosses = scalar
+                    && matches!(at, ReadAt::Inst(user) if self.reads_other_lanes(&effects, user));
+                if spans.dominates(u, b) || crosses {
+                    ok = false;
+                    break;
+                }
+                // Every way from the bottleneck to this read enters `top`, and so
+                // every block between `top` and the read in the dominator tree.
+                let mut top = u;
+                while !spans.dominates(tree.idom[top], b) {
+                    top = tree.idom[top];
+                }
+                if !RematSite::take(&mut found, tree, top, u, at) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || found.is_empty() {
+                continue;
+            }
+            let mut leaves = Vec::new();
+            let mut n = 0;
+            while ok && n < found.len() {
+                // Up to a block that has instructions and no loop the value's own block
+                // is outside of.
+                let site = &mut found[n];
+                while site.at != site.top
+                    && (self.blocks[site.at].body.is_empty() || !nest.no_deeper(site.at, d))
+                {
+                    site.at = tree.idom[site.at];
+                }
+                if !nest.no_deeper(site.at, d) {
+                    ok = false;
+                } else if self.blocks[site.at].body.is_empty() {
+                    // An empty block stays empty: a place in each part of the dominator
+                    // tree below it instead.
+                    let whole = found.swap_remove(n);
+                    for (u, at) in whole.reads {
+                        let mut top = u;
+                        while top != whole.at && tree.idom[top] != whole.at {
+                            top = tree.idom[top];
+                        }
+                        // (a join reads it on the edge from the empty block itself)
+                        if top == whole.at || !RematSite::take(&mut found, tree, top, u, at) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    let at = site.at;
+                    ok = self.grow_remat(
+                        &scope,
+                        &moving,
+                        &planned,
+                        v,
+                        at,
+                        0,
+                        &mut site.order,
+                        &mut leaves,
+                    );
+                    n += 1;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            moving[i] = true;
+            for &l in &leaves {
+                pinned[l as usize] = true;
+            }
+            for site in &found {
+                planned.extend(site.order.iter().map(|&n| (site.at, n)));
+            }
+            plans.push((v, found));
+        }
+        if plans.is_empty() {
+            return None;
+        }
+
+        // Every copy first, from the instructions as they stand; then the reads.
+        let old_blocks = self.blocks.clone();
+        let mut undo: Vec<(u32, Op)> = Vec::new();
+        let mut made: FxHashMap<(usize, u32), u32> = FxHashMap::default();
+        let mut prefix: Vec<Vec<u32>> = vec![Vec::new(); nb];
+        let mut in_tree = vec![false; ni];
+        for (_, found) in &plans {
+            for site in found {
+                for &n in &site.order {
+                    in_tree[n as usize] = true;
+                    if made.contains_key(&(site.at, n)) {
+                        continue;
+                    }
+                    let mut copy = self.insts[n as usize].clone();
+                    map_operands(&mut copy.op, |v| match v {
+                        V::Inst(u) => made.get(&(site.at, u)).map_or(v, |&c| V::Inst(c)),
+                        _ => v,
+                    });
+                    let c = self.insts.len() as u32;
+                    self.insts.push(copy);
+                    made.insert((site.at, n), c);
+                    prefix[site.at].push(c);
+                }
+            }
+        }
+        uses.resize(self.insts.len(), 0);
+        in_tree.resize(self.insts.len(), true);
+        for c in ni..self.insts.len() {
+            for_each_operand(&self.insts[c].op, |v| {
+                if let V::Inst(u) = v {
+                    uses[u as usize] += 1;
+                }
+            });
+        }
+        for (v, found) in &plans {
+            let old = V::Inst(*v);
+            for site in found {
+                let new = V::Inst(made[&(site.at, *v)]);
+                let mut taken = 0u32;
+                for &(u, at) in &site.reads {
+                    match at {
+                        ReadAt::Inst(user) => {
+                            undo.push((user, self.insts[user as usize].op.clone()));
+                            map_operands(&mut self.insts[user as usize].op, |x| {
+                                if x == old {
+                                    taken += 1;
+                                    new
+                                } else {
+                                    x
+                                }
+                            });
+                        }
+                        ReadAt::Join(p) => {
+                            undo.push((p, self.insts[p as usize].op.clone()));
+                            if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                                for entry in incoming.iter_mut().filter(|e| **e == (old, u)) {
+                                    entry.0 = new;
+                                    taken += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                uses[*v as usize] -= taken;
+                if let V::Inst(c) = new {
+                    uses[c as usize] += taken;
+                }
+            }
+        }
+
+        // What nothing reads any more goes: the originals, what only they read, and a
+        // copy made for a read that went with another original.
+        let mut dead = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = (0..self.insts.len() as u32)
+            .filter(|&id| in_tree[id as usize] && uses[id as usize] == 0)
+            .collect();
+        while let Some(id) = work.pop() {
+            if std::mem::replace(&mut dead[id as usize], true) {
+                continue;
+            }
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(u) = v {
+                    uses[u as usize] -= 1;
+                    if uses[u as usize] == 0 && in_tree[u as usize] {
+                        work.push(u);
+                    }
+                }
+            });
+        }
+        for &b in &tree.order {
+            let mut body = std::mem::take(&mut prefix[b]);
+            body.append(&mut self.blocks[b].body);
+            body.retain(|&id| !dead[id as usize]);
+            self.blocks[b].body = body;
+        }
+
+        // It stands only if the bottlenecks hold less and nothing else holds too much
+        // (a bottleneck is over `floor`, so none of them holds more than it did).
+        let undo = RematUndo {
+            blocks: old_blocks,
+            ops: undo,
+            insts: ni,
+        };
+        let uniform_now = self.wave_uniform_int_scalars();
+        let now = self.compute_liveness_info_for(tree, uniform_now.as_deref());
+        let held = |peaks: &[usize]| hot.iter().map(|&b| peaks[b]).sum::<usize>();
+        let better = now.5 <= peak
+            && held(&now.4) < held(peaks)
+            && tree.order.iter().all(|&b| now.4[b] <= peaks[b].max(floor));
+        #[cfg(test)]
+        let better = better && !TEST_REMAT_UNDO.get();
+        if !better {
+            self.remat_undo(undo);
+            #[cfg(test)]
+            remat_note(|s| s.undone += 1);
+            return None;
+        }
+        #[cfg(test)]
+        remat_note(|s| {
+            s.kept += 1;
+            s.moved += plans.len();
+            s.added += (ni..dead.len()).filter(|&c| !dead[c]).count();
+            s.removed += dead[..ni].iter().filter(|&&d| d).count();
+        });
+        #[cfg(test)]
+        REMAT_COPIES.with(|c| {
+            let kept = made.iter().filter(|&(_, &c)| !dead[c as usize]);
+            c.borrow_mut().extend(kept.map(|(&(at, n), &c)| (n, c, at)));
+        });
+        Some((uniform_now, now, undo))
+    }
+
+    /// Takes the last round back: the blocks, the reads and the instructions it made.
+    fn remat_undo(&mut self, undo: RematUndo) {
+        self.blocks = undo.blocks;
+        for (id, op) in undo.ops.into_iter().rev() {
+            self.insts[id as usize].op = op;
+        }
+        self.insts.truncate(undo.insts);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::super::{Attr, Module, Op, Term, pred};
@@ -3258,5 +4258,1201 @@ mod liveness_tests {
         let got = m.compute_liveness_info(&tree);
         assert_eq!(got, m.liveness_by_full_sweeps(&tree, 16));
         assert_ne!(got, m.liveness_by_full_sweeps(&tree, 1000), "the limit is not reached");
+    }
+}
+
+/// [`Module::remat_across_bottlenecks`].
+#[cfg(test)]
+mod remat_tests {
+    use super::super::super::{
+        Attr, Bin, Cast, Const, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    };
+    use super::{REMAT_COPIES, REMAT_STATS, RematStats, TEST_CROSS_BLOCK_REMAT, TEST_REMAT_UNDO};
+
+    /// A program under construction that reads a bound constant buffer. Block 0 is its entry.
+    struct Prog {
+        m: Module,
+        i32t: Ty,
+        f32t: Ty,
+        handle: Ty,
+        /// The buffer's annotated handle, made in the entry.
+        cb: V,
+    }
+
+    impl Prog {
+        fn new(native_vgprs: Option<u32>) -> Self {
+            let mut m = Module::default();
+            if let Some(v) = native_vgprs {
+                m.set_native_vgprs(v);
+            }
+            let void = m.void();
+            let main = m.func_ty(void, vec![]);
+            m.function("main", main, None, true);
+            let (i32t, f32t, i8t) = (m.int(32), m.float(), m.int(8));
+            let p = m.ptr(i8t);
+            let handle = m.named_struct("dx.types.Handle", vec![p]);
+            let entry = m.new_block();
+            let mut prog = Self {
+                m,
+                i32t,
+                f32t,
+                handle,
+                cb: V::Const(0),
+            };
+            let bind = prog
+                .m
+                .named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let (zero, class, no) = (prog.m.i32(0), prog.m.i8(2), prog.m.bool(false));
+            let bind = prog.m.aggregate(bind, &[zero, zero, zero, class]);
+            let bound = prog.op(
+                entry,
+                "dx.op.createHandleFromBinding",
+                handle,
+                Attr::ReadNone,
+                217,
+                &[bind, zero, no],
+            );
+            prog.cb = prog.annotate(entry, bound, 13);
+            prog
+        }
+
+        fn op(&mut self, b: usize, name: &str, ret: Ty, attr: Attr, code: u32, args: &[V]) -> V {
+            let mut all = vec![self.m.i32(code)];
+            all.extend(args);
+            let tys = all.iter().map(|&v| self.m.type_of(v)).collect();
+            let sig = self.m.func_ty(ret, tys);
+            self.m.ptr(sig);
+            let f = self.m.function(name, sig, Some(attr), false);
+            self.m.call(b, f, all)
+        }
+
+        fn annotate(&mut self, b: usize, h: V, kind: u32) -> V {
+            let i32t = self.i32t;
+            let props = self
+                .m
+                .named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let (kind, zero) = (self.m.i32(kind), self.m.i32(0));
+            let props = self.m.aggregate(props, &[kind, zero]);
+            let handle = self.handle;
+            self.op(
+                b,
+                "dx.op.annotateHandle",
+                handle,
+                Attr::ReadNone,
+                216,
+                &[h, props],
+            )
+        }
+
+        /// A row of the constant buffer.
+        fn row(&mut self, b: usize, row: u32) -> V {
+            let ret = self
+                .m
+                .named_struct("dx.types.CBufRet.i32", vec![self.i32t; 4]);
+            let (cb, row) = (self.cb, self.m.i32(row));
+            self.op(
+                b,
+                "dx.op.cbufferLoadLegacy.i32",
+                ret,
+                Attr::ReadOnly,
+                59,
+                &[cb, row],
+            )
+        }
+
+        /// One word of the constant buffer, by a read of its own.
+        fn word(&mut self, b: usize, row: u32, lane: u32) -> V {
+            let row = self.row(b, row);
+            self.m.extract(b, row, lane)
+        }
+
+        /// A value of the thread's own.
+        fn lane(&mut self, b: usize, n: u32) -> V {
+            let (n, i32t) = (self.m.i32(n), self.i32t);
+            self.op(
+                b,
+                "dx.op.threadIdInGroup.i32",
+                i32t,
+                Attr::ReadNone,
+                95,
+                &[n],
+            )
+        }
+
+        /// An annotated handle of the view heap.
+        fn view(&mut self, b: usize, index: V, non_uniform: bool) -> V {
+            let (no, flag, handle) = (self.m.bool(false), self.m.bool(non_uniform), self.handle);
+            let made = self.op(
+                b,
+                "dx.op.createHandleFromHeap",
+                handle,
+                Attr::ReadNone,
+                218,
+                &[index, no, flag],
+            );
+            self.annotate(b, made, 2)
+        }
+
+        fn texel(&mut self, b: usize, view: V, x: V) -> V {
+            let ret = self
+                .m
+                .named_struct("dx.types.ResRet.f32", vec![self.f32t; 4]);
+            let r = self.op(
+                b,
+                "dx.op.textureLoad.f32",
+                ret,
+                Attr::ReadOnly,
+                66,
+                &[view, x],
+            );
+            self.m.extract(b, r, 0)
+        }
+
+        /// A screen-space derivative of `v`.
+        fn ddx(&mut self, b: usize, v: V) -> V {
+            let f32t = self.f32t;
+            self.op(b, "dx.op.unary.f32", f32t, Attr::ReadNone, 83, &[v])
+        }
+
+        fn out(&mut self, b: usize, v: V) {
+            let void = self.m.void();
+            let name = match self.m.types[self.m.type_of(v).0 as usize] {
+                TypeDef::Float => "dx.op.storeOutput.f32",
+                _ => "dx.op.storeOutput.i32",
+            };
+            self.op(b, name, void, Attr::NoUnwind, 5, &[v]);
+        }
+
+        /// `n` values of block `b` alive at once: a bottleneck.
+        fn crowd(&mut self, b: usize, n: u32, from: V) {
+            let made: Vec<V> = (0..n)
+                .map(|k| {
+                    let k = self.m.i32(0x9e37 + k * 7);
+                    self.m.bin(b, Bin::Xor, from, k)
+                })
+                .collect();
+            let mut sum = made[0];
+            for &v in &made[1..] {
+                sum = self.m.bin(b, Bin::Add, sum, v);
+            }
+            self.out(b, sum);
+        }
+
+        fn block(&mut self) -> usize {
+            self.m.new_block()
+        }
+
+        fn peaks(&self) -> (Vec<usize>, usize) {
+            let live = self.m.compute_liveness_info(&self.m.dominator_tree());
+            (live.4, live.5)
+        }
+
+        fn holds(&self, b: usize, v: V) -> bool {
+            matches!(v, V::Inst(id) if self.m.blocks[b].body.contains(&id))
+        }
+
+        /// The instructions of block `b` that call `name`.
+        fn calls(&self, b: usize, name: &str) -> usize {
+            let body = self.m.blocks[b].body.iter();
+            body.filter(|&&id| {
+                matches!(&self.m.insts[id as usize].op,
+                    Op::Call(f, _) if self.m.funcs[*f as usize].name == name)
+            })
+            .count()
+        }
+
+        /// The pass alone, on the program as it stands; checks what holds of every run of it.
+        fn remat(&mut self) -> RematStats {
+            REMAT_STATS.set(RematStats::ZERO);
+            REMAT_COPIES.with(|c| c.borrow_mut().clear());
+            let m = &mut self.m;
+            let empty: Vec<bool> = m.blocks.iter().map(|b| b.body.is_empty()).collect();
+            let tree = m.dominator_tree();
+            let mut uniform = m.wave_uniform_int_scalars();
+            let mut live = m.compute_liveness_info_for(&tree, uniform.as_deref());
+            let before = live.clone();
+            let changed = m.remat_across_bottlenecks(&tree, &mut uniform, &mut live);
+            let stats = REMAT_STATS.get();
+            assert_eq!(changed, stats.kept > 0);
+            // The facts handed back are the program's own.
+            let fresh = m.wave_uniform_int_scalars();
+            assert_eq!(uniform, fresh);
+            assert_eq!(live, m.compute_liveness_info_for(&tree, fresh.as_deref()));
+            // No block is fuller than the fullest was, and none that was empty has a body.
+            assert!(live.5 <= before.5);
+            assert!(live.4.iter().all(|&p| p <= before.5));
+            for (b, &was) in empty.iter().enumerate() {
+                assert!(!was || m.blocks[b].body.is_empty(), "block {b} was empty");
+            }
+            well_formed(m);
+            stats
+        }
+    }
+
+    /// Every instruction stands once, after what it reads.
+    fn well_formed(m: &Module) {
+        let tree = m.dominator_tree();
+        let mut home = vec![usize::MAX; m.insts.len()];
+        let mut at = vec![0usize; m.insts.len()];
+        for &b in &tree.order {
+            let blk = &m.blocks[b];
+            for (k, &id) in blk.phis.iter().chain(&blk.body).enumerate() {
+                assert_eq!(home[id as usize], usize::MAX, "%{id} stands twice");
+                home[id as usize] = b;
+                at[id as usize] = (k + 1).saturating_sub(blk.phis.len());
+            }
+        }
+        let made = |u: u32, b: usize, before: usize| {
+            let h = home[u as usize];
+            assert_ne!(h, usize::MAX, "%{u} is read and made nowhere");
+            let first = if h == b {
+                at[u as usize] < before
+            } else {
+                Module::dominates(&tree.idom, h, b)
+            };
+            assert!(first, "%{u} is read in block {b} before it is made");
+        };
+        for &b in &tree.order {
+            let blk = &m.blocks[b];
+            for &p in &blk.phis {
+                let Op::Phi(incoming) = &m.insts[p as usize].op else {
+                    panic!("a join that is none")
+                };
+                for &(v, from) in incoming {
+                    if let V::Inst(u) = v
+                        && tree.number[from] != usize::MAX
+                    {
+                        made(u, from, usize::MAX);
+                    }
+                }
+            }
+            for (k, &id) in blk.body.iter().enumerate() {
+                for_each_operand(&m.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        made(u, b, k + 1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                made(c, b, usize::MAX);
+            }
+        }
+    }
+
+    /// Entry, a bottleneck of `crowd` values and an exit: `(program, bottleneck, exit)`.
+    /// The entry holds one value of the thread's own, the crowd's seed.
+    fn three_blocks(native_vgprs: Option<u32>, crowd: u32) -> (Prog, usize, usize, V) {
+        let mut p = Prog::new(native_vgprs);
+        let (hot, exit) = (p.block(), p.block());
+        let seed = p.lane(0, 0);
+        p.m.terminate(0, Term::Br(hot));
+        p.crowd(hot, crowd, seed);
+        p.m.terminate(hot, Term::Br(exit));
+        p.m.terminate(exit, Term::Ret);
+        (p, hot, exit, seed)
+    }
+
+    #[test]
+    fn a_constant_buffer_word_held_across_a_bottleneck_is_read_again_below_it() {
+        let (mut p, hot, exit, _) = three_blocks(None, 100);
+        // Eight words of four rows, made in the entry and read in the exit alone.
+        let words: Vec<V> = (0..8).map(|k| p.word(0, k / 2, k % 4)).collect();
+        for &w in &words {
+            p.out(exit, w);
+        }
+        let (peaks, peak) = p.peaks();
+        assert_eq!((peaks[hot], peak), (100 + 8, 100 + 8));
+        let entry = p.m.blocks[0].body.len();
+        let stats = p.remat();
+        assert_eq!(
+            (stats.programs, stats.kept, stats.undone, stats.moved),
+            (1, 1, 0, 8)
+        );
+        // Each word's read and lane are made again (the bound handle is read as it is)...
+        assert_eq!((stats.added, stats.removed), (16, 16));
+        assert_eq!(p.calls(exit, "dx.op.cbufferLoadLegacy.i32"), 8);
+        // ...and nothing of them is left in the entry, nor anything new in the bottleneck.
+        assert_eq!(p.m.blocks[0].body.len(), entry - 16);
+        assert!(words.iter().all(|&w| !p.holds(0, w)));
+        let (peaks, peak) = p.peaks();
+        assert_eq!((peaks[hot], peak), (100, 100));
+        assert_eq!((stats.peak_before, stats.peak_after), (108, 100));
+        // The copies stand at the top of the exit, each read before its lane.
+        let top = &p.m.blocks[exit].body[..16];
+        for pair in top.chunks(2) {
+            assert!(matches!(p.m.insts[pair[0] as usize].op, Op::Call(..)));
+            assert!(
+                matches!(p.m.insts[pair[1] as usize].op, Op::Extract(V::Inst(r), _) if r == pair[0])
+            );
+        }
+    }
+
+    #[test]
+    fn lanes_of_one_row_share_the_read_made_again() {
+        let (mut p, _, exit, _) = three_blocks(None, 100);
+        let row = p.row(0, 3);
+        let lanes: Vec<V> = (0..4).map(|k| p.m.extract(0, row, k)).collect();
+        for &l in &lanes {
+            p.out(exit, l);
+        }
+        let stats = p.remat();
+        assert_eq!((stats.moved, stats.added, stats.removed), (4, 5, 5));
+        assert_eq!(p.calls(exit, "dx.op.cbufferLoadLegacy.i32"), 1);
+        assert_eq!(p.calls(0, "dx.op.cbufferLoadLegacy.i32"), 0);
+    }
+
+    #[test]
+    fn offsets_of_one_base_leave_the_base_alone_across_the_bottleneck() {
+        let (mut p, hot, exit, _) = three_blocks(None, 100);
+        // A per-thread base no pass may compute again, and six constant offsets of it.
+        let base = p.lane(0, 1);
+        let offsets: Vec<V> = (1..=6)
+            .map(|k| {
+                let k = p.m.i32(k * 16);
+                p.m.bin(0, Bin::Add, base, k)
+            })
+            .collect();
+        p.out(exit, base);
+        for &o in &offsets {
+            p.out(exit, o);
+        }
+        let before = p.peaks().0[hot];
+        let stats = p.remat();
+        assert_eq!((stats.moved, stats.added, stats.removed), (6, 6, 6));
+        assert_eq!(p.peaks().0[hot], before - 6);
+        assert!(p.holds(0, base) && offsets.iter().all(|&o| !p.holds(0, o)));
+    }
+
+    #[test]
+    fn a_value_read_in_two_branches_is_made_once_above_both() {
+        let mut p = Prog::new(None);
+        let [hot, fork, left, right, join] = [(); 5].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let shift = p.m.i32(3);
+        let word = p.word(0, 0, 0);
+        let scaled = p.m.bin(0, Bin::Shl, word, shift);
+        p.m.terminate(0, Term::Br(hot));
+        p.crowd(hot, 100, seed);
+        p.m.terminate(hot, Term::Br(fork));
+        let zero = p.m.i32(0);
+        let c = p.m.cmp(fork, pred::NE, seed, zero);
+        p.m.terminate(fork, Term::CondBr(c, left, right));
+        for b in [left, right] {
+            p.out(b, scaled);
+            p.m.terminate(b, Term::Br(join));
+        }
+        p.m.terminate(join, Term::Ret);
+        let stats = p.remat();
+        // The word, its read and the shift, once, in the block above both reads.
+        assert_eq!((stats.moved, stats.added, stats.removed), (1, 3, 3));
+        let top = &p.m.blocks[fork].body[..3];
+        assert!(matches!(
+            p.m.insts[top[2] as usize].op,
+            Op::Bin(Bin::Shl, ..)
+        ));
+        assert_eq!(p.calls(fork, "dx.op.cbufferLoadLegacy.i32"), 1);
+        assert_eq!(p.calls(left, "dx.op.cbufferLoadLegacy.i32"), 0);
+        assert_eq!(p.calls(right, "dx.op.cbufferLoadLegacy.i32"), 0);
+    }
+
+    #[test]
+    fn an_empty_block_above_two_branches_stays_empty() {
+        let mut p = Prog::new(None);
+        let [hot, fork, left, right, join] = [(); 5].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let word = p.word(0, 0, 0);
+        let zero = p.m.i32(0);
+        let c = p.m.cmp(0, pred::NE, seed, zero);
+        p.m.terminate(0, Term::Br(hot));
+        p.crowd(hot, 100, seed);
+        p.m.terminate(hot, Term::Br(fork));
+        // The fork holds nothing but its branch: a copy goes to each side instead.
+        p.m.terminate(fork, Term::CondBr(c, left, right));
+        for b in [left, right] {
+            p.out(b, word);
+            p.m.terminate(b, Term::Br(join));
+        }
+        p.m.terminate(join, Term::Ret);
+        let stats = p.remat();
+        assert_eq!((stats.moved, stats.added, stats.removed), (1, 4, 2));
+        assert!(p.m.blocks[fork].body.is_empty());
+        assert_eq!(p.calls(left, "dx.op.cbufferLoadLegacy.i32"), 1);
+        assert_eq!(p.calls(right, "dx.op.cbufferLoadLegacy.i32"), 1);
+    }
+
+    #[test]
+    fn a_read_ahead_of_the_bottleneck_keeps_the_original() {
+        let mut p = Prog::new(None);
+        let [early, hot, exit] = [(); 3].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let word = p.word(0, 2, 1);
+        p.m.terminate(0, Term::Br(early));
+        p.out(early, word);
+        p.m.terminate(early, Term::Br(hot));
+        p.crowd(hot, 100, seed);
+        p.m.terminate(hot, Term::Br(exit));
+        p.out(exit, word);
+        p.m.terminate(exit, Term::Ret);
+        let before = p.peaks().0[hot];
+        let stats = p.remat();
+        assert_eq!((stats.moved, stats.added, stats.removed), (1, 2, 0));
+        assert!(
+            p.holds(0, word),
+            "the read ahead of the bottleneck takes the original"
+        );
+        assert_eq!(p.peaks().0[hot], before - 1);
+        let last = *p.m.blocks[early].body.last().unwrap();
+        assert!(matches!(&p.m.insts[last as usize].op, Op::Call(_, a) if a[1] == word));
+    }
+
+    #[test]
+    fn nothing_is_made_again_inside_a_loop_its_value_is_made_outside_of() {
+        // entry -> hot -> loop (reads the word each time round) -> exit
+        let mut p = Prog::new(None);
+        let [hot, body, exit] = [(); 3].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let word = p.word(0, 0, 0);
+        p.m.terminate(0, Term::Br(hot));
+        p.crowd(hot, 100, seed);
+        p.m.terminate(hot, Term::Br(body));
+        let i = p.m.phi(body, p.i32t);
+        let (zero, one, four) = (p.m.i32(0), p.m.i32(1), p.m.i32(4));
+        p.out(body, word);
+        let next = p.m.bin(body, Bin::Add, i, one);
+        p.m.set_phi(i, vec![(zero, hot), (next, body)]);
+        let c = p.m.cmp(body, pred::IULT, next, four);
+        p.m.terminate(body, Term::CondBr(c, body, exit));
+        p.m.terminate(exit, Term::Ret);
+        let size = p.m.insts.len();
+        let stats = p.remat();
+        assert_eq!((stats.programs, stats.kept, stats.moved), (1, 0, 0));
+        assert_eq!(p.m.insts.len(), size);
+        assert!(p.holds(0, word));
+    }
+
+    #[test]
+    fn a_value_held_over_a_loop_is_made_again_behind_it() {
+        // entry -> loop (the bottleneck, each time round) -> exit (reads the word)
+        let mut p = Prog::new(None);
+        let [body, exit] = [(); 2].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let word = p.word(0, 0, 0);
+        p.m.terminate(0, Term::Br(body));
+        let i = p.m.phi(body, p.i32t);
+        let (zero, one, four) = (p.m.i32(0), p.m.i32(1), p.m.i32(4));
+        p.crowd(body, 100, seed);
+        let next = p.m.bin(body, Bin::Add, i, one);
+        p.m.set_phi(i, vec![(zero, 0), (next, body)]);
+        let c = p.m.cmp(body, pred::IULT, next, four);
+        p.m.terminate(body, Term::CondBr(c, body, exit));
+        p.out(exit, word);
+        p.m.terminate(exit, Term::Ret);
+        let before = p.peaks().0[body];
+        let stats = p.remat();
+        assert_eq!((stats.moved, stats.added, stats.removed), (1, 2, 2));
+        assert_eq!(p.peaks().0[body], before - 1);
+        assert_eq!(p.calls(exit, "dx.op.cbufferLoadLegacy.i32"), 1);
+        assert_eq!(p.calls(body, "dx.op.cbufferLoadLegacy.i32"), 0);
+    }
+
+    #[test]
+    fn a_uniform_view_is_opened_again_with_its_annotation_and_index() {
+        let (mut p, hot, exit, seed) = three_blocks(None, 100);
+        let (index, two) = (p.word(0, 1, 0), p.m.i32(2));
+        let index = p.m.bin(0, Bin::Add, index, two);
+        let view = p.view(0, index, false);
+        let texel = p.texel(exit, view, seed);
+        p.out(exit, texel);
+        let before = p.peaks().0[hot];
+        let stats = p.remat();
+        // create + annotate, and what the index takes: the read, its lane and the add would
+        // be five instructions for one value, more than one place may take.
+        assert_eq!(stats.moved, 0);
+        // With the index held anyway, the handle alone is opened again.
+        let (mut p, hot2, exit, seed) = three_blocks(None, 100);
+        let (index, two) = (p.word(0, 1, 0), p.m.i32(2));
+        let index = p.m.bin(0, Bin::Add, index, two);
+        let view = p.view(0, index, false);
+        let texel = p.texel(exit, view, seed);
+        p.out(exit, texel);
+        p.out(exit, index);
+        let stats = p.remat();
+        assert_eq!((hot, before), (hot2, p.peaks().0[hot2] + 1));
+        assert!(stats.moved >= 1 && !p.holds(0, view));
+        assert_eq!(p.calls(0, "dx.op.createHandleFromHeap"), 0);
+        assert_eq!(p.calls(exit, "dx.op.createHandleFromHeap"), 1);
+        // (one annotation for the constant buffer's handle stays in the entry)
+        assert_eq!(p.calls(0, "dx.op.annotateHandle"), 1);
+        assert_eq!(p.calls(exit, "dx.op.annotateHandle"), 1);
+    }
+
+    #[test]
+    fn floats_derivative_operands_non_uniform_views_and_undefined_values_stay() {
+        let (mut p, _, exit, seed) = three_blocks(None, 100);
+        let f32t = p.f32t;
+        let word = |p: &mut Prog, k: u32| p.word(0, 4 + k, 0);
+        // A float product of two values that are held to the exit anyway (made again it
+        // would cost one instruction and free one register): a driver may fuse it with
+        // what stands next to it.
+        let w = word(&mut p, 0);
+        let x = p.m.cast(0, Cast::Bitcast, w, f32t);
+        let a = p.ddx(0, x);
+        let b = p.ddx(0, a);
+        let product = p.m.bin(0, Bin::Mul, a, b);
+        for v in [product, a, b] {
+            p.out(exit, v);
+        }
+        // A value a derivative reads: the lanes beside this one must have made it too.
+        let w = word(&mut p, 2);
+        let coarse = p.m.cast(0, Cast::Bitcast, w, f32t);
+        let slope = p.ddx(exit, coarse);
+        p.out(exit, slope);
+        // The index of a non-uniform view, and the view.
+        let (w, one) = (word(&mut p, 3), p.m.i32(1));
+        let index = p.m.bin(0, Bin::Add, w, one);
+        let view = p.view(0, index, true);
+        let texel = p.texel(exit, view, seed);
+        p.out(exit, texel);
+        let late = p.view(exit, index, true);
+        let texel = p.texel(exit, late, seed);
+        p.out(exit, texel);
+        // An undefined operand, a shift by a value, a division and a wave's own value.
+        let (w, undef) = (word(&mut p, 4), p.m.undef(p.i32t));
+        let loose = p.m.bin(0, Bin::Add, w, undef);
+        let w = word(&mut p, 5);
+        let shifted = p.m.bin(0, Bin::Shl, w, seed);
+        let w = word(&mut p, 6);
+        let divided = p.m.bin(0, Bin::UDiv, w, seed);
+        for v in [loose, shifted, divided, seed] {
+            p.out(exit, v);
+        }
+        let (entry, size) = (p.m.blocks[0].body.clone(), p.m.insts.len());
+        let stats = p.remat();
+        assert_eq!(
+            (stats.programs, stats.kept, stats.undone, stats.moved),
+            (1, 0, 0, 0)
+        );
+        assert_eq!((&p.m.blocks[0].body, p.m.insts.len()), (&entry, size));
+    }
+
+    #[test]
+    fn programs_under_the_threshold_keep_every_instruction() {
+        // 92 live values run it whatever the console's count, 84 with 80 registers there,
+        // nothing with fewer than 64.
+        for (native, crowd, runs) in [
+            (None, 83, false),
+            (None, 84, true),
+            (Some(79), 83, false),
+            (Some(80), 75, false),
+            (Some(80), 76, true),
+            (Some(63), 200, false),
+        ] {
+            let (mut p, _, exit, _) = three_blocks(native, crowd);
+            let words: Vec<V> = (0..8).map(|k| p.word(0, k, 0)).collect();
+            for &w in &words {
+                p.out(exit, w);
+            }
+            let bodies: Vec<Vec<u32>> = p.m.blocks.iter().map(|b| b.body.clone()).collect();
+            let size = p.m.insts.len();
+            let stats = p.remat();
+            assert_eq!(stats.programs == 1, runs, "{native:?} {crowd}");
+            if !runs {
+                assert_eq!(stats, RematStats::ZERO);
+                assert_eq!(p.m.insts.len(), size);
+                assert!(
+                    p.m.blocks
+                        .iter()
+                        .zip(&bodies)
+                        .all(|(b, was)| b.body == *was)
+                );
+            } else {
+                assert_eq!(stats.moved, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_that_fails_its_measurement_is_undone_to_the_instruction() {
+        let (mut p, _, exit, _) = three_blocks(None, 100);
+        let (w, three) = (p.word(0, 0, 0), p.m.i32(3));
+        let scaled = p.m.bin(0, Bin::Mul, w, three);
+        p.out(exit, scaled);
+        let dump = |m: &Module| {
+            let blocks: Vec<_> = m
+                .blocks
+                .iter()
+                .map(|b| (b.phis.clone(), b.body.clone()))
+                .collect();
+            let insts: Vec<String> = m.insts.iter().map(|i| format!("{:?}", i.op)).collect();
+            (blocks, insts)
+        };
+        let was = dump(&p.m);
+        TEST_REMAT_UNDO.set(true);
+        let stats = p.remat();
+        TEST_REMAT_UNDO.set(false);
+        assert_eq!((stats.kept, stats.undone, stats.moved), (0, 1, 0));
+        assert_eq!(dump(&p.m), was);
+        // The same round, measured as it is, is kept.
+        assert_eq!(p.remat().moved, 1);
+    }
+
+    #[test]
+    fn a_round_that_leaves_the_fullest_block_as_full_costs_no_instruction() {
+        // Two bottlenecks in a row. The first reads the word itself, so only the second
+        // holds it without a read of it.
+        let build = |first: u32, second: u32| {
+            let mut p = Prog::new(None);
+            let [a, b, exit] = [(); 3].map(|()| p.block());
+            let seed = p.lane(0, 0);
+            let word = p.word(0, 0, 0);
+            p.m.terminate(0, Term::Br(a));
+            p.crowd(a, first, seed);
+            p.out(a, word);
+            p.m.terminate(a, Term::Br(b));
+            p.crowd(b, second, seed);
+            p.m.terminate(b, Term::Br(exit));
+            p.out(exit, word);
+            p.m.terminate(exit, Term::Ret);
+            (p, a, b)
+        };
+        // The fuller one reads it: the other would hold one value fewer, the program
+        // would not, and so nothing is made again.
+        let (mut p, a, b) = build(104, 100);
+        let bodies: Vec<Vec<u32>> = p.m.blocks.iter().map(|b| b.body.clone()).collect();
+        let size = p.m.insts.len();
+        let (peaks, peak) = p.peaks();
+        assert!(peaks[a] == peak && peaks[b] < peak && peaks[b] + 16 >= peak);
+        let stats = p.remat();
+        assert_eq!(
+            (stats.programs, stats.kept, stats.undone),
+            (1, 0, 1),
+            "{stats:?}"
+        );
+        assert_eq!((stats.moved, stats.added, stats.removed), (0, 0, 0));
+        assert_eq!(p.m.insts.len(), size);
+        assert!(
+            p.m.blocks
+                .iter()
+                .zip(&bodies)
+                .all(|(b, was)| b.body == *was)
+        );
+        assert_eq!(p.peaks(), (peaks, peak));
+        // The other way around the fullest block is the one relieved: the read behind
+        // it takes a copy, the read ahead of it the word as it was made.
+        let (mut p, a, b) = build(100, 104);
+        let (peaks, peak) = p.peaks();
+        assert!(peaks[b] == peak && peaks[a] < peak);
+        let stats = p.remat();
+        assert_eq!(
+            (stats.kept, stats.undone, stats.moved),
+            (1, 0, 1),
+            "{stats:?}"
+        );
+        assert_eq!((stats.added, stats.removed), (2, 0));
+        assert_eq!(p.peaks().1, peak - 1);
+    }
+
+    #[test]
+    fn a_round_that_only_makes_room_is_kept_once_the_next_lowers_the_peak() {
+        // Two bottlenecks as full as each other. `masked` takes four instructions to
+        // make again; it is held across both, and read between them and at the end.
+        // `sum` is made of it between them and held across the second.
+        let mut p = Prog::new(None);
+        let [first, between, second, exit] = [(); 4].map(|()| p.block());
+        let seed = p.lane(0, 0);
+        let (three, mask, one) = (p.m.i32(3), p.m.i32(0xff), p.m.i32(1));
+        let word = p.word(0, 0, 0);
+        let shifted = p.m.bin(0, Bin::Shl, word, three);
+        let masked = p.m.bin(0, Bin::And, shifted, mask);
+        p.m.terminate(0, Term::Br(first));
+        p.crowd(first, 100, seed);
+        p.m.terminate(first, Term::Br(between));
+        let sum = p.m.bin(between, Bin::Add, masked, one);
+        p.m.terminate(between, Term::Br(second));
+        p.crowd(second, 100, seed);
+        p.m.terminate(second, Term::Br(exit));
+        for v in [masked, sum] {
+            p.out(exit, v);
+        }
+        p.m.terminate(exit, Term::Ret);
+        let (peaks, peak) = p.peaks();
+        assert_eq!((peaks[first], peaks[second]), (peak, peak));
+        // The first round moves `masked` below the first bottleneck alone: with it,
+        // `sum` is an instruction too many to make again at the end. The second
+        // bottleneck is as full as it was, and so is the program. The next round finds
+        // the copy at the end as well, and `sum` beside it: now the program holds less,
+        // and both rounds are kept.
+        let stats = p.remat();
+        assert_eq!(
+            (stats.kept, stats.undone, stats.moved),
+            (2, 0, 3),
+            "{stats:?}"
+        );
+        assert_eq!((stats.added, stats.removed), (9, 9));
+        assert_eq!((stats.peak_before, stats.peak_after), (peak, peak - 1));
+        let (peaks, now) = p.peaks();
+        assert_eq!((now, peaks[second]), (peak - 1, peak - 2));
+        assert_eq!(p.calls(0, "dx.op.cbufferLoadLegacy.i32"), 0);
+        assert_eq!(p.calls(between, "dx.op.cbufferLoadLegacy.i32"), 0);
+        assert_eq!(p.calls(exit, "dx.op.cbufferLoadLegacy.i32"), 1);
+    }
+
+    #[test]
+    fn the_switch_and_the_rematerialization_switch_both_turn_it_off() {
+        let program = || {
+            let (mut p, _, exit, _) = three_blocks(None, 100);
+            let w = p.word(0, 0, 0);
+            p.out(exit, w);
+            p
+        };
+        let run = |on: bool, remat: bool| {
+            let mut p = program();
+            REMAT_STATS.set(RematStats::ZERO);
+            TEST_CROSS_BLOCK_REMAT.set(Some(on));
+            p.m.relieve_pressure(remat, true);
+            TEST_CROSS_BLOCK_REMAT.set(None);
+            well_formed(&p.m);
+            REMAT_STATS.get()
+        };
+        assert_eq!(run(false, true), RematStats::ZERO);
+        assert_eq!(run(true, false), RematStats::ZERO);
+        assert_eq!(run(true, true).moved, 1);
+    }
+
+    fn mix(x: u64) -> u64 {
+        let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn pick(seed: &mut u64, n: usize) -> usize {
+        *seed = mix(*seed);
+        (*seed >> 11) as usize % n
+    }
+
+    /// A value of one thread: a scalar's bits, or the lanes of a struct.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Val {
+        One(u64),
+        Many(Vec<u64>),
+    }
+
+    /// What one thread of the program wrote, and how often it ran each block.
+    #[derive(Debug, PartialEq)]
+    struct Ran {
+        out: Vec<u64>,
+        blocks: Vec<usize>,
+    }
+
+    /// Runs one thread of `m` in a world (the constant buffer's words, the textures'
+    /// texels and the thread's place) that `world` numbers.
+    fn run(m: &Module, world: u64) -> Ran {
+        fn value(m: &Module, vals: &[Option<Val>], v: V) -> Val {
+            match v {
+                V::Inst(i) => vals[i as usize].clone().expect("made before it is read"),
+                V::Const(c) => match &m.consts[c as usize] {
+                    (ty, Const::Int(x)) => {
+                        let bits = m.int_bits(*ty).expect("an integer");
+                        Val::One(*x as u64 & (!0 >> (64 - bits)))
+                    }
+                    (_, Const::Float(bits)) => Val::One(u64::from(*bits)),
+                    (_, Const::Half(bits)) => Val::One(u64::from(*bits)),
+                    (_, Const::Undef) => Val::One(0x0bad_5eed),
+                    // (a binding or the properties of a resource: by its name)
+                    (_, Const::Aggregate(_)) => Val::One(mix(u64::from(c) ^ 0xa66)),
+                },
+                V::Global(g) | V::Func(g) => Val::One(u64::from(g)),
+            }
+        }
+        let mut vals: Vec<Option<Val>> = vec![None; m.insts.len()];
+        let mut ran = Ran {
+            out: Vec::new(),
+            blocks: vec![0; m.blocks.len()],
+        };
+        let (mut b, mut from) = (0, usize::MAX);
+        for _ in 0..10_000 {
+            ran.blocks[b] += 1;
+            let blk = &m.blocks[b];
+            // (the joins of a block read all at once)
+            let joined: Vec<Val> = blk
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(incoming) = &m.insts[p as usize].op else {
+                        panic!("a join that is none")
+                    };
+                    let entry = incoming.iter().find(|e| e.1 == from).expect("an edge");
+                    value(m, &vals, entry.0)
+                })
+                .collect();
+            for (&p, v) in blk.phis.iter().zip(joined) {
+                vals[p as usize] = Some(v);
+            }
+            for &id in &blk.body {
+                let inst = &m.insts[id as usize];
+                let one = |v: V| match value(m, &vals, v) {
+                    Val::One(x) => x,
+                    Val::Many(_) => panic!("a struct read as a scalar"),
+                };
+                let bits = m.int_bits(inst.ty);
+                let narrow = |x: u64| x & (!0 >> (64 - bits.expect("an integer")));
+                let wide = |x: u64, bits: u32| ((x << (64 - bits)) as i64) >> (64 - bits);
+                let float = |x: u64| f32::from_bits(x as u32);
+                let made = match &inst.op {
+                    Op::Bin(op, a, b, _) => {
+                        let (x, y) = (one(*a), one(*b));
+                        Val::One(match bits {
+                            Some(n) => narrow(match op {
+                                Bin::Add => x.wrapping_add(y),
+                                Bin::Sub => x.wrapping_sub(y),
+                                Bin::Mul => x.wrapping_mul(y),
+                                Bin::And => x & y,
+                                Bin::Or => x | y,
+                                Bin::Xor => x ^ y,
+                                Bin::Shl => x << (y % u64::from(n)),
+                                Bin::LShr => x >> (y % u64::from(n)),
+                                Bin::AShr => (wide(x, n) >> (y % u64::from(n))) as u64,
+                                Bin::UDiv => x.checked_div(y).unwrap_or(!0),
+                                _ => panic!("not interpreted: {op:?}"),
+                            }),
+                            None => u64::from(
+                                match op {
+                                    Bin::Add => float(x) + float(y),
+                                    Bin::Sub => float(x) - float(y),
+                                    Bin::Mul => float(x) * float(y),
+                                    _ => panic!("not interpreted: {op:?}"),
+                                }
+                                .to_bits(),
+                            ),
+                        })
+                    }
+                    Op::Cast(cast, v) => {
+                        let x = one(*v);
+                        let from = m.int_bits(m.type_of(*v));
+                        Val::One(match cast {
+                            Cast::Bitcast | Cast::ZExt => x,
+                            Cast::Trunc => narrow(x),
+                            Cast::SExt => narrow(wide(x, from.expect("an integer")) as u64),
+                            Cast::UiToFp => u64::from((x as f32).to_bits()),
+                            Cast::SiToFp => {
+                                u64::from((wide(x, from.expect("an integer")) as f32).to_bits())
+                            }
+                            _ => panic!("not interpreted: {cast:?}"),
+                        })
+                    }
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (one(*a), one(*b));
+                        Val::One(u64::from(match *p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IULT => x < y,
+                            pred::IUGT => x > y,
+                            _ => panic!("not interpreted: predicate {p}"),
+                        }))
+                    }
+                    Op::Select(c, t, f) => value(m, &vals, if one(*c) & 1 != 0 { *t } else { *f }),
+                    Op::Extract(v, lane) => match value(m, &vals, *v) {
+                        Val::Many(lanes) => Val::One(lanes[*lane as usize]),
+                        Val::One(_) => panic!("a lane of a scalar"),
+                    },
+                    Op::Call(f, args) => {
+                        let name = m.funcs[*f as usize]
+                            .name
+                            .strip_prefix("dx.op.")
+                            .expect("an op");
+                        let a: Vec<u64> = args.iter().map(|&v| one(v)).collect();
+                        let hash = |tag: u64| a.iter().fold(mix(tag), |h, &x| mix(h ^ x));
+                        let read = |tag: u64| {
+                            let lanes = (0..4).map(|k| mix(hash(tag) ^ world ^ k) & 0xffff_ffff);
+                            Val::Many(lanes.collect())
+                        };
+                        match name.split('.').next().expect("a name") {
+                            "createHandleFromBinding" => Val::One(hash(1)),
+                            "createHandleFromHeap" => Val::One(hash(2)),
+                            "annotateHandle" => Val::One(hash(3)),
+                            "cbufferLoadLegacy" => read(4),
+                            "textureLoad" => read(5),
+                            "threadIdInGroup" => Val::One(mix(hash(6) ^ world) & 0xffff_ffff),
+                            // (of this thread alone here: no pass may move what it reads)
+                            "unary" => Val::One(mix(hash(7)) & 0xffff_ffff),
+                            "binary" => Val::One(match a[0] {
+                                39 => a[1].max(a[2]),
+                                40 => a[1].min(a[2]),
+                                code => panic!("not interpreted: binary {code}"),
+                            }),
+                            "storeOutput" => {
+                                ran.out.push(a[1]);
+                                Val::One(0)
+                            }
+                            other => panic!("not interpreted: {other}"),
+                        }
+                    }
+                    op => panic!("not interpreted: {op:?}"),
+                };
+                vals[id as usize] = Some(made);
+            }
+            from = b;
+            b = match blk.term.expect("a block that ends") {
+                Term::Ret => return ran,
+                Term::Br(t) => t,
+                Term::CondBr(c, t, f) => match value(m, &vals, c) {
+                    Val::One(x) if x & 1 != 0 => t,
+                    _ => f,
+                },
+            };
+        }
+        panic!("the program does not end")
+    }
+
+    /// What a block of a random program may read: integers, and views opened above it.
+    #[derive(Clone)]
+    struct Scope {
+        ints: Vec<V>,
+        views: Vec<V>,
+    }
+
+    /// A random program of branches, joins, loops and bottlenecks.
+    struct Random {
+        p: Prog,
+        seed: u64,
+        crowds: usize,
+    }
+
+    impl Random {
+        fn int(&mut self, scope: &Scope) -> V {
+            scope.ints[pick(&mut self.seed, scope.ints.len())]
+        }
+
+        /// One more value in block `b`, cheap or not.
+        fn define(&mut self, b: usize, scope: &mut Scope) {
+            let (a, c) = (self.int(scope), self.int(scope));
+            let k = 1 + pick(&mut self.seed, 7) as u32;
+            let (k, i32t, f32t) = (self.p.m.i32(k), self.p.i32t, self.p.f32t);
+            let m = &mut self.p.m;
+            let made = match pick(&mut self.seed, 16) {
+                0..=2 => {
+                    let (row, lane) = (pick(&mut self.seed, 6), pick(&mut self.seed, 4));
+                    self.p.word(b, row as u32, lane as u32)
+                }
+                3 => m.bin(b, Bin::Add, a, k),
+                4 => m.bin(b, Bin::Shl, a, k),
+                5 => m.bin(b, Bin::LShr, a, k),
+                6 => m.bin(b, Bin::And, a, c),
+                7 => m.bin(b, Bin::Mul, a, k),
+                8 => m.bin(b, Bin::Xor, a, c),
+                9 => {
+                    let i16t = m.int(16);
+                    let low = m.cast(b, Cast::Trunc, a, i16t);
+                    m.cast(b, Cast::SExt, low, i32t)
+                }
+                10 => {
+                    let wider = self
+                        .p
+                        .op(b, "dx.op.binary.i32", i32t, Attr::ReadNone, 39, &[a, c]);
+                    self.p.m.bin(b, Bin::Sub, wider, k)
+                }
+                11 => {
+                    // Float arithmetic between two casts: stays where it is.
+                    let (x, y) = (
+                        m.cast(b, Cast::Bitcast, a, f32t),
+                        m.cast(b, Cast::UiToFp, c, f32t),
+                    );
+                    let product = m.bin(b, Bin::Mul, x, y);
+                    m.cast(b, Cast::Bitcast, product, i32t)
+                }
+                12 => {
+                    let x = m.cast(b, Cast::Bitcast, a, f32t);
+                    let slope = self.p.ddx(b, x);
+                    self.p.m.cast(b, Cast::Bitcast, slope, i32t)
+                }
+                13 => {
+                    let index = m.bin(b, Bin::Add, a, k);
+                    let view = self.p.view(b, index, pick(&mut self.seed, 4) == 0);
+                    scope.views.push(view);
+                    index
+                }
+                14 if !scope.views.is_empty() => {
+                    let view = scope.views[pick(&mut self.seed, scope.views.len())];
+                    let texel = self.p.texel(b, view, a);
+                    self.p.m.cast(b, Cast::Bitcast, texel, i32t)
+                }
+                _ => m.bin(b, Bin::Or, a, c),
+            };
+            scope.ints.push(made);
+        }
+
+        /// Fills block `b` and what follows it, `depth` branches or loops down; returns
+        /// the block control leaves by, not yet ended.
+        fn fill(&mut self, mut b: usize, scope: &mut Scope, depth: usize) -> usize {
+            let steps = if depth == 0 { 6 } else { 2 } + pick(&mut self.seed, 4);
+            for _ in 0..steps {
+                let i32t = self.p.i32t;
+                let (zero, one) = (self.p.m.i32(0), self.p.m.i32(1));
+                match pick(&mut self.seed, 12) {
+                    0..=4 => {
+                        for _ in 0..1 + pick(&mut self.seed, 4) {
+                            self.define(b, scope);
+                        }
+                    }
+                    5 => {
+                        let v = self.int(scope);
+                        self.p.out(b, v);
+                    }
+                    6 | 7 if self.crowds < 4 => {
+                        self.crowds += 1;
+                        let (n, from) = (90 + pick(&mut self.seed, 24) as u32, self.int(scope));
+                        self.p.crowd(b, n, from);
+                    }
+                    8 | 9 if depth < 3 => {
+                        // Two ways (one of them may be an empty block) and a join.
+                        let bit = self.int(scope);
+                        let bit = self.p.m.bin(b, Bin::And, bit, one);
+                        let c = self.p.m.cmp(b, pred::NE, bit, zero);
+                        let [left, right, join] = [(); 3].map(|()| self.p.block());
+                        self.p.m.terminate(b, Term::CondBr(c, left, right));
+                        let (mut l, mut r) = (scope.clone(), scope.clone());
+                        let left = self.fill(left, &mut l, depth + 1);
+                        let right = match pick(&mut self.seed, 3) {
+                            0 => right,
+                            _ => self.fill(right, &mut r, depth + 1),
+                        };
+                        let joined = self.p.m.phi(join, i32t);
+                        let (x, y) = (self.int(&l), self.int(&r));
+                        self.p.m.set_phi(joined, vec![(x, left), (y, right)]);
+                        self.p.m.terminate(left, Term::Br(join));
+                        self.p.m.terminate(right, Term::Br(join));
+                        scope.ints.push(joined);
+                        b = join;
+                    }
+                    10 if depth < 2 => {
+                        // A loop that goes round two to four times, with a sum of its own.
+                        let [head, exit] = [(); 2].map(|()| self.p.block());
+                        self.p.m.terminate(b, Term::Br(head));
+                        let (i, sum) = (self.p.m.phi(head, i32t), self.p.m.phi(head, i32t));
+                        let mut inner = scope.clone();
+                        inner.ints.extend([i, sum]);
+                        let first = self.int(scope);
+                        let last = self.fill(head, &mut inner, depth + 1);
+                        let term = self.int(&inner);
+                        let next = self.p.m.bin(last, Bin::Add, i, one);
+                        let total = self.p.m.bin(last, Bin::Xor, sum, term);
+                        let rounds = self.p.m.i32(2 + pick(&mut self.seed, 3) as u32);
+                        let c = self.p.m.cmp(last, pred::IULT, next, rounds);
+                        self.p.m.terminate(last, Term::CondBr(c, head, exit));
+                        self.p.m.set_phi(i, vec![(zero, b), (next, last)]);
+                        self.p.m.set_phi(sum, vec![(first, b), (total, last)]);
+                        scope.ints.push(total);
+                        b = exit;
+                    }
+                    _ => self.define(b, scope),
+                }
+            }
+            b
+        }
+
+        fn program(seed: u64) -> Prog {
+            let mut r = Self {
+                p: Prog::new(None),
+                seed: mix(seed),
+                crowds: 0,
+            };
+            let mut scope = Scope {
+                ints: vec![r.p.lane(0, 0), r.p.lane(0, 1)],
+                views: Vec::new(),
+            };
+            for _ in 0..6 {
+                r.define(0, &mut scope);
+            }
+            let last = r.fill(0, &mut scope, 0);
+            if r.crowds == 0 {
+                let from = r.int(&scope);
+                r.p.crowd(last, 100, from);
+            }
+            // Everything still in reach is read at the end, so that much is held to it.
+            let end = r.p.block();
+            r.p.m.terminate(last, Term::Br(end));
+            let x = scope.ints[0];
+            for view in scope.views.clone() {
+                let texel = r.p.texel(end, view, x);
+                r.p.out(end, texel);
+            }
+            for v in scope.ints.clone() {
+                r.p.out(end, v);
+            }
+            r.p.m.terminate(end, Term::Ret);
+            r.p
+        }
+    }
+
+    /// The differential test: a thread of any program writes the same values in the same
+    /// order with the pass as without, in any world, and no copy runs more often than
+    /// the instruction it is a copy of did.
+    #[test]
+    fn a_thread_of_any_program_writes_what_it_wrote_before() {
+        let (mut programs, mut moved, mut removed, mut in_loops, mut partial) = (0, 0, 0, 0, 0);
+        let mut undone = 0;
+        for seed in 0..600u64 {
+            let plain = Random::program(seed);
+            let mut p = Random::program(seed);
+            well_formed(&plain.m);
+            let size = plain.m.insts.len();
+            let stats = p.remat();
+            let copies = REMAT_COPIES.with(|c| c.borrow().clone());
+            undone += stats.undone;
+            programs += stats.programs;
+            moved += stats.moved;
+            removed += stats.removed;
+            partial += usize::from(stats.added > 0 && stats.removed == 0);
+            // Where each original stood: in the program as it was, or (a copy of an
+            // earlier round) where that round put it.
+            let mut home = vec![usize::MAX; p.m.insts.len()];
+            for (b, blk) in plain.m.blocks.iter().enumerate() {
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    home[id as usize] = b;
+                }
+            }
+            for &(original, copy, at) in &copies {
+                assert!(original < copy && copy as usize >= size);
+                home[copy as usize] = at;
+            }
+            // The whole of `relieve_pressure` with it, too.
+            let mut whole = Random::program(seed);
+            TEST_CROSS_BLOCK_REMAT.set(Some(true));
+            whole.m.relieve_pressure(true, true);
+            TEST_CROSS_BLOCK_REMAT.set(None);
+            well_formed(&whole.m);
+            for world in 0..5 {
+                let world = mix(seed << 8 | world);
+                let (was, now) = (run(&plain.m, world), run(&p.m, world));
+                assert_eq!(was, now, "seed {seed} in world {world:#x}");
+                assert_eq!(
+                    was.out,
+                    run(&whole.m, world).out,
+                    "seed {seed} in world {world:#x}"
+                );
+                for &(original, _, at) in &copies {
+                    let before = was.blocks[home[original as usize]];
+                    assert!(
+                        now.blocks[at] <= before,
+                        "seed {seed}: a copy in block {at}"
+                    );
+                    in_loops += usize::from(before > 1);
+                }
+            }
+        }
+        // The programs are worth the test: most are over the threshold, and values move
+        // in them by the thousand, some inside loops, some with reads on both sides; and
+        // rounds that lowered no peak were undone, with the same written all the same.
+        assert!(programs >= 500, "{programs} programs over the threshold");
+        assert!(
+            moved >= 2000 && removed >= 800,
+            "{moved} moved, {removed} removed"
+        );
+        assert!(
+            in_loops >= 50 && partial >= 20,
+            "{in_loops} in loops, {partial} partial"
+        );
+        assert!(undone >= 50, "{undone} rounds undone");
     }
 }

@@ -14,9 +14,10 @@
 // - Branches on flag bits that no path sets, and on quad reads of a constant, are gone.
 // - Everything after the last quad read (layer blend, packing, export) is skipped by helper lanes.
 //
-// Bound through the lists (t252, t253), so it needs no sidecar.
-// TEXCOORD22 (register 11.w), which the program never reads, is not declared: dxc would pack it into 6.w,
-// away from where the vertex stage writes it. Every other input keeps its register.
+// Fixed table descriptors use the promoted bindings declared beside this shader.
+// Dynamic material descriptors still index the resource heap.
+// The paired declarations keep TEXCOORD10 and TEXCOORD22 in register 11.
+// TEXCOORD10 is explicitly evaluated at the pixel center where it is used.
 
 // DXC calls any gradient fed by a quad read wave-sensitive. The console program samples at such
 // coordinates itself, and a quad read is as well defined there as the gradient is.
@@ -29,39 +30,36 @@ cbuffer UserData : register(b0, space0)
     uint4 ud[4];
 };
 
-ByteAddressBuffer t_tables : register(t252, space1);
-ByteAddressBuffer t_shifts : register(t253, space1);
+// The host supplies packed two-bit raw-view biases in user dword 15.
+cbuffer cbMatConstants : register(b128, space1) { uint4 cbMat[22]; };
+cbuffer cbFlagsConstants : register(b129, space1) { uint4 cbFlags[1]; };
 
-static const uint SHIFT_MAX_SLOT = 2097151u;
+ByteAddressBuffer frameBuf : register(t128, space1);
+ByteAddressBuffer buf_a41 : register(t129, space1);
+ByteAddressBuffer buf_b8 : register(t130, space1);
+ByteAddressBuffer wetBuf : register(t131, space1);
+ByteAddressBuffer objBuf : register(t132, space1);
+ByteAddressBuffer layerBuf : register(t0, space2);
+ByteAddressBuffer buf_a42 : register(t1, space2);
+ByteAddressBuffer texTable : register(t2, space2);
+ByteAddressBuffer buf_a85 : register(t3, space2);
+ByteAddressBuffer matBuf : register(t4, space2);
+ByteAddressBuffer primBuf : register(t5, space2);
+ByteAddressBuffer buf_a14 : register(t6, space2);
+ByteAddressBuffer objTable : register(t7, space2);
+ByteAddressBuffer jitterBuf : register(t8, space2);
+
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
-ByteAddressBuffer open_cbv(uint w, out uint base_off)
+uint raw_bias(uint field)
 {
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
-
-ByteAddressBuffer open_raw(uint w, out uint base_off)
-{
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
+    return ((ud[3 + ud[0].x].w >> (field * 2u)) & 3u) * 4u;
 }
 
 uint raw_off(uint base_off, uint off)
 {
     uint sum = base_off + off;
     return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
-}
-
-uint cb_off(uint base_off, uint off)
-{
-    return min(base_off + off, RAW_MAX_OFFSET);
 }
 
 uint title_slot(uint idx)
@@ -116,7 +114,8 @@ struct PSInput
     linear float3 tc13 : TEXCOORD13;
     linear float4 tc5 : TEXCOORD5;
     linear float4 tc6 : TEXCOORD6;
-    linear float3 tc10 : TEXCOORD10;
+    centroid float3 tc10 : TEXCOORD10;
+    centroid float tc22 : TEXCOORD22;
     linear float4 tc19 : TEXCOORD19;
 };
 
@@ -140,26 +139,16 @@ PSOutput main(PSInput i)
     PSOutput o = (PSOutput)0;
     uint3 r280 = 0u;
     uint3 r286 = 0u;
-    const uint tabC0 = t_tables.Load(((ud[2].z >> 5u) + 0u) << 2u);
-    const uint tabB10 = t_tables.Load(((ud[2].y >> 5u) + 10u) << 2u);
-    const uint2 tabB2 = t_tables.Load2(((ud[2].y >> 5u) + 2u) << 2u);
-    const uint2 tabA85 = t_tables.Load2(((ud[2].x >> 5u) + 85u) << 2u);
-    const uint tabA46 = t_tables.Load(((ud[2].x >> 5u) + 46u) << 2u);
-    uint texTable_at;
-    ByteAddressBuffer texTable = open_raw(tabA46, texTable_at);
-    uint matBuf_at;
-    ByteAddressBuffer matBuf = open_raw(tabA85.y, matBuf_at);
-    uint primBuf_at;
-    ByteAddressBuffer primBuf = open_raw(tabB2.y, primBuf_at);
-    uint cbFlags_at;
-    ByteAddressBuffer cbFlags = open_cbv(tabB10, cbFlags_at);
-    uint cbMat_at;
-    ByteAddressBuffer cbMat = open_cbv(tabC0, cbMat_at);
-    const uint4 r27 = matBuf.Load4(raw_off(matBuf_at, ud[3].z + 48u));
-    const uint4 r5 = matBuf.Load4(raw_off(matBuf_at, ud[3].z));
-    const uint3 r31 = matBuf.Load3(raw_off(matBuf_at, ud[3].z + 68u));
-    const uint r8 = cbFlags.Load(cb_off(cbFlags_at, 0u));
-    const uint4 r10 = cbMat.Load4(cb_off(cbMat_at, 8u));
+
+
+
+
+
+    const uint4 r27 = matBuf.Load4(raw_off(raw_bias(11u), ud[3 + ud[0].x].z + 48u));
+    const uint4 r5 = matBuf.Load4(raw_off(raw_bias(11u), ud[3 + ud[0].x].z));
+    const uint3 r31 = matBuf.Load3(raw_off(raw_bias(11u), ud[3 + ud[0].x].z + 68u));
+    const uint r8 = cbFlags[0].x;
+    const uint4 r10 = uint4(cbMat[0].z, cbMat[0].w, cbMat[1].x, cbMat[1].y);
     const bool v111 = r10.w == 0x3f800000u;
     const float v131 = select(v111, i.tc0.x, i.tc0.z);
     const float v136 = select(v111, i.tc0.y, i.tc0.w);
@@ -182,7 +171,7 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint3 r37 = primBuf.Load3(raw_off(primBuf_at, (v249 * 16u)));
+        const uint3 r37 = primBuf.Load3(raw_off(raw_bias(10u), (v249 * 16u)));
         const uint v326 = r37.z >> 16u;
         float p391;
         float p392;
@@ -190,11 +179,11 @@ PSOutput main(PSInput i)
         if (0u != v326)
         {
             const uint v329 = v326 * 64u;
-            const uint r40 = texTable.Load(raw_off(texTable_at, v329 + 36u));
+            const uint r40 = texTable.Load(raw_off(raw_bias(13u), v329 + 36u));
             [branch]
             if (0u != r40)
             {
-                const uint4 r42 = texTable.Load4(raw_off(texTable_at, v329));
+                const uint4 r42 = texTable.Load4(raw_off(raw_bias(13u), v329));
                 const uint v349 = r42.x & 255u;
                 const bool v350 = v349 > 2u;
                 const bool v351 = v349 > 3u;
@@ -224,11 +213,11 @@ PSOutput main(PSInput i)
         if (0u != v399)
         {
             const uint v402 = v399 * 64u;
-            const uint r47 = texTable.Load(raw_off(texTable_at, v402 + 36u));
+            const uint r47 = texTable.Load(raw_off(raw_bias(13u), v402 + 36u));
             [branch]
             if (0u != r47)
             {
-                const uint4 r49 = texTable.Load4(raw_off(texTable_at, v402));
+                const uint4 r49 = texTable.Load4(raw_off(raw_bias(13u), v402));
                 const uint v422 = r49.x & 255u;
                 const bool v423 = v422 > 2u;
                 const bool v424 = v422 > 3u;
@@ -254,31 +243,19 @@ PSOutput main(PSInput i)
         p470 = p466;
         p471 = p467;
     }
-    const uint3 tabB6 = t_tables.Load3(((ud[2].y >> 5u) + 6u) << 2u);
-    const uint tabA89 = t_tables.Load(((ud[2].x >> 5u) + 89u) << 2u);
-    const uint tabA80 = t_tables.Load(((ud[2].x >> 5u) + 80u) << 2u);
-    const uint tabA14 = t_tables.Load(((ud[2].x >> 5u) + 14u) << 2u);
-    uint buf_a14_at;
-    ByteAddressBuffer buf_a14 = open_raw(tabA14, buf_a14_at);
-    uint layerBuf_at;
-    ByteAddressBuffer layerBuf = open_raw(tabA80, layerBuf_at);
-    uint buf_a85_at;
-    ByteAddressBuffer buf_a85 = open_raw(tabA85.x, buf_a85_at);
-    uint objTable_at;
-    ByteAddressBuffer objTable = open_raw(tabA89, objTable_at);
-    uint objBuf_at;
-    ByteAddressBuffer objBuf = open_raw(tabB2.x, objBuf_at);
-    uint buf_b8_at;
-    ByteAddressBuffer buf_b8 = open_raw(tabB6.z, buf_b8_at);
-    const uint r19 = objBuf.Load(raw_off(objBuf_at, 20u));
+
+
+
+
+    const uint r19 = objBuf.Load(raw_off(raw_bias(4u), 20u));
     const uint v83 = r19 * 48u;
-    const uint r25 = objTable.Load(raw_off(objTable_at, v83 + 36u));
+    const uint r25 = objTable.Load(raw_off(raw_bias(8u), v83 + 36u));
     const uint v481 = r25 >> 16u;
     const uint v483 = i.col3 & 255u;
-    const uint r14 = objTable.Load(raw_off(objTable_at, v83 + 12u));
+    const uint r14 = objTable.Load(raw_off(raw_bias(8u), v83 + 12u));
     const uint v503 = r14 >> 16u;
-    const uint2 r16 = matBuf.Load2(raw_off(matBuf_at, ud[3].z + 16u));
-    const uint3 r21 = matBuf.Load3(raw_off(matBuf_at, ud[3].z + 32u));
+    const uint2 r16 = matBuf.Load2(raw_off(raw_bias(11u), ud[3 + ud[0].x].z + 16u));
+    const uint3 r21 = matBuf.Load3(raw_off(raw_bias(11u), ud[3 + ud[0].x].z + 32u));
     uint p1172;
     float p1173;
     [branch]
@@ -289,7 +266,7 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r65 = buf_a14.Load(raw_off(buf_a14_at, (v503 << 5u) + 24u));
+        const uint r65 = buf_a14.Load(raw_off(raw_bias(9u), (v503 << 5u) + 24u));
         uint p574;
         [branch]
         if ((r65 & 0x20000u) == 0u)
@@ -298,13 +275,13 @@ PSOutput main(PSInput i)
         }
         else
         {
-            const uint r69 = buf_b8.Load(raw_off(buf_b8_at, 1024u));
-            const uint r67 = buf_a85.Load(raw_off(buf_a85_at, ((r69 + v483) * 100u) + 48u));
+            const uint r69 = buf_b8.Load(raw_off(raw_bias(2u), 1024u));
+            const uint r67 = buf_a85.Load(raw_off(raw_bias(12u), ((r69 + v483) * 100u) + 48u));
             p574 = select(1u == ((r67 >> 3u) & 1u), 0xffffffffu, 0u);
         }
         const uint v581 = v481 * 1580u;
-        const uint r75 = layerBuf.Load(raw_off(layerBuf_at, v581 + 956u));
-        const uint4 r71 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 484u));
+        const uint r75 = layerBuf.Load(raw_off(raw_bias(15u), v581 + 956u));
+        const uint4 r71 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 484u));
         const float v596 = mul0(asfloat(r75), asfloat(r71.x));
         Texture2D<float4> tx611 = ResourceDescriptorHeap[title_slot(r31.y)];
         const float4 v611 = tx611.Sample(samp67, float2(mul0(v596, i.tc0.z), mul0(v596, i.tc0.w)));
@@ -367,7 +344,7 @@ PSOutput main(PSInput i)
         [branch]
         if ((r8 & 4u) == 0u)
         {
-            const uint2 r105 = layerBuf.Load2(raw_off(layerBuf_at, v581 + 736u));
+            const uint2 r105 = layerBuf.Load2(raw_off(raw_bias(15u), v581 + 736u));
             p1007 = mul0((-0.5f) + select(r105.y == 2u, p697, select(r105.y == 1u, p696, p695)), saturate((0.5f - v964) * 2.0f));
             p1008 = mul0((-0.5f) + select(r105.x == 2u, p697, select(r105.x == 1u, p696, p695)), saturate((v964 + (-0.5f)) * 2.0f));
         }
@@ -376,26 +353,26 @@ PSOutput main(PSInput i)
             p1007 = 0.0f;
             p1008 = 0.0f;
         }
-        const uint r116 = layerBuf.Load(raw_off(layerBuf_at, v581 + 552u));
-        const uint r63 = primBuf.Load(raw_off(primBuf_at, (v249 * 16u) + 4u));
+        const uint r116 = layerBuf.Load(raw_off(raw_bias(15u), v581 + 552u));
+        const uint r63 = primBuf.Load(raw_off(raw_bias(10u), (v249 * 16u) + 4u));
         const uint v522 = r63 & 0xffffu;
-        const uint2 r113 = layerBuf.Load2(raw_off(layerBuf_at, v581 + 440u));
-        const uint4 r108 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 412u));
-        const uint4 r87 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 516u));
+        const uint2 r113 = layerBuf.Load2(raw_off(raw_bias(15u), v581 + 440u));
+        const uint4 r108 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 412u));
+        const uint4 r87 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 516u));
         const float v731 = q16(i.col1.x);
         const float v779 = saturate(mul0(mad(-asfloat(r87.y), 1.0f, v731), rcp(asfloat(r87.z) - asfloat(r87.y))));
-        const uint4 r95 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 828u));
-        const uint4 r79 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 392u));
+        const uint4 r95 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 828u));
+        const uint4 r79 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 392u));
         const float v921 = mul0(asfloat(r79.y), mul0(asfloat(r95.z), mul0(exp2(mul0(asfloat(r95.w), log2((v779 * v779) * mad(v779, -2.0f, 3.0f)))), v611.y)));
-        const uint4 r84 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 500u));
+        const uint4 r84 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 500u));
         const float v792 = saturate(mul0(mad(-asfloat(r84.w), 1.0f, v731), rcp(asfloat(r87.x) - asfloat(r84.w))));
-        const uint4 r100 = layerBuf.Load4(raw_off(layerBuf_at, v581 + 844u));
+        const uint4 r100 = layerBuf.Load4(raw_off(raw_bias(15u), v581 + 844u));
         const float v911 = mul0(asfloat(r79.z), mul0(asfloat(r100.x), mul0(exp2(mul0(asfloat(r100.y), log2((v792 * v792) * mad(v792, -2.0f, 3.0f)))), v611.z)));
         const float v1054 = mul0(asfloat(r113.y), saturate(mul0(mad(1.0f - v297.y, v964, -asfloat(r116)), rcp(1.0f - asfloat(r116)))));
-        const uint2 r92 = layerBuf.Load2(raw_off(layerBuf_at, v581 + 532u));
+        const uint2 r92 = layerBuf.Load2(raw_off(raw_bias(15u), v581 + 532u));
         const float v764 = saturate(mul0(mad(-asfloat(r87.w), 1.0f, v731), rcp(asfloat(r92.x) - asfloat(r87.w))));
         const float v874 = mul0(asfloat(r79.x), mul0(asfloat(r95.x), mul0(exp2(mul0(asfloat(r95.y), log2((v764 * v764) * mad(v764, -2.0f, 3.0f)))), v611.x)));
-        const uint r77 = layerBuf.Load(raw_off(layerBuf_at, v581 + 352u));
+        const uint r77 = layerBuf.Load(raw_off(raw_bias(15u), v581 + 352u));
         const float v1072 = mad(asfloat(r108.x), p1008, max(max(max(v874, mul0(asfloat(r77), mul0(v611.x, select(0xffffffffu == p574, 0.0f, 1.0f)))), v1054), max(v921, v911)));
         const float v1083 = saturate(mad(asfloat(r108.w), p959, mad(asfloat(r108.z), p961, mad(asfloat(r108.y), p960, mad(asfloat(r113.x), p1007, v1072)))));
         float p1136;
@@ -407,11 +384,11 @@ PSOutput main(PSInput i)
         else
         {
             const uint v523 = v522 * 64u;
-            const uint r118 = texTable.Load(raw_off(texTable_at, v523 + 36u));
+            const uint r118 = texTable.Load(raw_off(raw_bias(13u), v523 + 36u));
             [branch]
             if (0u != r118)
             {
-                const uint4 r58 = texTable.Load4(raw_off(texTable_at, v523));
+                const uint4 r58 = texTable.Load4(raw_off(raw_bias(13u), v523));
                 const uint v531 = r58.x & 255u;
                 const bool v536 = v531 == 1u;
                 const bool v533 = v531 > 3u;
@@ -429,7 +406,7 @@ PSOutput main(PSInput i)
         }
         const float v771 = saturate(mul0(mad(-asfloat(r71.w), 1.0f, v731), rcp(asfloat(r84.x) - asfloat(r71.w))));
         const float v916 = mul0(asfloat(r79.w), mul0(asfloat(r100.z), mul0(exp2(mul0(asfloat(r100.w), log2((v771 * v771) * mad(-2.0f, v771, 3.0f)))), v611.z)));
-        const uint2 r120 = layerBuf.Load2(raw_off(layerBuf_at, v581 + 700u));
+        const uint2 r120 = layerBuf.Load2(raw_off(raw_bias(15u), v581 + 700u));
         p1172 = asuint(mul0(asfloat(r92.y), v916));
         p1173 = mul0(asfloat(r92.y), mad(asfloat(r120.y) - asfloat(r120.x), max(p1136, v916), asfloat(r120.x)));
     }
@@ -447,7 +424,7 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r123 = primBuf.Load(raw_off(primBuf_at, (v249 * 16u) + 4u));
+        const uint r123 = primBuf.Load(raw_off(raw_bias(10u), (v249 * 16u) + 4u));
         const uint v1185 = r123 >> 16u;
         float p1266;
         float p1267;
@@ -457,11 +434,11 @@ PSOutput main(PSInput i)
         if (0u != v1185)
         {
             const uint v1188 = v1185 * 64u;
-            const uint r125 = texTable.Load(raw_off(texTable_at, v1188 + 36u));
+            const uint r125 = texTable.Load(raw_off(raw_bias(13u), v1188 + 36u));
             [branch]
             if (0u != r125)
             {
-                const uint4 r127 = texTable.Load4(raw_off(texTable_at, v1188));
+                const uint4 r127 = texTable.Load4(raw_off(raw_bias(13u), v1188));
                 const uint v1208 = r127.x & 255u;
                 const bool v1209 = v1208 > 2u;
                 const bool v1210 = v1208 > 3u;
@@ -498,14 +475,14 @@ PSOutput main(PSInput i)
         p1276 = p1270;
     }
     const uint v1287 = v481 * 1580u;
-    const uint r151 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 956u));
-    const uint r153 = buf_b8.Load(raw_off(buf_b8_at, 1024u));
-    const uint2 r148 = cbMat.Load2(cb_off(cbMat_at, 208u));
+    const uint r151 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 956u));
+    const uint r153 = buf_b8.Load(raw_off(raw_bias(2u), 1024u));
+    const uint2 r148 = cbMat[13].xy;
     const uint v1304 = r153 + v483;
     const bool v1308 = or(asfloat(r148.y) < 0.0f, asfloat(r148.y) > 0.0f);
     const uint v1309 = v1304 * 100u;
-    const uint4 r132 = buf_a85.Load4(raw_off(buf_a85_at, v1309 + 20u));
-    const uint4 r137 = buf_a85.Load4(raw_off(buf_a85_at, v1309 + 36u));
+    const uint4 r132 = buf_a85.Load4(raw_off(raw_bias(12u), v1309 + 20u));
+    const uint4 r137 = buf_a85.Load4(raw_off(raw_bias(12u), v1309 + 36u));
     const float v286 = mul0(asfloat(r10.y), mad(saturate((-0.0019607844f) + v156.x), 2.0f, -1.0f));
     const float v1325 = select(v1308, v286, 0.0f);
     const float v312 = mul0(asfloat(r10.y), mad(saturate((-0.0019607844f) + v156.y), 2.0f, -1.0f));
@@ -557,12 +534,12 @@ PSOutput main(PSInput i)
         }
         else
         {
-            const uint4 r155 = buf_a85.Load4(raw_off(buf_a85_at, v1309 + 52u));
-            const uint4 r158 = buf_a85.Load4(raw_off(buf_a85_at, v1309 + 68u));
-            const uint2 r161 = buf_a85.Load2(raw_off(buf_a85_at, v1309 + 84u));
+            const uint4 r155 = buf_a85.Load4(raw_off(raw_bias(12u), v1309 + 52u));
+            const uint4 r158 = buf_a85.Load4(raw_off(raw_bias(12u), v1309 + 68u));
+            const uint2 r161 = buf_a85.Load2(raw_off(raw_bias(12u), v1309 + 84u));
             Texture2D<float4> tx1473 = ResourceDescriptorHeap[title_slot(r21.z)];
             const float4 v1473 = tx1473.Sample(samp67, float2(v1391, v1392));
-            const uint r164 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 544u));
+            const uint r164 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 544u));
             const float v1485 = (float)((r132.y >> 8u) & 255u);
             const float v1489 = (float)((r132.z >> 8u) & 255u);
             const float v1493 = (float)((r132.w >> 8u) & 255u);
@@ -716,9 +693,9 @@ PSOutput main(PSInput i)
         {
             const float v2080 = q16(i.col0.z);
             const float v2081 = q16(i.col0.y);
-            const uint3 r166 = buf_a85.Load3(raw_off(buf_a85_at, v1309 + 8u));
-            const uint r170 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 72u));
-            const uint r172 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 548u));
+            const uint3 r166 = buf_a85.Load3(raw_off(raw_bias(12u), v1309 + 8u));
+            const uint r170 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 72u));
+            const uint r172 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 548u));
             const float v1328 = mad(asfloat(r151), f16tof32(r132.x), 0.0f);
             Texture2D<float4> tx2130 = ResourceDescriptorHeap[title_slot(r31.z)];
             const float4 v2130 = tx2130.Sample(samp67, float2(mad(0.003921569f, (float)((r132.x >> 16u) & 255u), mul0(v1328, i.tc0.z)), mad(0.003921569f, (float)(r132.x >> 24u), mul0(v1328, i.tc0.w))));
@@ -822,7 +799,7 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r174 = primBuf.Load(raw_off(primBuf_at, (v249 * 16u) + 8u));
+        const uint r174 = primBuf.Load(raw_off(raw_bias(10u), (v249 * 16u) + 8u));
         const uint v2322 = r174 & 0xffffu;
         float p2855;
         float p2856;
@@ -845,7 +822,7 @@ PSOutput main(PSInput i)
         if (0u != v2322)
         {
             const uint v2327 = v2322 * 64u;
-            const uint4 r176 = texTable.Load4(raw_off(texTable_at, v2327));
+            const uint4 r176 = texTable.Load4(raw_off(raw_bias(13u), v2327));
             const uint v2335 = r176.x & 255u;
             const bool v2336 = v2335 > 2u;
             const bool v2337 = v2335 > 3u;
@@ -877,7 +854,7 @@ PSOutput main(PSInput i)
             }
             else
             {
-                const uint4 r181 = texTable.Load4(raw_off(texTable_at, v2327 + 36u));
+                const uint4 r181 = texTable.Load4(raw_off(raw_bias(13u), v2327 + 36u));
                 const bool v2382 = 0u != r181.x;
                 float p2799;
                 float p2800;
@@ -909,8 +886,8 @@ PSOutput main(PSInput i)
                     [branch]
                     if (or(0.0f < asfloat(r181.w), 0.0f > asfloat(r181.w)))
                     {
-                        const uint4 r189 = texTable.Load4(raw_off(texTable_at, v2327 + 16u));
-                        const uint r194 = texTable.Load(raw_off(texTable_at, v2327 + 32u));
+                        const uint4 r189 = texTable.Load4(raw_off(raw_bias(13u), v2327 + 16u));
+                        const uint r194 = texTable.Load(raw_off(raw_bias(13u), v2327 + 32u));
                         const float v2482 = 0.003921569f * v2390.x;
                         const float v2485 = 0.003921569f * v2390.y;
                         const float v2511 = 0.003921569f * ((float)(r189.y >> 24u));
@@ -943,8 +920,8 @@ PSOutput main(PSInput i)
                     }
                     else
                     {
-                        const uint r185 = texTable.Load(raw_off(texTable_at, v2327 + 16u));
-                        const uint r187 = texTable.Load(raw_off(texTable_at, v2327 + 32u));
+                        const uint r185 = texTable.Load(raw_off(raw_bias(13u), v2327 + 16u));
+                        const uint r187 = texTable.Load(raw_off(raw_bias(13u), v2327 + 32u));
                         const float v2421 = mul0(v2390.x, v2390.w);
                         const float v2425 = mul0(v2390.y, v2390.w);
                         const float v2430 = mul0(v2390.z, v2390.w);
@@ -1107,7 +1084,7 @@ PSOutput main(PSInput i)
     [branch]
     if (go2876)
     {
-        const uint r196 = primBuf.Load(raw_off(primBuf_at, (v249 * 16u)));
+        const uint r196 = primBuf.Load(raw_off(raw_bias(10u), (v249 * 16u)));
         const uint v2904 = r196 & 0xffffu;
         float p3489;
         float p3490;
@@ -1128,7 +1105,7 @@ PSOutput main(PSInput i)
         if (0u != v2904)
         {
             const uint v2909 = v2904 * 64u;
-            const uint4 r198 = texTable.Load4(raw_off(texTable_at, v2909));
+            const uint4 r198 = texTable.Load4(raw_off(raw_bias(13u), v2909));
             const uint v2917 = r198.x & 255u;
             const bool v2918 = v2917 > 2u;
             const bool v2919 = v2917 > 3u;
@@ -1158,7 +1135,7 @@ PSOutput main(PSInput i)
             }
             else
             {
-                const uint4 r203 = texTable.Load4(raw_off(texTable_at, v2909 + 36u));
+                const uint4 r203 = texTable.Load4(raw_off(raw_bias(13u), v2909 + 36u));
                 const bool v2965 = 0u != r203.x;
                 float p3436;
                 float p3437;
@@ -1190,8 +1167,8 @@ PSOutput main(PSInput i)
                     [branch]
                     if (or(0.0f < asfloat(r203.w), 0.0f > asfloat(r203.w)))
                     {
-                        const uint4 r211 = texTable.Load4(raw_off(texTable_at, v2909 + 16u));
-                        const uint r216 = texTable.Load(raw_off(texTable_at, v2909 + 32u));
+                        const uint4 r211 = texTable.Load4(raw_off(raw_bias(13u), v2909 + 16u));
+                        const uint r216 = texTable.Load(raw_off(raw_bias(13u), v2909 + 32u));
                         const float v3065 = 0.003921569f * v2973.x;
                         const float v3068 = 0.003921569f * v2973.y;
                         const float v3071 = 0.003921569f * v2973.z;
@@ -1223,8 +1200,8 @@ PSOutput main(PSInput i)
                     }
                     else
                     {
-                        const uint r207 = texTable.Load(raw_off(texTable_at, v2909 + 16u));
-                        const uint r209 = texTable.Load(raw_off(texTable_at, v2909 + 32u));
+                        const uint r207 = texTable.Load(raw_off(raw_bias(13u), v2909 + 16u));
+                        const uint r209 = texTable.Load(raw_off(raw_bias(13u), v2909 + 32u));
                         const float v3005 = mul0(v2973.x, v2973.w);
                         const float v3009 = mul0(v2973.y, v2973.w);
                         const float v3013 = mul0(v2973.z, v2973.w);
@@ -1354,9 +1331,7 @@ PSOutput main(PSInput i)
         p3529 = p3507;
         p3530 = p3508;
     }
-    const uint2 tabA41 = t_tables.Load2(((ud[2].x >> 5u) + 41u) << 2u);
-    uint buf_a42_at;
-    ByteAddressBuffer buf_a42 = open_raw(tabA41.y, buf_a42_at);
+
     float p3700;
     float p3701;
     float p3703;
@@ -1378,8 +1353,8 @@ PSOutput main(PSInput i)
     else
     {
         const float v3587 = mul0(0.003921569f, p3524);
-        const uint r222 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 56u));
-        const uint3 r218 = buf_a42.Load3(raw_off(buf_a42_at, ((2u + ((v1304 << 1u) + v1304)) * 76u) + 16u));
+        const uint r222 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 56u));
+        const uint3 r218 = buf_a42.Load3(raw_off(raw_bias(14u), ((2u + ((v1304 << 1u) + v1304)) * 76u) + 16u));
         const float v3636 = (float)(r218.x & 255u);
         const float v3639 = (float)((r218.x >> 8u) & 255u);
         const float v3643 = (float)((r218.x >> 16u) & 255u);
@@ -1413,10 +1388,10 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r227 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 56u));
-        const uint r229 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 76u));
+        const uint r227 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 56u));
+        const uint r229 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 76u));
         const float v3737 = mul0(0.003921569f, p3526);
-        const uint2 r224 = buf_a42.Load2(raw_off(buf_a42_at, ((1u + ((v1304 << 1u) + v1304)) * 76u) + 20u));
+        const uint2 r224 = buf_a42.Load2(raw_off(raw_bias(14u), ((1u + ((v1304 << 1u) + v1304)) * 76u) + 20u));
         const float v3777 = (float)(r224.y & 255u);
         const float v3791 = (float)((r224.y >> 16u) & 255u);
         Texture2DArray<float4> tx3797 = ResourceDescriptorHeap[title_slot(r21.x)];
@@ -1470,25 +1445,26 @@ PSOutput main(PSInput i)
         [branch]
         if (1u == ((r137.w >> 27u) & 1u))
         {
-            const uint4 r231 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 56u));
-            const uint r236 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 72u));
-            const float v3904 = mad(asfloat(r231.x), mad(asfloat(r236), i.tc10.z, mad(asfloat(r231.z), i.tc10.x, mul0(asfloat(r231.w), i.tc10.y))), asfloat(r231.y));
+            const uint4 r231 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 56u));
+            const uint r236 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 72u));
+            const float3 tc10 = EvaluateAttributeSnapped(i.tc10, int2(0, 0));
+            const float v3904 = mad(asfloat(r231.x), mad(asfloat(r236), tc10.z, mad(asfloat(r231.z), tc10.x, mul0(asfloat(r231.w), tc10.y))), asfloat(r231.y));
             p3907 = v3904;
         }
         else
         {
             p3907 = v297.y;
         }
-        const uint4 r243 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 100u));
+        const uint4 r243 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 100u));
         const float v3966 = mul0(p3525, 1.0f - p3523);
-        const uint4 r248 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 128u));
+        const uint4 r248 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 128u));
         const float v3977 = log2(v3966);
         const float v3993 = exp2(mul0(asfloat(r243.x), v3977));
         float p4009;
         [branch]
         if (asfloat(r248.x) < v3993)
         {
-            const uint r253 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 156u));
+            const uint r253 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 156u));
             p4009 = select(r253 == 0u, v3993, 1.0f);
         }
         else
@@ -1503,11 +1479,11 @@ PSOutput main(PSInput i)
         const float v4023 = saturate(mad(abs(v4010), -2.0f, 1.0f));
         const uint v3909 = (v1304 << 1u) + v1304;
         const uint v3915 = v3909 * 76u;
-        const uint4 r255 = buf_a42.Load4(raw_off(buf_a42_at, v3915 + 60u));
+        const uint4 r255 = buf_a42.Load4(raw_off(raw_bias(14u), v3915 + 60u));
         const float v4040 = (float)(r255.w >> 24u);
         const float v4046 = mul0(0.003921569f * p4009, v4040);
         const bool v4047 = 1u == ((r137.w >> 8u) & 1u);
-        const uint4 r238 = buf_a42.Load4(raw_off(buf_a42_at, v3915 + 12u));
+        const uint4 r238 = buf_a42.Load4(raw_off(raw_bias(14u), v3915 + 12u));
         const float v3970 = 0.003921569f * ((float)(r238.y & 255u));
         const float v4050 = select(v4047, mad(v4046, v3970, p3511), p3511);
         const float v3960 = 0.003921569f * ((float)((r238.y >> 8u) & 255u));
@@ -1528,9 +1504,9 @@ PSOutput main(PSInput i)
         [branch]
         if (0u != (r137.w & 0x30000000u))
         {
-            const uint r264 = buf_a42.Load(raw_off(buf_a42_at, v3915 + 4u));
-            const uint r266 = buf_a42.Load(raw_off(buf_a42_at, ((1u + v3909) * 76u) + 4u));
-            const uint r268 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v3909) * 76u) + 4u));
+            const uint r264 = buf_a42.Load(raw_off(raw_bias(14u), v3915 + 4u));
+            const uint r266 = buf_a42.Load(raw_off(raw_bias(14u), ((1u + v3909) * 76u) + 4u));
+            const uint r268 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v3909) * 76u) + 4u));
             const float v4139 = mad((float)((r268 >> 8u) & 255u), v4022, mad((float)((r266 >> 8u) & 255u), v4023, ((float)((r264 >> 8u) & 255u)) * v4020));
             const float v4140 = mad((float)((r268 >> 16u) & 255u), v4022, mad((float)((r266 >> 16u) & 255u), v4023, ((float)((r264 >> 16u) & 255u)) * v4020));
             const float v4143 = mul0(0.003921569f, mad((float)(r268 & 255u), v4022, mad((float)(r266 & 255u), v4023, ((float)(r264 & 255u)) * v4020)));
@@ -1570,7 +1546,7 @@ PSOutput main(PSInput i)
             [branch]
             if (asfloat(r248.y) < v4209)
             {
-                const uint r270 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 160u));
+                const uint r270 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 160u));
                 p4223 = select(r270 == 0u, v4209, 1.0f);
             }
             else
@@ -1600,7 +1576,7 @@ PSOutput main(PSInput i)
                 }
                 else
                 {
-                    const uint r272 = buf_a42.Load(raw_off(buf_a42_at, v3915 + 32u));
+                    const uint r272 = buf_a42.Load(raw_off(raw_bias(14u), v3915 + 32u));
                     const float v4246 = 0.003921569f * ((float)(r272 & 255u));
                     const float v4248 = 0.003921569f * ((float)((r272 >> 8u) & 255u));
                     const float v4250 = 0.003921569f * ((float)((r272 >> 16u) & 255u));
@@ -1610,8 +1586,8 @@ PSOutput main(PSInput i)
                     p4270 = select(v4262, v4246, 0.0f);
                     p4271 = select(v4262, 1.0f, 0.0f);
                 }
-                const uint r274 = buf_a42.Load(raw_off(buf_a42_at, ((1u + v3909) * 76u) + 32u));
-                const uint r276 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v3909) * 76u) + 32u));
+                const uint r274 = buf_a42.Load(raw_off(raw_bias(14u), ((1u + v3909) * 76u) + 32u));
+                const uint r276 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v3909) * 76u) + 32u));
                 const float v4320 = 0.003921569f * ((float)((r274 >> 8u) & 255u));
                 const float v4322 = 0.003921569f * ((float)(r274 & 255u));
                 const float v4327 = 0.003921569f * ((float)((r274 >> 16u) & 255u));
@@ -1656,7 +1632,7 @@ PSOutput main(PSInput i)
                 }
                 else
                 {
-                    const uint r278 = buf_a42.Load(raw_off(buf_a42_at, v3915 + 32u));
+                    const uint r278 = buf_a42.Load(raw_off(raw_bias(14u), v3915 + 32u));
                     const float v4414 = 0.003921569f * ((float)(r278 & 255u));
                     const float v4416 = 0.003921569f * ((float)((r278 >> 8u) & 255u));
                     const float v4418 = 0.003921569f * ((float)((r278 >> 16u) & 255u));
@@ -1688,8 +1664,8 @@ PSOutput main(PSInput i)
         [branch]
         if (v4021)
         {
-            r280 = buf_a42.Load3(raw_off(buf_a42_at, ((1u + v3909) * 76u) + 60u));
-            r286 = buf_a42.Load3(raw_off(buf_a42_at, ((2u + v3909) * 76u) + 60u));
+            r280 = buf_a42.Load3(raw_off(raw_bias(14u), ((1u + v3909) * 76u) + 60u));
+            r286 = buf_a42.Load3(raw_off(raw_bias(14u), ((2u + v3909) * 76u) + 60u));
             p4545 = mad((float)(r286.y & 255u), v4022, mad((float)(r280.y & 255u), v4023, v4480 * v4020));
             p4546 = mad((float)((r286.y >> 8u) & 255u), v4022, mad((float)((r280.y >> 8u) & 255u), v4023, mul0(v4483, v4020)));
             p4547 = mad((float)((r286.y >> 16u) & 255u), v4022, mad((float)((r280.y >> 16u) & 255u), v4023, mul0(v4486, v4020)));
@@ -1705,7 +1681,7 @@ PSOutput main(PSInput i)
         [branch]
         if (asfloat(r248.z) < v4568)
         {
-            const uint r298 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 164u));
+            const uint r298 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 164u));
             p4582 = select(r298 == 0u, v4568, 1.0f);
         }
         else
@@ -1727,7 +1703,7 @@ PSOutput main(PSInput i)
         [branch]
         if (asfloat(r248.w) < v4632)
         {
-            const uint r300 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 168u));
+            const uint r300 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 168u));
             p4652 = select(r300 == 0u, v4632, 1.0f);
         }
         else
@@ -1755,10 +1731,10 @@ PSOutput main(PSInput i)
         if (v4021)
         {
             const float v4757 = 0.003921569f * ((float)((r255.x >> 16u) & 255u));
-            const uint r302 = buf_a42.Load(raw_off(buf_a42_at, ((1u + v3909) * 76u) + 24u));
+            const uint r302 = buf_a42.Load(raw_off(raw_bias(14u), ((1u + v3909) * 76u) + 24u));
             const bool v4811 = 1u == ((r280.x >> 24u) & 1u);
             const float v4815 = 0.003921569f * ((float)((r280.x >> 16u) & 255u));
-            const uint r304 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v3909) * 76u) + 24u));
+            const uint r304 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v3909) * 76u) + 24u));
             const bool v4860 = 1u == ((r286.x >> 24u) & 1u);
             const float v4864 = 0.003921569f * ((float)((r286.x >> 16u) & 255u));
             const float v4871 = mad(select(v4860, v4864, 0.003921569f * ((float)((r304 >> 16u) & 255u))), v4022, mad(select(v4811, v4815, 0.003921569f * ((float)((r302 >> 16u) & 255u))), v4023, mul0(select(v4728, v4726, v4757), v4020)));
@@ -1789,14 +1765,14 @@ PSOutput main(PSInput i)
             p4965 = v4910;
             p4966 = v4908;
         }
-        const uint2 r292 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 116u));
+        const uint2 r292 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 116u));
         const float v5061 = exp2(mul0(asfloat(r292.x), v3977));
-        const uint2 r295 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 144u));
+        const uint2 r295 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 144u));
         float p5284;
         [branch]
         if (asfloat(r295.x) < v5061)
         {
-            const uint r310 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 172u));
+            const uint r310 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 172u));
             p5284 = select(r310 == 0u, v5061, 1.0f);
         }
         else
@@ -1822,7 +1798,7 @@ PSOutput main(PSInput i)
         [branch]
         if (0.01f < v5298)
         {
-            const uint r312 = buf_a42.Load(raw_off(buf_a42_at, v3915 + 32u));
+            const uint r312 = buf_a42.Load(raw_off(raw_bias(14u), v3915 + 32u));
             const float v5311 = sqrt(v4189);
             const float v5319 = sqrt(v4190);
             const float v5320 = select(0u != (r137.w & 16u), 1.0f, 0.0f);
@@ -1853,7 +1829,7 @@ PSOutput main(PSInput i)
         [branch]
         if (asfloat(r295.y) < v5390)
         {
-            const uint r314 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 176u));
+            const uint r314 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 176u));
             p5404 = select(r314 == 0u, v5390, 1.0f);
         }
         else
@@ -1873,8 +1849,8 @@ PSOutput main(PSInput i)
             p5455 = v4638;
             p5456 = 0u;
         }
-        const uint r306 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v3909) * 76u) + 12u));
-        const uint r308 = buf_a42.Load(raw_off(buf_a42_at, ((1u + v3909) * 76u) + 12u));
+        const uint r306 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v3909) * 76u) + 12u));
+        const uint r308 = buf_a42.Load(raw_off(raw_bias(14u), ((1u + v3909) * 76u) + 12u));
         const float v5228 = f16tof32(r308 >> 16u);
         const float v5238 = select((asuint(v5228) & 0x7fffffffu) == 0u, 0.0f, max(0.0f, v5228));
         const float v5126 = f16tof32(0u);
@@ -1993,16 +1969,16 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r322 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 60u));
-        const uint2 r316 = buf_a85.Load2(raw_off(buf_a85_at, v1309));
-        const uint r327 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 92u));
-        const uint2 r324 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 76u));
+        const uint r322 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 60u));
+        const uint2 r316 = buf_a85.Load2(raw_off(raw_bias(12u), v1309));
+        const uint r327 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 92u));
+        const uint2 r324 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 76u));
         const float v5609 = q16(i.col0.w);
         const float v5616 = mul0(asfloat(r151), 0.19607845f * ((float)(r327 >> 24u)));
-        const uint r35 = matBuf.Load(raw_off(matBuf_at, ud[3].z + 84u));
+        const uint r35 = matBuf.Load(raw_off(raw_bias(11u), ud[3 + ud[0].x].z + 84u));
         Texture2D<float4> tx5636 = ResourceDescriptorHeap[title_slot(r35)];
         const float4 v5636 = tx5636.Sample(samp67, float2(mad(v5616, i.tc0.z, asfloat(r324.x)), mad(v5616, i.tc0.w, asfloat(r324.y))));
-        const uint2 r319 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 44u));
+        const uint2 r319 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 44u));
         const float v5658 = -asfloat(r319.x);
         const float v5677 = saturate(mul0(asfloat(r319.y), mad(v5658, 1.0f - v5636.y, 1.0f)));
         const float v5693 = saturate(mul0(0.003921569f * mad((float)(r316.y & 255u), v5609, (float)((r316.y >> 8u) & 255u)), v5677));
@@ -2030,21 +2006,21 @@ PSOutput main(PSInput i)
     [branch]
     if (0.0f > v5880)
     {
-        const uint r335 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v5850) * 76u) + 28u));
-        const uint r337 = buf_a42.Load(raw_off(buf_a42_at, (v5850 * 76u) + 28u));
+        const uint r335 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v5850) * 76u) + 28u));
+        const uint r337 = buf_a42.Load(raw_off(raw_bias(14u), (v5850 * 76u) + 28u));
         const float v5988 = mad((-0.003921569f) * mad((float)((r337 >> 16u) & 255u), p3526 + p3525, mul0((float)((r335 >> 16u) & 255u), p3524)), saturate(-v5880), 1.0f);
         p5999 = mul0(v5988, v5820);
         p6000 = mad(-v5988, 1.0f - v5868, 1.0f);
     }
     else
     {
-        const uint r331 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v5850) * 76u) + 28u));
-        const uint r333 = buf_a42.Load(raw_off(buf_a42_at, (v5850 * 76u) + 28u));
+        const uint r331 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v5850) * 76u) + 28u));
+        const uint r333 = buf_a42.Load(raw_off(raw_bias(14u), (v5850 * 76u) + 28u));
         const float v5937 = mad((-0.003921569f) * mad((float)(r333 >> 24u), p3526 + p3525, mul0((float)(r331 >> 24u), p3524)), saturate(v5880), 1.0f);
         p5999 = mad(-v5937, 1.0f - v5820, 1.0f);
         p6000 = mul0(v5937, v5868);
     }
-    const uint r329 = buf_a85.Load(raw_off(buf_a85_at, v1309 + 56u));
+    const uint r329 = buf_a85.Load(raw_off(raw_bias(12u), v1309 + 56u));
     const float v5873 = mul0((float)((r329 >> 16u) & 255u), p3524);
     const float v5861 = (float)(r329 & 255u);
     const float v5859 = (float)((r329 >> 8u) & 255u);
@@ -2053,8 +2029,8 @@ PSOutput main(PSInput i)
     [branch]
     if (or(0.0f < p5781, 0.0f > p5781))
     {
-        const uint r339 = buf_a42.Load(raw_off(buf_a42_at, ((2u + v5850) * 76u) + 28u));
-        const uint r341 = buf_a42.Load(raw_off(buf_a42_at, (v5850 * 76u) + 28u));
+        const uint r339 = buf_a42.Load(raw_off(raw_bias(14u), ((2u + v5850) * 76u) + 28u));
+        const uint r341 = buf_a42.Load(raw_off(raw_bias(14u), (v5850 * 76u) + 28u));
         const float v6053 = mad(-(0.003921569f * mad((float)((r339 >> 8u) & 255u), p3524, mul0((float)((r341 >> 8u) & 255u), p3525 + p3526))), mul0(0.003921569f * p5781, (v5873 + mul0(v5861, p3525)) + mul0(v5859, p3526)), 1.0f);
         p6065 = mad(-v6053, 1.0f - p5999, 1.0f);
         p6066 = mul0(v6053, p6000);
@@ -2142,26 +2118,26 @@ PSOutput main(PSInput i)
         [branch]
         if (0.0f < (p3523 + asfloat(p1172)))
         {
-            const uint r358 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 480u));
-            const uint3 r379 = layerBuf.Load3(raw_off(layerBuf_at, v1287 + 712u));
-            const uint4 r382 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 748u));
-            const uint4 r363 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 592u));
-            const uint4 r351 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 324u));
-            const uint4 r371 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 660u));
-            const uint2 r376 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 692u));
-            const uint r390 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 872u));
-            const uint2 r387 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 764u));
-            const uint r356 = cbMat.Load(cb_off(cbMat_at, 340u));
+            const uint r358 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 480u));
+            const uint3 r379 = layerBuf.Load3(raw_off(raw_bias(15u), v1287 + 712u));
+            const uint4 r382 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 748u));
+            const uint4 r363 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 592u));
+            const uint4 r351 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 324u));
+            const uint4 r371 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 660u));
+            const uint2 r376 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 692u));
+            const uint r390 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 872u));
+            const uint2 r387 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 764u));
+            const uint r356 = cbMat[21].y;
             const float v6188 = maxz(p3523, asfloat(p1172));
             const float v6194 = mul0(asfloat(r151), asfloat(r358));
-            const uint4 r368 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 620u));
-            const uint3 r347 = layerBuf.Load3(raw_off(layerBuf_at, v1287 + 240u));
-            const uint r343 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 40u));
-            const uint r345 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 200u));
+            const uint4 r368 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 620u));
+            const uint3 r347 = layerBuf.Load3(raw_off(raw_bias(15u), v1287 + 240u));
+            const uint r343 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 40u));
+            const uint r345 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 200u));
             const float v6214 = mul0(v6194, i.tc0.z);
             const float v6215 = (float)r379.x;
             const float v6219 = mul0(v6194, i.tc0.w);
-            const uint2 r360 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 556u));
+            const uint2 r360 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 556u));
             const bool v6228 = asfloat(r356) >= 0.0f;
             Texture2DArray<float4> tx6235 = ResourceDescriptorHeap[title_slot(r16.x)];
             const float4 v6235 = tx6235.Sample(samp75, float3(v6214, v6219, v6215));
@@ -2203,9 +2179,9 @@ PSOutput main(PSInput i)
             [branch]
             if (0.0f < asfloat(p1172))
             {
-                const uint r395 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 728u));
+                const uint r395 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 728u));
                 const float v6480 = mul0(asfloat(r151), asfloat(r395));
-                const uint2 r392 = layerBuf.Load2(raw_off(layerBuf_at, v1287 + 636u));
+                const uint2 r392 = layerBuf.Load2(raw_off(raw_bias(15u), v1287 + 636u));
                 Texture2DArray<float4> tx6502 = ResourceDescriptorHeap[title_slot(r5.w)];
                 const float4 v6502 = tx6502.Sample(samp75, float3(mul0(v6480, i.tc0.z), mul0(v6480, i.tc0.w), round(trunc(select(v6228, asfloat(r356), (float)r379.z)))));
                 const float v6513 = saturate(mul0(asfloat(p1172) - asfloat(r392.x), rcp(asfloat(r392.y) - asfloat(r392.x))));
@@ -2267,7 +2243,7 @@ PSOutput main(PSInput i)
             p6546 = v6069;
             p6547 = p3525;
         }
-        const uint4 r397 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 272u));
+        const uint4 r397 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 272u));
         const float v6561 = saturate(asfloat(r397.w));
         [branch]
         if (0.0f >= v6561)
@@ -2296,7 +2272,7 @@ PSOutput main(PSInput i)
         }
         else
         {
-            const uint r402 = buf_a14.Load(raw_off(buf_a14_at, (v503 << 5u) + 24u));
+            const uint r402 = buf_a14.Load(raw_off(raw_bias(9u), (v503 << 5u) + 24u));
             uint p6589;
             if ((r402 & 0x20000u) == 0u)
             {
@@ -2322,28 +2298,29 @@ PSOutput main(PSInput i)
             [branch]
             if (0xffffffffu == p6589)
             {
-                const uint4 r404 = layerBuf.Load4(raw_off(layerBuf_at, v1287 + 288u));
-                const float v6601 = i.tc10.y - asfloat(r404.y);
-                const float v6602 = i.tc10.x - asfloat(r404.x);
-                const float v6603 = i.tc10.z - asfloat(r404.z);
+                const uint4 r404 = layerBuf.Load4(raw_off(raw_bias(15u), v1287 + 288u));
+                const float3 tc10 = EvaluateAttributeSnapped(i.tc10, int2(0, 0));
+                const float v6601 = tc10.y - asfloat(r404.y);
+                const float v6602 = tc10.x - asfloat(r404.x);
+                const float v6603 = tc10.z - asfloat(r404.z);
                 const float v6619 = mul0(saturate(3.3333333f * mad(-sqrt(mad(v6603, v6603, mad(v6602, v6602, v6601 * v6601))), rcp(asfloat(r404.w)), 1.0f)), v6561);
                 [branch]
                 if (0.0f < v6619)
                 {
-                    const uint r421 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 712u));
-                    const uint r413 = cbMat.Load(cb_off(cbMat_at, 340u));
-                    const uint r415 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 480u));
+                    const uint r421 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 712u));
+                    const uint r413 = cbMat[21].y;
+                    const uint r415 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 480u));
                     const float v6654 = mul0(asfloat(r151), asfloat(r415));
                     Texture2DArray<float4> tx6671 = ResourceDescriptorHeap[title_slot(r5.w)];
                     const float4 v6671 = tx6671.Sample(samp75, float3(mul0(v6654, i.tc0.z), mul0(v6654, i.tc0.w), round(trunc(select(asfloat(r413) >= 0.0f, asfloat(r413), (float)r421)))));
-                    const uint r409 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 116u));
-                    const uint r411 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 144u));
+                    const uint r409 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 116u));
+                    const uint r411 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 144u));
                     const float v6708 = exp2(mul0(asfloat(r409), log2(v6619)));
                     float p6739;
                     [branch]
                     if (asfloat(r411) < v6708)
                     {
-                        const uint r423 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 172u));
+                        const uint r423 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 172u));
                         p6739 = select(r423 == 0u, v6708, 1.0f);
                     }
                     else
@@ -2352,9 +2329,9 @@ PSOutput main(PSInput i)
                     }
                     const float v6740 = saturate(p6547 - v6619);
                     const uint v6746 = v5850 * 76u;
-                    const uint r425 = buf_a42.Load(raw_off(buf_a42_at, v6746 + 72u));
+                    const uint r425 = buf_a42.Load(raw_off(raw_bias(14u), v6746 + 72u));
                     const float v6766 = mul0(0.003921569f * p6739, (float)(r425 & 255u));
-                    const uint3 r417 = layerBuf.Load3(raw_off(layerBuf_at, v1287 + 596u));
+                    const uint3 r417 = layerBuf.Load3(raw_off(raw_bias(15u), v1287 + 596u));
                     const float v6707 = saturate(mul0(v6619 - asfloat(r417.y), rcp(asfloat(r417.z) - asfloat(r417.y))));
                     const float v6725 = mad(mad(mul0(asfloat(r417.x), mad(v6671.y, 2.0f, -1.0f)), v6707, -p6535), v6619, p6535);
                     const float v6724 = mad(mad(mul0(asfloat(r417.x), mad(v6671.x, 2.0f, -1.0f)), v6707, -p6534), v6619, p6534);
@@ -2366,7 +2343,7 @@ PSOutput main(PSInput i)
                     [branch]
                     if (0.01f < v6766)
                     {
-                        const uint r427 = buf_a42.Load(raw_off(buf_a42_at, v6746 + 32u));
+                        const uint r427 = buf_a42.Load(raw_off(raw_bias(14u), v6746 + 32u));
                         const float v6790 = sqrt(v6688);
                         const float v6794 = 0.003921569f * ((float)((r425 >> 8u) & 255u));
                         const float v6795 = sqrt(v6689);
@@ -2490,7 +2467,7 @@ PSOutput main(PSInput i)
         else
         {
             const uint v6894 = r153 + p5533;
-            const uint r429 = buf_a42.Load(raw_off(buf_a42_at, (((v6894 << 1u) + v6894) * 76u) + 44u));
+            const uint r429 = buf_a42.Load(raw_off(raw_bias(14u), (((v6894 << 1u) + v6894) * 76u) + 44u));
             const float v6908 = mad(asfloat(r151), f16tof32(r429), 0.0f);
             Texture2DArray<float4> tx6923 = ResourceDescriptorHeap[title_slot(r27.w)];
             const float4 v6923 = tx6923.Sample(samp75, float3(mul0(v6908, i.tc0.z), mul0(v6908, i.tc0.w), (float)(r429 >> 24u)));
@@ -2504,9 +2481,7 @@ PSOutput main(PSInput i)
         p6941 = p6936;
         p6942 = p6937;
     }
-    const uint tabA55 = t_tables.Load(((ud[2].x >> 5u) + 55u) << 2u);
-    uint frameBuf_at;
-    ByteAddressBuffer frameBuf = open_raw(tabA55, frameBuf_at);
+
     float p8620;
     float p8621;
     float p8622;
@@ -2521,14 +2496,14 @@ PSOutput main(PSInput i)
     }
     else
     {
-        const uint r431 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 96u));
-        const uint r433 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 124u));
+        const uint r431 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 96u));
+        const uint r433 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 124u));
         const float v6969 = exp2(mul0(asfloat(r431), log2(p6880)));
         float p6983;
         [branch]
         if (asfloat(r433) < v6969)
         {
-            const uint r435 = layerBuf.Load(raw_off(layerBuf_at, v1287 + 152u));
+            const uint r435 = layerBuf.Load(raw_off(raw_bias(15u), v1287 + 152u));
             p6983 = select(r435 == 0u, v6969, 1.0f);
         }
         else
@@ -2537,7 +2512,7 @@ PSOutput main(PSInput i)
         }
         const float v6986 = mad(asfloat(r151), i.tc0.w, 256.0f);
         const float v6988 = mad(asfloat(r151), i.tc0.z, 256.0f);
-        const uint3 r437 = frameBuf.Load3(raw_off(frameBuf_at, 1656u));
+        const uint3 r437 = frameBuf.Load3(raw_off(raw_bias(0u), 1656u));
         const uint v6996 = QuadReadLaneAt(asuint(v6986), 1u);
         const uint v6997 = QuadReadLaneAt(asuint(v6986), 0u);
         const uint v6998 = QuadReadLaneAt(asuint(v6988), 1u);
@@ -3252,7 +3227,7 @@ PSOutput main(PSInput i)
         p8809 = mad(v8799, v8721, mad(v8787, v8629, mad(v8785, v8748, 0.0f)));
         p8810 = mad(v8799, q16(i.tc4.y), mad(v8787, v8628, mad(v8785, v8735, 0.0f)));
     }
-    const uint2 r450 = frameBuf.Load2(raw_off(frameBuf_at, 320u));
+    const uint2 r450 = frameBuf.Load2(raw_off(raw_bias(0u), 320u));
     const float v8968 = 1.0f - sqrt(abs(asfloat(r450.x)));
     float p8972;
     if (asfloat(r450.x) > 0.0f)
@@ -3263,7 +3238,7 @@ PSOutput main(PSInput i)
     {
         p8972 = v8968;
     }
-    const uint r54 = cbMat.Load(cb_off(cbMat_at, 244u));
+    const uint r54 = cbMat[15].y;
     const float v8979 = saturate((1.0f - asfloat(r54)) - v292.w);
     const uint v9100 = QuadReadAcrossX(asuint(v8979));
     const uint v9102 = QuadReadAcrossX(asuint(p5502));
@@ -3307,7 +3282,7 @@ PSOutput main(PSInput i)
         const uint v9223 = QuadReadLaneAt(asuint(p8809), 0u);
         const uint v9224 = QuadReadLaneAt(asuint(p8809), 1u);
         const uint v9225 = QuadReadLaneAt(asuint(p8809), 2u);
-        const uint r461 = frameBuf.Load(raw_off(frameBuf_at, 1568u));
+        const uint r461 = frameBuf.Load(raw_off(raw_bias(0u), 1568u));
         const float v9233 = asfloat(v9218) - asfloat(v9217);
         const float v9235 = asfloat(v9219) - asfloat(v9217);
         const float v9238 = asfloat(v9221) - asfloat(v9220);
@@ -3323,9 +3298,7 @@ PSOutput main(PSInput i)
         p9270 = asfloat(v9169);
         p9271 = v8754;
     }
-    const uint tabA50 = t_tables.Load(((ud[2].x >> 5u) + 50u) << 2u);
-    uint wetBuf_at;
-    ByteAddressBuffer wetBuf = open_raw(tabA50, wetBuf_at);
+
     const uint v9278 = p8807 & 8u;
     const bool v9279 = 0u == v9278;
     const float v8690 = mad(p8621, v8689, 0.0f);
@@ -3336,7 +3309,7 @@ PSOutput main(PSInput i)
     const float v8759 = mad(v8745, q16(i.tc4.x), mad(v8717, v8627, mad(v8703, v8746, 0.0f)));
     const float v8756 = q16(i.tc4.y);
     const float v8757 = mad(v8745, v8756, mad(v8717, v8628, mad(v8703, v8735, 0.0f)));
-    const uint r56 = wetBuf.Load(raw_off(wetBuf_at, 308u));
+    const uint r56 = wetBuf.Load(raw_off(raw_bias(3u), 308u));
     float p9342;
     float p9343;
     [branch]
@@ -3357,7 +3330,7 @@ PSOutput main(PSInput i)
         const float v9303 = asfloat(v9288) - asfloat(v9287);
         const float v9308 = asfloat(v9291) - asfloat(v9290);
         const float v9315 = asfloat(v9294) - asfloat(v9293);
-        const uint r463 = frameBuf.Load(raw_off(frameBuf_at, 1568u));
+        const uint r463 = frameBuf.Load(raw_off(raw_bias(0u), 1568u));
         const float v9333 = sqrt(min(0.18f, mul0(0.15915494f * (mad(v9317, v9317, mad(v9310, v9310, v9305 * v9305)) + mad(v9315, v9315, mad(v9308, v9308, v9303 * v9303))), asfloat(r463) + 1.0f)));
         p9342 = saturate(v9333 + p8622);
         p9343 = asfloat(r56);
@@ -3384,7 +3357,7 @@ PSOutput main(PSInput i)
         const uint v9354 = QuadReadLaneAt(asuint(v8762), 0u);
         const uint v9355 = QuadReadLaneAt(asuint(v8762), 1u);
         const uint v9356 = QuadReadLaneAt(asuint(v8762), 2u);
-        const uint r465 = frameBuf.Load(raw_off(frameBuf_at, 1568u));
+        const uint r465 = frameBuf.Load(raw_off(raw_bias(0u), 1568u));
         const float v9364 = asfloat(v9349) - asfloat(v9348);
         const float v9366 = asfloat(v9350) - asfloat(v9348);
         const float v9369 = asfloat(v9352) - asfloat(v9351);
@@ -3399,7 +3372,7 @@ PSOutput main(PSInput i)
     {
         const bool v9499 = 0u != select(0.0f < (v9105 + asfloat(v9115)), 1u, 0u);
         const uint v9151 = select(0.0f < (v9110 + asfloat(v9122)), 1u, 0u);
-        const uint r459 = frameBuf.Load(raw_off(frameBuf_at, 1520u));
+        const uint r459 = frameBuf.Load(raw_off(raw_bias(0u), 1520u));
         const float v9055 = (float)((r459 + 19u) & 63u);
         const float v9069 = frac(mad(0.06711056f, mad(5.588238f, v9055, i.pos.x), 0.00583715f * mad(5.588238f, v9055, i.pos.y)));
         const float v9077 = frac(mul0(52.982918f, select(v9069 >= 1.0f, 0.99999994f, v9069)));
@@ -3876,8 +3849,6 @@ PSOutput main(PSInput i)
                         }
                         else
                         {
-                            uint buf_a41_at;
-                            ByteAddressBuffer buf_a41 = open_raw(tabA41.x, buf_a41_at);
                             const uint v10380 = p8807 & 576u;
                             const bool v10381 = 0u != v10376;
                             const bool v10382 = 0u != v9151;
@@ -3904,7 +3875,7 @@ PSOutput main(PSInput i)
                             }
                             else
                             {
-                                const uint r467 = buf_a41.Load(raw_off(buf_a41_at, 4u));
+                                const uint r467 = buf_a41.Load(raw_off(raw_bias(1u), 4u));
                                 const float v10408 = min(6.5e+04f, mul0(asfloat(r467), p10341));
                                 const float v10410 = min(6.5e+04f, mul0(asfloat(r467), p10342));
                                 const float v10412 = min(6.5e+04f, mul0(asfloat(r467), p10344));
@@ -3985,7 +3956,7 @@ PSOutput main(PSInput i)
                                 }
                                 else
                                 {
-                                    const uint r469 = buf_a41.Load(raw_off(buf_a41_at, 4u));
+                                    const uint r469 = buf_a41.Load(raw_off(raw_bias(1u), 4u));
                                     const bool v10538 = and(v10507, select(v10516, false, select(v9929, and(v9185, 0u == v9167), and(v9185, !and(v9695, v9544)))));
                                     const float v10540 = select(and(0.0f <= v9497, v10538), 1.0f, -1.0f);
                                     const float v10542 = mad(v9079, 0.06451613f, -0.032258064f);
@@ -4356,7 +4327,7 @@ PSOutput main(PSInput i)
                                                         }
                                                         else
                                                         {
-                                                            const uint r471 = buf_a41.Load(raw_off(buf_a41_at, 4u));
+                                                            const uint r471 = buf_a41.Load(raw_off(raw_bias(1u), 4u));
                                                             const float v11694 = min(6.5e+04f, mul0(asfloat(r471), p11567));
                                                             const float v11696 = min(6.5e+04f, mul0(asfloat(r471), p11568));
                                                             const float v11698 = min(6.5e+04f, mul0(asfloat(r471), p11569));
@@ -4503,7 +4474,7 @@ PSOutput main(PSInput i)
             p12291 = p12284;
             p12292 = p12281;
         }
-        const uint2 r453 = frameBuf.Load2(raw_off(frameBuf_at, 1728u));
+        const uint2 r453 = frameBuf.Load2(raw_off(raw_bias(0u), 1728u));
         const float v8848 = rcp(asfloat(r453.y) - asfloat(r453.x));
         const uint v8854 = asuint(v8848) & 0x7fffffffu;
         const float v8866 = saturate(mul0(select(v8854 == 0x7f800000u, asfloat(v8854), v8848), max(max(p6875, p6874), p6876) - asfloat(r453.x)));
@@ -4555,7 +4526,7 @@ PSOutput main(PSInput i)
             p12348 = saturate(mad(v8934, v8755, v12326));
             p12349 = saturate(mad(v8930, v8764, v12322));
         }
-        const uint r473 = frameBuf.Load(raw_off(frameBuf_at, 1804u));
+        const uint r473 = frameBuf.Load(raw_off(raw_bias(0u), 1804u));
         const float v12371 = (float)(p12291 & 255u);
         float p12425;
         [branch]
@@ -4565,7 +4536,7 @@ PSOutput main(PSInput i)
         }
         else
         {
-            const uint r475 = buf_a14.Load(raw_off(buf_a14_at, (v503 << 5u) + 24u));
+            const uint r475 = buf_a14.Load(raw_off(raw_bias(9u), (v503 << 5u) + 24u));
             uint p12419;
             if ((r475 & 0x20000u) == 0u)
             {
@@ -4577,13 +4548,11 @@ PSOutput main(PSInput i)
             }
             p12425 = (float)((((uint)v12371) & 127u) | p12419);
         }
-        uint jitterBuf_at;
-        ByteAddressBuffer jitterBuf = open_raw(tabB6.x, jitterBuf_at);
         const float v12368 = mad(v9079, 0.007843138f, -0.003921569f);
         const float v8976 = q16(i.tc3.z);
         const float v8974 = q16(i.tc3.x);
         const float v8983 = rsqrt(mad(v8976, v8976, mad(v8974, v8974, mad(v3578, v3578, 0.0f))));
-        const uint4 r445 = frameBuf.Load4(raw_off(frameBuf_at, 304u));
+        const uint4 r445 = frameBuf.Load4(raw_off(raw_bias(0u), 304u));
         const float v12364 = mul0(asfloat(r445.y), 2.879521f * max(0.17364f, mad(-v8721, mad(v8976, v8983, 0.0f), mad(v8719, -mad(v8974, v8983, 0.0f), -mad(v8756, mad(v3578, v8983, 0.0f), 0.0f)))));
         const float v8955 = rcp(asfloat(r445.w) - asfloat(r445.z));
         const uint v8957 = asuint(v8955) & 0x7fffffffu;
@@ -4608,7 +4577,7 @@ PSOutput main(PSInput i)
         o.rt3.z = 0.003921569f * ((float)(r19 & 255u));
         o.rt3.w = 0.003921569f * ((float)((r19 >> 8u) & 255u));
         const float v9076 = rcp(i.tc19.w);
-        const uint2 r456 = jitterBuf.Load2(raw_off(jitterBuf_at, 68u));
+        const uint2 r456 = jitterBuf.Load2(raw_off(raw_bias(7u), 68u));
         o.rt4.x = (mul0(i.tc19.x, v9076) - i.pos.x) + mul0(asfloat(r456.x), 0.5f);
         o.rt4.y = (mul0(i.tc19.y, v9076) - i.pos.y) + mul0(asfloat(r456.y), 0.5f);
         o.rt5.x = p12289;

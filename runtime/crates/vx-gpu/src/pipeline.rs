@@ -357,7 +357,10 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
+                if self.stage != "pixel"
+                    || (self.translated()?.replaced
+                        && !crate::shader_replace::is_packed(&self.hash, self.stage))
+                {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,

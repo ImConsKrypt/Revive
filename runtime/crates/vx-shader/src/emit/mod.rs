@@ -114,6 +114,8 @@ mod counted;
 mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+pub mod hlsl_aot;
+pub use hlsl_aot::{AotHlslProgram, translate_aot_hlsl, translate_aot_hlsl_container};
 mod interphigh;
 mod lower;
 /// `VICTORYX_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
@@ -1135,6 +1137,18 @@ impl NoLiveQuads {
         self.keep_helpers(native_amd, rdna4) && !amd_unsafe_kills_go_on(hash)
     }
 
+    /// Whether pixel program `hash` is translated without reads of its quads' live lanes: this
+    /// choice takes it, or an AMD driver loses the device over the reads.
+    fn avoids_quad_reads(&self, native_amd: bool, amd: bool, hash: u64) -> bool {
+        self.takes(native_amd, hash) || (matches!(self, Self::ByHost) && amd && amd_unsafe_kills_go_on(hash))
+    }
+
+    /// Whether the killed lanes of pixel program `hash` leave at the kill, rather than go on with
+    /// their quad or to the export.
+    fn leaves_at_kill(&self, native_amd: bool, amd: bool, rdna4: bool, hash: u64) -> bool {
+        self.avoids_quad_reads(native_amd, amd, hash) && !self.keep_helpers_for(native_amd, rdna4, hash)
+    }
+
     /// Both the pipeline manifest and the shader cache use this effective policy.
     /// An explicit list containing just the five exclusions still reads the
     /// live mask on the other programs, so it needs a different key.
@@ -1180,10 +1194,24 @@ const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
     0xc10e_7d95_d826_6d2a,
 ];
 
+/// Whether `hash` is explicitly pinned to a `NoHoist` / `NoHoistWide` profile
+/// in `vx-shader` to keep loop-invariant hoisting from inflating hot-loop VGPRs.
+pub fn is_no_hoist_pinned(hash: u64) -> bool {
+    by_hash::is_no_hoist_pinned(hash)
+}
+
 /// Whether pixel program `hash` is on the AMD device-removal exclusion list
 /// ([`AMD_UNSAFE_KILLS_GO_ON`]) and must exit immediately at discard on AMD hosts.
 pub fn amd_unsafe_kills_go_on(hash: u64) -> bool {
     AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok()
+}
+
+/// Whether [`translate`] has the killed lanes of pixel program `hash` leave at the kill on this
+/// host. A replacement has to end them the same way: where they leave, letting them go on can lose
+/// the device ([`AMD_UNSAFE_KILLS_GO_ON`]), and where they go on, a live lane's gradients and quad
+/// reads need them. Read at each call, as [`no_live_quads_key`].
+pub fn kills_leave_at_kill(hash: u64) -> bool {
+    no_live_quads().leaves_at_kill(live_quads_host(), lower::host_is_amd(), lower::host_amd_rdna4(), hash)
 }
 
 /// `VICTORYX_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
@@ -1229,10 +1257,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     let hash = by_hash::hash(c);
     let asked = no_live_quads();
     let native_amd = live_quads_host();
-    let avoid_quad_reads = asked.takes(native_amd, hash)
-        || (matches!(asked, NoLiveQuads::ByHost)
-            && lower::host_is_amd()
-            && amd_unsafe_kills_go_on(hash));
+    let avoid_quad_reads = asked.avoids_quad_reads(native_amd, lower::host_is_amd(), hash);
     let result = if avoid_quad_reads && !structure::live_quad_sources(p).is_empty() {
         if !asked.keep_helpers_for(native_amd, lower::host_amd_rdna4(), hash) {
             return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -2446,6 +2471,31 @@ mod no_live_quads_tests {
             let explicit = parse_no_live_quads(Some(word));
             assert!(!explicit.keep_helpers_for(true, true, ordinary), "{word}");
             assert_eq!(explicit.key(true, true), explicit.key(true, false));
+        }
+    }
+
+    /// What a replacement is told ([`super::kills_leave_at_kill`]), for an ordinary program and an
+    /// unsafe one on each kind of host: (native AMD, AMD, RDNA 4).
+    #[test]
+    fn kills_leave_at_the_kill_where_the_translation_has_them_leave() {
+        let (ordinary, unsafe_one) = (0x1111_2222_3333_4444, 0x59b1_ba49_4f18_c894);
+        let leaves = |value: Option<&str>, (native, amd, rdna4): (bool, bool, bool), hash| {
+            parse_no_live_quads(value).leaves_at_kill(native, amd, rdna4, hash)
+        };
+        let (rdna4, older, wine, other) =
+            ((true, true, true), (true, true, false), (false, true, true), (false, false, false));
+        for (host, plain, listed) in
+            [(rdna4, false, true), (older, true, true), (wine, false, true), (other, false, false)]
+        {
+            assert_eq!(leaves(None, host, ordinary), plain, "{host:?}");
+            assert_eq!(leaves(None, host, unsafe_one), listed, "{host:?}");
+            // An explicit choice holds on every host.
+            for hash in [ordinary, unsafe_one] {
+                assert!(leaves(Some("all"), host, hash), "{host:?}");
+                assert!(!leaves(Some("0"), host, hash), "{host:?}");
+            }
+            assert!(leaves(Some("1111222233334444"), host, ordinary), "{host:?}");
+            assert!(!leaves(Some("1111222233334444"), host, unsafe_one), "{host:?}");
         }
     }
 

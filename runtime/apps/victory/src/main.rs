@@ -25,6 +25,7 @@ mod poolfull;
 mod record_room;
 mod run;
 mod shader;
+mod shader_pack;
 mod spinfix;
 mod subrender;
 mod title_ends;
@@ -128,6 +129,38 @@ enum Command {
         /// Limit preparation to pipelines used by earlier draws or dispatches.
         #[arg(long)]
         drawn_only: bool,
+    },
+    /// Compile the recorded shaders that cost the GPU most into a shader pack (`shader-pack.bin`)
+    /// for this machine, without running the title. The replacement layer reads the pack at the
+    /// next start (`VICTORYX_SHADER_PACK`).
+    CompileShaderPack {
+        /// The cache folder: its `pipelines` catalogue is read and the pack is written into it
+        /// (default: the configured cache, `VICTORYX_CACHE_DIR`).
+        #[arg(long, value_name = "DIR")]
+        cache_dir: Option<PathBuf>,
+        /// The pipelines folder holding the catalogue (default: `VICTORYX_PIPELINE_CACHE_DIR`,
+        /// else `pipelines` in the cache folder).
+        #[arg(long, value_name = "DIR")]
+        pipelines_dir: Option<PathBuf>,
+        /// The dxc compiler (default: `DXC`, then dxc.exe beside this program, the newest Windows
+        /// SDK's, the one on the path).
+        #[arg(long, value_name = "PATH")]
+        dxc: Option<PathBuf>,
+        /// How many programs to compile, the costliest first; 0 for all of them.
+        #[arg(long, value_name = "N", default_value_t = shader_pack::DEFAULT_TOP)]
+        top: usize,
+        /// Compile every program, as `--top 0`.
+        #[arg(long, conflicts_with = "top")]
+        all: bool,
+        /// Programs compiled at once (default: every logical core).
+        #[arg(long, value_name = "N")]
+        jobs: Option<std::num::NonZeroUsize>,
+        /// A card-times report (`VICTORYX_CARD_TIMES_FILE`) whose measured times order the programs.
+        #[arg(long, value_name = "PATH")]
+        card_times: Option<PathBuf>,
+        /// Where the pack is written (default: `shader-pack.bin` in the cache folder).
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
     },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -319,6 +352,31 @@ fn main() -> Result<()> {
         Command::PreparePipelines { exe, drawn_only } => {
             if let Err(e) = run::prepare_pipelines(&exe, drawn_only) {
                 println!("PREPARE error {e}");
+                return Err(e);
+            }
+            Ok(())
+        }
+        Command::CompileShaderPack {
+            cache_dir,
+            pipelines_dir,
+            dxc,
+            top,
+            all,
+            jobs,
+            card_times,
+            output,
+        } => {
+            let options = shader_pack::Options {
+                cache_dir,
+                pipelines_dir,
+                dxc,
+                top: if all { 0 } else { top },
+                jobs,
+                card_times,
+                output,
+            };
+            if let Err(e) = shader_pack::run(options) {
+                println!("{}", shader_pack::error_line(&e));
                 return Err(e);
             }
             Ok(())
@@ -574,6 +632,43 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["victory", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["victory", "translate"]).is_ok());
+}
+
+#[test]
+fn shader_pack_compilation_takes_what_the_launcher_passes() {
+    use clap::error::ErrorKind;
+    let parse = |args: &[&str]| Cli::try_parse_from(["victory", "compile-shader-pack"].iter().chain(args).copied());
+    // Nothing given: the costliest programs, every core, the configured cache.
+    let Ok(Command::CompileShaderPack {
+        cache_dir: None,
+        pipelines_dir: None,
+        dxc: None,
+        top: shader_pack::DEFAULT_TOP,
+        all: false,
+        jobs: None,
+        card_times: None,
+        output: None,
+    }) = parse(&[]).map(|cli| cli.command)
+    else {
+        panic!("the defaults");
+    };
+    let args = ["--cache-dir", "cache", "--dxc", "tools/dxc.exe", "--top", "64", "--jobs", "8"];
+    let Ok(Command::CompileShaderPack { cache_dir, dxc, top: 64, all: false, jobs, .. }) = parse(&args).map(|cli| cli.command)
+    else {
+        panic!("the launcher's arguments");
+    };
+    assert_eq!(cache_dir.as_deref(), Some(std::path::Path::new("cache")));
+    assert_eq!(dxc.as_deref(), Some(std::path::Path::new("tools/dxc.exe")));
+    assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(8));
+    assert!(matches!(parse(&["--top", "0"]).map(|cli| cli.command), Ok(Command::CompileShaderPack { top: 0, .. })));
+    assert!(matches!(parse(&["--all"]).map(|cli| cli.command), Ok(Command::CompileShaderPack { all: true, .. })));
+    let kind = |args: &[&str]| parse(args).err().map(|e| e.kind());
+    assert_eq!(kind(&["--all", "--top", "8"]), Some(ErrorKind::ArgumentConflict));
+    assert_eq!(kind(&["--jobs", "0"]), Some(ErrorKind::ValueValidation));
+    assert_eq!(kind(&["--top", "many"]), Some(ErrorKind::ValueValidation));
+    // No title is named and none can be run.
+    assert_eq!(kind(&["title.exe"]), Some(ErrorKind::UnknownArgument));
+    assert_eq!(kind(&["--execute"]), Some(ErrorKind::UnknownArgument));
 }
 
 /// Paths given on the command line, or the game directory (`VICTORYX_GAME_DIR`).

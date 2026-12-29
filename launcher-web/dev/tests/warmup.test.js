@@ -313,6 +313,114 @@ const tests = {
     await page.refresh();
     ok(!$('.prep-head') && $('[data-act="open-cache"]'), 'cache controls without preparation');
   },
+  async 'AOT DXC Shader Pack displays Ready status, explanation, and prerequisite hints'(page) {
+    const card = $('[data-key="shader-pack"]');
+    ok(card && card.textContent.includes('AOT DXC Shader Pack'), 'card heading');
+    ok(card.textContent.includes('dxc -O3') && card.textContent.includes('shader-pack.bin') && card.textContent.includes('100% identical visuals'), 'explanation text');
+    ok(card.textContent.includes('Ready · 18.4 MB') && card.textContent.includes('342 shaders packed'), 'ready status and size');
+    ok($('[data-act="build-pack"]:enabled').textContent.includes('Build shader pack'), 'enabled build button');
+
+    view.shader_pack = {
+      ...view.shader_pack,
+      present: false, valid: false, bytes: 0, size_text: '0 B', entries: null,
+      has_shaders: false, dxc_available: false, available: false,
+      blocked: 'No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.',
+    };
+    await page.refresh();
+    ok(card.textContent.includes('Not built yet'), 'not built yet badge');
+    ok($('[data-act="build-pack"]:disabled'), 'disabled when prerequisites missing');
+    ok($('[data-key="pack-hint"]').textContent.includes('created-shaders.bin') && $('[data-key="pack-hint"]').textContent.includes('dxc.exe'), 'missing both hint');
+
+    view.shader_pack.has_shaders = true;
+    await page.refresh();
+    ok($('[data-key="pack-hint"]').textContent.includes('Windows SDK dxc.exe'), 'missing dxc hint');
+
+    view.shader_pack.has_shaders = false;
+    view.shader_pack.dxc_available = true;
+    await page.refresh();
+    ok($('[data-key="pack-hint"]').textContent.includes('created-shaders.bin'), 'missing created-shaders.bin hint');
+
+    view.shader_pack = { ...view.shader_pack, has_shaders: true, present: true, valid: false, available: true, blocked: undefined };
+    await page.refresh();
+    ok($('[data-act="build-pack"]:enabled'), 'enabled when created-shaders.bin and dxc.exe exist even with invalid old pack');
+    ok($('[data-key="pack-hint"].warn').textContent.includes('unrecognised header'), 'invalid pack header warning');
+  },
+  async 'AOT DXC Shader Pack builds with live progress, locks pipeline prep, cancels, and completes with stats'(page) {
+    const button = $('[data-act="build-pack"]');
+    button.focus();
+    button.click();
+    await page.refresh();
+    ok(calls.length === 1 && calls[0][0] === 'warmup_compile_shader_pack', 'compile command called');
+    ok($('.pack-bar.indet') && $('[data-act="cancel-pack"]'), 'indeterminate progress and cancel button');
+    ok(document.activeElement === $('[data-act="cancel-pack"]'), 'focus preserved on cancel');
+    ok($('[data-act="prepare"]:disabled') && $('[data-act="rebuild"]:disabled'), 'pipeline prep and cache clear locked while building pack');
+
+    view.shader_pack = { ...view.shader_pack, active: true, phase: 'running', done: 171, total: 342, message: 'Compiling shader pack with DXC…' };
+    await page.refresh();
+    const bar = $('.pack-bar[role="progressbar"]');
+    ok(bar.getAttribute('aria-valuenow') === '171' && bar.getAttribute('aria-valuemax') === '342', 'live progress bar attributes');
+    ok($('.pack-count').textContent.includes('171 / 342') && $('.pack-count').textContent.includes('50%'), 'live done/total shader count');
+
+    $('[data-act="cancel-pack"]').click();
+    await page.refresh();
+    ok(calls[1][0] === 'warmup_cancel_shader_pack', 'cancel pack command called');
+    ok($('[data-act="build-pack"]:enabled'), 'can rebuild after cancel');
+
+    $('[data-act="build-pack"]').click();
+    await page.refresh();
+    view.shader_pack = {
+      ...view.shader_pack,
+      active: false, phase: 'done', done: 342, total: 342, message: '342 shaders packed.',
+      present: true, valid: true, bytes: 18400000, size_text: '18.4 MB', entries: 342,
+      stats: { elapsed_ms: 4200, packed: 342, skipped: 118, refused: 3, bytes: 18400000 },
+    };
+    await page.refresh();
+    ok($('.pack-title.ok').textContent.includes('Ready · 18.4 MB'), 'ready size badge after build');
+    ok($('.pack-time').textContent === '4.2 s', 'elapsed build duration');
+    const packMeta = Object.fromEntries(Array.from(root.querySelectorAll('.pack-results dt'),
+      (label) => [label.textContent, label.nextElementSibling.textContent]));
+    ok(packMeta.Packed === '342' && packMeta.Skipped === '118' && packMeta.Refused === '3' && packMeta['Pack size'] === '18.4 MB', 'pack stats summary');
+  },
+  async 'AOT DXC Shader Pack translates cleanly to German and Hungarian'(page) {
+    const before = language();
+    view.shader_pack = {
+      ...view.shader_pack,
+      active: false, phase: 'done', done: 120, total: 120, message: '120 shaders packed.',
+      present: true, valid: true, bytes: 12500000, size_text: '12.5 MB', entries: 120,
+      stats: { elapsed_ms: 2500, packed: 120, skipped: 15, refused: 1, bytes: 12500000 },
+    };
+    try {
+      for (const [locale, title, btnText, packedLabel] of [
+        ['de', 'AOT-DXC-Shader-Paket', 'Shader-Paket erstellen', 'Gepackt'],
+        ['hu', 'AOT DXC shader-csomag', 'Shader-csomag készítése', 'Csomagolva'],
+      ]) {
+        setLanguage(locale);
+        await page.refresh();
+        const card = $('[data-key="shader-pack"]');
+        ok(card.textContent.includes(title), `${locale} title`);
+        ok($('[data-act="build-pack"]').textContent === btnText, `${locale} button`);
+        ok(card.textContent.includes(packedLabel), `${locale} stats label`);
+      }
+    } finally { setLanguage(before); }
+  },
+  async 'AOT DXC Shader Pack locks while pipeline prep or game runs and displays errors cleanly'(page) {
+    view.prep = { ...view.prep, active: true, phase: 'running', done: 10, total: 100 };
+    await page.refresh();
+    ok($('[data-act="build-pack"]:disabled'), 'disabled while pipeline prep is active');
+    view.prep = { ...view.prep, active: false, phase: 'idle', done: 0, total: 0 };
+    view.running = true;
+    await page.refresh();
+    ok($('[data-act="build-pack"]:disabled'), 'disabled while game is running');
+    view.running = false;
+    view.shader_pack = {
+      ...view.shader_pack,
+      active: false, phase: 'error', message: 'DXC exited with error <detail>',
+      present: true, valid: true, bytes: 18400000, size_text: '18.4 MB', available: true,
+    };
+    await page.refresh();
+    ok($('.pack-title.err') && $('[data-key="pack-status"]').textContent.includes('DXC exited with error <detail>'), 'escaped error text');
+    ok($('[data-key="pack-hint"]').textContent.includes('18.4 MB') && $('[data-act="build-pack"]:enabled'), 'existing pack noted and retry enabled');
+  },
 };
 
 for (const [name, result] of Object.entries({
@@ -342,7 +450,7 @@ let failed = 0;
 for (const [name, run] of Object.entries(tests)) {
   calls.length = 0;
   replies = { play_prepared: () => view };
-  view = { ...idle, prep: { ...idle.prep } };
+  view = { ...idle, prep: { ...idle.prep }, shader_pack: { ...idle.shader_pack } };
   root = document.createElement('main');
   root.className = 'page-warmup';
   document.body.replaceChildren(root);
@@ -356,6 +464,7 @@ for (const [name, run] of Object.entries(tests)) {
     lines.push(`FAIL  ${name}: ${e.message}`);
   } finally {
     mock.cancel_preparation();
+    mock.warmup_cancel_shader_pack();
     page.unmount();
   }
 }

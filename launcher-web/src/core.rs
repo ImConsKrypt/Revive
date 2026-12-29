@@ -335,8 +335,20 @@ impl Core {
         (!path.is_empty()).then(|| self.d.plan.workdir.as_deref().unwrap_or_else(|| Path::new("")).join(path))
     }
 
-    fn env_path(&self, key: &str) -> Option<PathBuf> {
+    pub(crate) fn env_path(&self, key: &str) -> Option<PathBuf> {
         self.d.plan.env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| self.plan_path(v))
+    }
+
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        self.env_path("VICTORYX_CACHE_DIR")
+            .unwrap_or_else(|| self.d.facts.paths.cache_dir.clone())
+    }
+
+    pub fn has_effective_shader_catalogue(&self) -> bool {
+        let effective = self.effective_cache_dir().join("pipelines");
+        crate::preparation::has_shader_catalogue(&effective)
+            || (self.env_path("VICTORYX_PIPELINE_CACHE_DIR").is_some()
+                && crate::preparation::has_shader_catalogue(&self.pipeline_folder()))
     }
 
     fn runtime_data_dir(&self) -> PathBuf {
@@ -355,7 +367,7 @@ impl Core {
         {
             return dir;
         }
-        self.env_path("VICTORYX_CACHE_DIR").unwrap_or_else(|| self.d.facts.paths.cache_dir.clone()).join("pipelines")
+        self.effective_cache_dir().join("pipelines")
     }
 
     pub fn play_context(&self) -> Result<PlayContext, String> {
@@ -412,7 +424,9 @@ impl Core {
 
     pub fn blockers(&self) -> Vec<String> {
         let mut blockers = session::launch_blockers(&self.d);
-        if self.preparing() {
+        if self.preparation.pack_active() {
+            blockers.push("Wait for the shader pack build or cancel it in Warm-up.".into());
+        } else if self.preparing() {
             blockers.push("Wait for pipeline preparation or cancel it in Warm-up.".into());
         }
         if self.copying() {

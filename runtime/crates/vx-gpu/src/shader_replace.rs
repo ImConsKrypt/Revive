@@ -38,6 +38,11 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! A program the folder has no file for may have a build in the shader pack
+//! ([`pack`], `shader-pack.bin`, `VICTORYX_SHADER_PACK`): its translation
+//! compiled ahead of time, taken as a file of the folder is. A file of the
+//! folder always wins over the pack's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,6 +57,7 @@ use vx_shader::emit::{
 use vx_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
 mod dxil_fused;
+pub mod pack;
 
 /// Environment switch controlling the in-memory `!dx.precise` metadata strip
 /// for compute and pixel replacement shaders on AMD Radeon GPUs.
@@ -234,9 +240,13 @@ macro_rules! promotion_contract {
 }
 
 const PROMOTIONS: &[(&str, [&str; 4])] = &[
+    promotion_contract!("19acd330dacc8f32.pixel", ""),
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("59b1ba494f18c894.pixel", ""),
+    promotion_contract!("5d31643ffcd84085.compute"),
     promotion_contract!("60aa3af524b8e3d4.pixel", ""),
+    promotion_contract!("659fe9cae59dbd88.pixel", ""),
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
@@ -475,8 +485,15 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// manifest (`pipeline::manifest`): whether they are switched off, whether
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
+    identity_with(&pack::identity())
+}
+
+/// [`identity`] with `pack` as the shader pack's part of it (`pack::identity`).
+fn identity_with(pack: &[u8; 32]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // The shader pack in use, or that none is: its programs stand in for translations.
+    hash.update(pack);
     // Whether `read` leaves the retired replacements out ([`RETIRED`]).
     hash.update(&[u8::from(retired_left_out())]);
     // Whether `!dx.precise` metadata is stripped in memory for compute/pixel replacements
@@ -525,6 +542,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         };
         let mut names: Vec<_> =
             entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        // A shader pack kept in the folder is no file of it: `pack::identity` takes its content.
+        names.retain(|name| !pack::is_pack_name(name));
         names.sort();
         part(format!("{sub}: {}", names.len()).as_bytes());
         for name in names {
@@ -574,14 +593,43 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
+/// The pixel replacements whose killed lanes matter to a host, and whether theirs leave at the
+/// kill (`true`) or go on to the export (`false`).
+const KILLS: [(ReplacementHash, bool); 2] =
+    [(ReplacementHash(0x59b1_ba49_4f18_c894), true), (ReplacementHash(0x659f_e9ca_e59d_bd88), false)];
+
+/// Whether the replacement for pixel program `hash` ends its killed lanes the way the translation
+/// does on this host (`leaves`: [`vx_shader::emit::kills_leave_at_kill`]). Where it does not, the
+/// translation is used: an AMD driver loses the device over the wrong one for some programs, and
+/// elsewhere the live lanes of a partly killed quad would lose their gradients.
+fn kills_match(hash: ReplacementHash, leaves: impl Fn(u64) -> bool) -> bool {
+    KILLS.iter().find(|k| k.0 == hash).is_none_or(|k| k.1 == leaves(hash.0))
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    let base = files().get(&(hash, stage))?;
+    // The folder's file, else the shader pack's build of the program.
+    let base = pack::pick(files().get(&(hash, stage)), || pack::file(hash, stage))?;
     if base.uses_promoted_bindings() && !vx_shader::emit::promote_bindings_enabled() {
         return None;
     }
+    if stage == "pixel" && !kills_match(hash, vx_shader::emit::kills_leave_at_kill) {
+        return None;
+    }
     Some(base)
+}
+
+/// Whether the active replacement for `(hash, stage)` comes from `shader-pack.bin`
+/// rather than a loose `.dxil` file in `shader-replace/`.
+pub(crate) fn is_packed(hash: &str, stage: &str) -> bool {
+    let Some(stage) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+        return false;
+    };
+    let Some(hash) = ReplacementHash::parse(hash) else {
+        return false;
+    };
+    files().get(&(hash, stage)).is_none() && pack::file(hash, stage).is_some()
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -631,6 +679,24 @@ fn lighting_layout(host: &mut HostShader, tables: &[(u8, u8, u32, u8)]) {
     }
 }
 
+/// Put contiguous replacement table SRVs in one range when individual tables
+/// would exceed the pixel budget. List packing and the shift dword are independent.
+fn fit_pixel_sidecar_tables(host: &mut HostShader) {
+    let tables = &host.promoted_table_srvs;
+    if host.stage == HwStage::Ps
+        && let Ok(count @ 2..=u8::MAX) = u8::try_from(tables.len())
+        && host.root_dwords() > vx_shader::emit::stage_root_cap(HwStage::Ps)
+        && tables.windows(2).all(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
+    {
+        host.promoted_bundle = count;
+    }
+}
+
+/// The layered G-buffer replacement must fit the pixel stage budget.
+fn layered_gbuffer(hash: &str, stage: &str) -> bool {
+    stage == "pixel" && hash == "19acd330dacc8f32"
+}
+
 /// Reads the folder, once. Called at the start of `revive-runtime run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
@@ -641,11 +707,14 @@ pub fn open() -> Result<(), String> {
                 tracing::info!(
                     "shader replacements: off (VICTORYX_SHADER_REPLACE=0), every shader is the translation's"
                 );
+                pack::open(None);
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
+                // The shader pack, for the programs the folder has no file for.
+                pack::open(Some(&dir));
                 read(&dir, bundled_dir(&dir)).map(compact)
             })
         })
@@ -812,6 +881,8 @@ fn read(dir: &Path, bundled: bool) -> Result<HashMap<(String, &'static str), Fil
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
+    // A shader pack kept in the folder is read by `pack::open`, not as a replacement.
+    paths.retain(|path| !path.file_name().is_some_and(pack::is_pack_name));
     // The retired replacements and their declarations, unless `VICTORYX_RETIRED_REPLACEMENTS=0`.
     if retired_left_out() {
         let before = paths.len();
@@ -1542,7 +1613,14 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    Ok(((hash, stage), from_bytes(path.to_owned(), bytes, stage, kind)?))
+}
+
+/// The container `bytes` of a program of `stage` as a usable file under the
+/// name `path`, or why it is refused: what [`load`] makes of a file of the
+/// folder, and `pack` of an entry of the shader pack.
+fn from_bytes(path: PathBuf, mut bytes: Vec<u8>, stage: &str, kind: ShaderKind) -> Result<File, String> {
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1561,8 +1639,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
-        path: path.to_owned(),
+    Ok(File {
+        path,
         bytes,
         digest_set,
         bindings,
@@ -1578,8 +1656,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         fused: OnceLock::new(),
-    };
-    Ok(((hash, stage), file))
+    })
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1909,6 +1986,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    install(hash, stage, file, host)
+}
+
+/// Puts `file`, the build [`apply`] picked for program `hash` of `stage`, in
+/// place of `host`'s code, if the host declares everything it binds: the
+/// file's path when it did, and one line when it did not. Also what
+/// `pack::check` asks before a program's builds go into a shader pack.
+fn install<'f>(hash: &str, stage: &str, file: &'f File, host: &mut HostShader) -> Option<&'f Path> {
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -2017,6 +2102,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    if !binds_tables && !binds_shifts {
+        fit_pixel_sidecar_tables(&mut with);
+    }
+    if layered_gbuffer(hash, stage) && with.root_dwords() > vx_shader::emit::stage_root_cap(with.stage) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(hash, stage, "shader replacement refused: pixel bindings exceed the stage root budget");
+        return None;
+    }
     let undeclared = file.bindings.iter().find(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))
@@ -2477,6 +2570,19 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_that_ends_its_killed_lanes_unlike_the_translation_is_left_out() {
+        let [leaves, goes_on] = KILLS.map(|k| k.0);
+        assert!(kills_match(leaves, |_| true) && !kills_match(leaves, |_| false));
+        assert!(kills_match(goes_on, |_| false) && !kills_match(goes_on, |_| true));
+        // Every other replacement is used on every host.
+        let other = ReplacementHash::parse("60aa3af524b8e3d4").unwrap();
+        assert!(kills_match(other, |_| true) && kills_match(other, |_| false));
+        // The device-loss list is the translation's: the one on it has to leave.
+        assert!(vx_shader::emit::amd_unsafe_kills_go_on(leaves.0));
+        assert!(!vx_shader::emit::amd_unsafe_kills_go_on(goes_on.0));
+    }
+
+    #[test]
     fn lighting_bundle_keeps_the_nvidia_zero_out_of_the_shift_word() {
         let (_, tables) = tsrvs_of(include_str!("../../../shaders/replace/60aa3af524b8e3d4.pixel.tsrvs")).unwrap();
         let mut host = bare_host();
@@ -2497,6 +2603,77 @@ mod tests {
         assert!(host.packed_shifts);
         assert_eq!(host.bundle_range(), Some((0, 42)));
         assert_eq!(host.root_dwords(), vx_shader::emit::stage_root_cap(HwStage::Ps));
+    }
+
+    #[test]
+    fn material_bundles_fit_with_the_nvidia_zero_and_bias_word() {
+        for (cbvs, srvs, tsrvs) in [(
+            include_str!("../../../shaders/replace/19acd330dacc8f32.pixel.cbvs"),
+            include_str!("../../../shaders/replace/19acd330dacc8f32.pixel.srvs"),
+            include_str!("../../../shaders/replace/19acd330dacc8f32.pixel.tsrvs"),
+        )] {
+            let mut host = bare_host();
+            host.stage = HwStage::Ps;
+            let (shift, roots) = super::srvs_of(srvs).unwrap();
+            let zero = RootType::Other(vx_shader::emit::USER_ZERO);
+            host.user_data.push(UserData { index: 17, slot: 0, root: zero, dword: 0 });
+            host.user_data.push(UserData {
+                index: shift,
+                slot: 0,
+                root: RootType::Other(vx_shader::emit::USER_PROMOTED_SRV_SHIFTS),
+                dword: 0,
+            });
+            host.root_cbvs = super::cbvs_of(cbvs).unwrap().iter().map(|b| b.0).collect();
+            host.root_srvs = roots.iter().map(|t| t.0).collect();
+            let (_, tables) = tsrvs_of(tsrvs).unwrap();
+            let count = u8::try_from(tables.len()).unwrap();
+            host.promoted_table_srvs = tables;
+            assert!(host.root_dwords() > vx_shader::emit::stage_root_cap(HwStage::Ps));
+            super::fit_pixel_sidecar_tables(&mut host);
+            assert_eq!(host.bundle_range(), Some((0, count)));
+            assert_eq!(host.root_dwords(), 35);
+            assert_eq!(host.user_data[0].index, 17);
+            assert!(!host.packed_shifts);
+        }
+    }
+
+    #[test]
+    fn atlas_blend_sidecars_fit_with_nvidia_zero_and_shift_10() {
+        for (cbvs, srvs, tsrvs) in [
+            (
+                include_str!("../../../shaders/replace/59b1ba494f18c894.pixel.cbvs"),
+                include_str!("../../../shaders/replace/59b1ba494f18c894.pixel.srvs"),
+                include_str!("../../../shaders/replace/59b1ba494f18c894.pixel.tsrvs"),
+            ),
+            (
+                include_str!("../../../shaders/replace/659fe9cae59dbd88.pixel.cbvs"),
+                include_str!("../../../shaders/replace/659fe9cae59dbd88.pixel.srvs"),
+                include_str!("../../../shaders/replace/659fe9cae59dbd88.pixel.tsrvs"),
+            ),
+        ] {
+            let mut host = bare_host();
+            host.stage = HwStage::Ps;
+            let (shift, roots) = super::srvs_of(srvs).unwrap();
+            assert_eq!(shift, 10);
+            let zero = RootType::Other(vx_shader::emit::USER_ZERO);
+            host.user_data.push(UserData { index: 0, slot: 0, root: zero, dword: 0 });
+            host.user_data.push(UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 });
+            host.user_data.push(UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 });
+            assert!(!host.user_data.iter().any(|u| u.index == shift));
+            host.user_data.push(UserData {
+                index: shift,
+                slot: 0,
+                root: RootType::Other(vx_shader::emit::USER_PROMOTED_SRV_SHIFTS),
+                dword: 0,
+            });
+            host.root_cbvs = super::cbvs_of(cbvs).unwrap().iter().map(|b| b.0).collect();
+            host.root_srvs = roots.iter().map(|t| t.0).collect();
+            let (_, tables) = tsrvs_of(tsrvs).unwrap();
+            host.promoted_table_srvs = tables;
+            super::fit_pixel_sidecar_tables(&mut host);
+            assert!(host.root_dwords() <= vx_shader::emit::stage_root_cap(HwStage::Ps));
+            assert_eq!(host.user_data[0].index, 0);
+        }
     }
 
     /// A host that declares nothing, for [`with_views`] to add to.

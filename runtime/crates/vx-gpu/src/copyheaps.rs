@@ -29,7 +29,11 @@
 //!
 //! On a UMA host (`crate::host::wb_uploads`) copies the CPU maps for good
 //! are packed the same way into heaps of their own memory, one being filled
-//! per kind ([`buffer_wb_l0`], [`buffer_gpu_upload`]).
+//! per kind ([`buffer_wb_l0`], [`buffer_gpu_upload`]). So are those of a
+//! discrete card written over a resizable BAR
+//! (`crate::host::rebar_direct_uploads`), whichever its maker: `ownedslab`
+//! has no CPU-mapped slabs, so each would be committed otherwise. Their bytes
+//! are bounded where they are made (`crate::shadow`'s `REBAR_MOST`).
 //!
 //! A small stock of fresh slabs stands ready for each memory kind. Only
 //! unused heaps enter the stock, so a title copy always starts zeroed.
@@ -110,6 +114,14 @@ impl Kind {
         }
     }
 
+    /// Whether copies of this kind are packed: `by_card` as
+    /// `crate::cardmem::pack_copies` says, and `GPU_UPLOAD` ones also with
+    /// `rebar` (`crate::host::rebar_direct_uploads`), unless packing is
+    /// switched off (`forced`, `VICTORYX_PACK_COPIES`).
+    fn packs(self, by_card: bool, forced: Option<bool>, rebar: impl FnOnce() -> bool) -> bool {
+        by_card || (matches!(self, Self::GpuUpload) && forced != Some(false) && rebar())
+    }
+
     fn pool(self) -> &'static CopyPool {
         &POOLS[self as usize]
     }
@@ -126,7 +138,8 @@ impl Kind {
                 slab = SLAB,
                 most = MOST,
                 "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
-                 (an AMD card with a budget under the pack line, or VICTORYX_PACK_COPIES=1)",
+                 (an AMD card with a budget under the pack line, copies written over a resizable BAR, or \
+                 VICTORYX_PACK_COPIES=1)",
                 MOST >> 10,
                 SLAB >> 10
             );
@@ -301,7 +314,14 @@ fn buffer_in(
     size: u64,
     make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
 ) -> Option<ID3D12Resource> {
-    if !packed(size) || !crate::cardmem::pack_copies() {
+    use crate::cardmem::{pack_copies, pack_copies_forced};
+    if !packed(size)
+        || !kind.packs(
+            pack_copies(),
+            pack_copies_forced(),
+            crate::host::rebar_direct_uploads,
+        )
+    {
         return None;
     }
     let placed = place(kind, size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
@@ -344,7 +364,7 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, MOST, SLAB, Standing, packed};
+    use super::{Cutter, Kind, MOST, SLAB, Standing, packed};
 
     const K64: u64 = 64 << 10;
 
@@ -398,6 +418,21 @@ mod tests {
             assert_eq!(c.cut(K64), Some(K64), "a refused size leaves the heap as it was");
         }
     }
+
+    #[test]
+    fn only_gpu_upload_copies_are_packed_for_a_resizable_bar() {
+        for kind in Kind::ALL {
+            // The card's rule holds for every kind, and asks nothing more.
+            assert!(kind.packs(true, None, || panic!("not asked")));
+            assert!(!kind.packs(false, None, || false));
+            // Switched off: committed, resizable BAR or not.
+            assert!(!kind.packs(false, Some(false), || true));
+        }
+        assert!(Kind::GpuUpload.packs(false, None, || true));
+        assert!(!Kind::Card.packs(false, None, || true));
+        assert!(!Kind::WbL0.packs(false, None, || true));
+    }
+
     #[test]
     fn pressure_discards_ready_slabs_and_rejects_a_refill_in_flight() {
         use parking_lot::Mutex;

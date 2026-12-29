@@ -4,6 +4,9 @@
 import { shellState } from './shell.js';
 const CACHE = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\revive-cache';
 const q = location.search;
+const packInitial = !q.includes('first') && !q.includes('building') && !q.includes('nopack');
+const dxcAvailable = !q.includes('nodxc');
+const dxcPath = dxcAvailable ? 'C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\dxc.exe' : null;
 const st = {
   filled: !q.includes('first') && !q.includes('building'),
   get running() { return shellState.running; },
@@ -12,6 +15,13 @@ const st = {
   playJob: null,
   compiledBlobs: !q.includes('first') && !q.includes('building') ? 4127 : 0,
   prep: { job_id: 0, active: false, drawn_only: false, phase: 'idle', message: '', done: 0, total: 0 },
+  shaderPack: {
+    job_id: 0, active: false, phase: 'idle', message: '', done: 0, total: 0,
+    stats: null, output_path: null,
+    present: packInitial, valid: packInitial,
+    bytes: packInitial ? 18400000 : 0,
+    entries: packInitial ? 342 : null,
+  },
 };
 
 if (q.includes('building')) shellState.running = true;
@@ -25,7 +35,13 @@ function installCheck() {
 function view() {
   const check = installCheck();
   const copying = !!st.copy && !st.copy.done;
-  const free = !copying && !st.running && !st.prep.active;
+  const free = !copying && !st.running && !st.prep.active && !st.shaderPack.active;
+  const packAvailable = st.filled && dxcAvailable && free;
+  const packBlocked = st.shaderPack.active || packAvailable ? null
+    : st.running || copying ? 'Close the game and wait for any file copy to finish.'
+      : st.prep.active ? 'Wait for preparation to finish, or cancel it.'
+        : !st.filled ? 'No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.'
+          : 'Windows SDK dxc.exe was not found. Install the Windows SDK, set DXC, or place dxc.exe beside the runtime.';
   const state = st.filled
     ? ['Pipeline cache found', 'The game reuses what still matches this graphics card and driver, and builds the rest.', 'ok']
     : st.running
@@ -59,24 +75,66 @@ function view() {
       recording: check.ok && !st.running && !st.prep.active && !st.filled ? { files: 4, bytes: 248430246, size_text: '248.4 MB' } : null,
     },
     copy: st.copy,
-    ...(q.includes('noprep') ? {} : { prep: { available: st.filled && free, ...st.prep } }),
+    ...(q.includes('noprep') ? {} : {
+      prep: {
+        available: st.filled && free,
+        ...(!st.prep.active && !(st.filled && free) ? {
+          blocked: st.shaderPack.active ? 'Wait for shader pack compilation to finish, or cancel it.'
+            : st.running || copying ? 'Close the game and wait for any file copy to finish.'
+              : 'No recorded pipelines yet. Import a cache below or play once to record them.',
+        } : {}),
+        ...st.prep,
+      },
+      shader_pack: {
+        job_id: st.shaderPack.job_id,
+        active: st.shaderPack.active,
+        phase: st.shaderPack.phase,
+        message: st.shaderPack.message,
+        done: st.shaderPack.done,
+        total: st.shaderPack.total,
+        ...(st.shaderPack.phase === 'done' && st.shaderPack.stats ? { stats: st.shaderPack.stats } : {}),
+        ...(st.shaderPack.phase === 'done' && st.shaderPack.output_path ? { output_path: st.shaderPack.output_path } : {}),
+        present: st.shaderPack.present,
+        valid: st.shaderPack.valid,
+        bytes: st.shaderPack.bytes,
+        size_text: st.shaderPack.valid ? `${(st.shaderPack.bytes / 1e6).toFixed(1)} MB` : '0 B',
+        entries: st.shaderPack.entries,
+        cache_dir: CACHE,
+        has_shaders: st.filled,
+        dxc_available: dxcAvailable,
+        dxc_path: dxcPath,
+        available: packAvailable,
+        ...(packBlocked ? { blocked: packBlocked } : {}),
+      },
+    }),
   };
 }
 
 let timer = 0;
 let prepTimer = 0;
+let packTimer = 0;
 const endPrep = (phase, message) => {
   clearInterval(prepTimer);
   shellState.preparing = false;
   Object.assign(st.prep, { active: false, phase, message });
 };
+const endPack = (phase, message) => {
+  clearInterval(packTimer);
+  shellState.preparing = false;
+  Object.assign(st.shaderPack, { active: false, phase, message });
+};
 export default {
   warmup_view: () => view(),
   warmup_open_cache: (_, m) => { m.toast(`(preview) Opens ${CACHE}`, 'info'); return null; },
   warmup_rebuild: (_, m) => {
+    clearInterval(packTimer);
     st.playJob = null;
     st.filled = false;
     st.compiledBlobs = 0;
+    Object.assign(st.shaderPack, {
+      present: false, valid: false, bytes: 0, entries: null,
+      active: false, phase: 'idle', message: '', done: 0, total: 0, stats: null, output_path: null,
+    });
     m.toast("Pipelines deleted: the next start compiles them all again (5-15 min, the counter at the top of the game's window).", 'ok');
     return view();
   },
@@ -122,6 +180,43 @@ export default {
   cancel_preparation: () => {
     st.playJob = null;
     if (st.prep.active) endPrep('cancelled', 'What was already built stays in the cache.');
+    if (st.shaderPack.active) endPack('cancelled', 'Shader pack build stopped.');
+    return view();
+  },
+  warmup_compile_shader_pack: (_, m) => {
+    if (!view().shader_pack?.available) return view();
+    const total = 342;
+    const job_id = st.shaderPack.job_id + 1;
+    shellState.preparing = true;
+    Object.assign(st.shaderPack, {
+      job_id, active: true, phase: 'running', message: 'Scanning recorded shaders…',
+      done: 0, total: 0, stats: null, output_path: null,
+    });
+    let k = 0;
+    clearInterval(packTimer);
+    packTimer = setInterval(() => {
+      k += 1;
+      if (k > 2) {
+        const done = Math.min(total, (k - 2) * 68);
+        Object.assign(st.shaderPack, { message: 'Compiling shader pack with DXC…', total, done });
+      }
+      if (st.shaderPack.total && st.shaderPack.done >= st.shaderPack.total) {
+        Object.assign(st.shaderPack, {
+          present: true,
+          valid: true,
+          bytes: 18400000,
+          entries: total,
+          stats: { elapsed_ms: k * 350, packed: total, skipped: 118, refused: 3, bytes: 18400000 },
+          output_path: `${CACHE}\\shader-pack.bin`,
+        });
+        endPack('done', `${total} shaders packed.`);
+      }
+      m.emit('wake');
+    }, 350);
+    return view();
+  },
+  warmup_cancel_shader_pack: () => {
+    if (st.shaderPack.active) endPack('cancelled', 'Shader pack build stopped.');
     return view();
   },
   warmup_pick_install: () => { st.install = 'C:\\Users\\u\\Downloads\\larp-2026.11'; return view(); },

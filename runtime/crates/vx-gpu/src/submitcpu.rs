@@ -215,6 +215,22 @@ pub(crate) fn group_mark_reuse() -> bool {
     read_once(&ON, "VICTORYX_GROUP_MARK_REUSE", true)
 }
 
+/// `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS` (off by default; `1`/`on`/`true`/`yes`
+/// enables): advances monotonic per-queue host fence watermarks on
+/// already-completed fences, coalesces adjacent same-queue same-fence waits
+/// inside `Host::submit` / `sparse_unmaps_send`, elides already-completed
+/// present-queue waits, coalesces held queue runs across already-met waits
+/// (capped to 64 lists per flight so flights retire finely below `LATE_MOST`),
+/// and elides GPU-empty lists that only carry CPU-side bottom-of-pipe writes.
+pub(crate) fn elide_redundant_queue_waits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::ELIDE_QUEUE_WAITS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_once(&ON, "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS", false)
+}
+
 /// `VICTORYX_QUERY_CHUNK_POOL`: the host occlusion query heaps and their
 /// read-back buffers (`crate::query` chunks) go to a shared pool at a host
 /// list's reset and are taken from it, instead of each list keeping its
@@ -315,6 +331,37 @@ pub(crate) fn mark_reused() {
     FOLD[MARKS_REUSED].fetch_add(1, Relaxed);
 }
 
+/// `VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS`: monotonic queue waits elided by
+/// watermark, elided because the fence already completed, same-queue waits
+/// coalesced in a submission, held queue runs coalesced across met waits, and
+/// empty writes-only lists elided from `ExecuteCommandLists`.
+static WAIT_ELIDE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const WAIT_WATERMARK: usize = 0;
+const WAIT_COMPLETED: usize = 1;
+const WAIT_COALESCED: usize = 2;
+const RUNS_COALESCED: usize = 3;
+const WRITES_ONLY_ELIDED: usize = 4;
+
+pub(crate) fn queue_wait_elided_watermark() {
+    WAIT_ELIDE[WAIT_WATERMARK].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn queue_wait_elided_completed() {
+    WAIT_ELIDE[WAIT_COMPLETED].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn queue_wait_coalesced() {
+    WAIT_ELIDE[WAIT_COALESCED].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn runs_coalesced() {
+    WAIT_ELIDE[RUNS_COALESCED].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn writes_only_elided() {
+    WAIT_ELIDE[WRITES_ONLY_ELIDED].fetch_add(1, Relaxed);
+}
+
 /// The prefix send (`VICTORYX_THIN_PREFIX_SEND`, `crate::queue` `ThinBatch`):
 /// prefixes sent; refused because a global table rewrite was under way
 /// (or on the thread itself), because another call held the title queue,
@@ -362,6 +409,7 @@ pub(crate) fn line(frames: f64) {
     let thin = THIN.each_ref().map(|c| c.swap(0, Relaxed));
     let zeroed = ZEROED.each_ref().map(|c| c.swap(0, Relaxed));
     let fold = FOLD.each_ref().map(|c| c.swap(0, Relaxed));
+    let wait_elide = WAIT_ELIDE.each_ref().map(|c| c.swap(0, Relaxed));
     let prefix = PREFIX.each_ref().map(|c| c.swap(0, Relaxed));
     if lists.iter().all(|&n| n == 0) && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
         return;
@@ -372,10 +420,11 @@ pub(crate) fn line(frames: f64) {
          {:.1} prelude lists and {:.2} copy-back lists; deferred recordings with only state commands {:.1} (of them {:.1} \
          elided), submissions waiting on translations at or behind a cut at a memory wait with lists ahead of it \
          {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB; barrier-only title lists folded {:.1}, \
-         prelude lists shared by runs {:.1}, fence values reused {:.2}; prefixes sent {:.2}, refused for a table \
-         rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites waiting for a \
-         prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms); submission path ExecuteCommandLists/frame={:.2} \
-         executed_lists/frame={:.2}",
+         prelude lists shared by runs {:.1}, fence values reused {:.2}, writes-only lists elided {:.2}; queue waits \
+         elided {:.2} watermark / {:.2} completed / {:.2} coalesced, held runs coalesced {:.2}; prefixes sent {:.2}, \
+         refused for a table rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites \
+         waiting for a prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms); submission path \
+         ExecuteCommandLists/frame={:.2} executed_lists/frame={:.2}",
         per(lists[SUBMISSIONS]),
         per(lists[SENT]),
         lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
@@ -389,6 +438,11 @@ pub(crate) fn line(frames: f64) {
         per(fold[FOLDED]),
         per(fold[SHARED]),
         per(fold[MARKS_REUSED]),
+        per(wait_elide[WRITES_ONLY_ELIDED]),
+        per(wait_elide[WAIT_WATERMARK]),
+        per(wait_elide[WAIT_COMPLETED]),
+        per(wait_elide[WAIT_COALESCED]),
+        per(wait_elide[RUNS_COALESCED]),
         per(prefix[Prefix::Sent as usize]),
         per(prefix[Prefix::Rewriting as usize]),
         per(prefix[Prefix::QueueBusy as usize]),
@@ -419,6 +473,20 @@ pub(crate) mod tests {
         pub(crate) static EMPTY_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// A test's own value of [`fold_preludes`] on its thread.
         pub(crate) static FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// A test's own value of [`elide_redundant_queue_waits`] on its thread.
+        pub(crate) static ELIDE_QUEUE_WAITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with [`elide_redundant_queue_waits`] as `on` on this thread.
+    pub(crate) fn with_elide_redundant_queue_waits<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ELIDE_QUEUE_WAITS.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(ELIDE_QUEUE_WAITS.with(|c| c.replace(Some(on))));
+        f()
     }
 
     /// Runs `f` with [`fold_preludes`] as `on` on this thread.
@@ -524,5 +592,14 @@ pub(crate) mod tests {
         }
         assert!(!with_budget_zero_at_close(false, budget_zero_at_close));
         assert!(with_budget_zero_at_close(true, budget_zero_at_close));
+    }
+
+    #[test]
+    fn elide_redundant_queue_waits_is_off_by_default_and_honors_override() {
+        if !on_word(std::env::var("VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS").ok().as_deref()) {
+            assert!(!elide_redundant_queue_waits());
+        }
+        assert!(!with_elide_redundant_queue_waits(false, elide_redundant_queue_waits));
+        assert!(with_elide_redundant_queue_waits(true, elide_redundant_queue_waits));
     }
 }

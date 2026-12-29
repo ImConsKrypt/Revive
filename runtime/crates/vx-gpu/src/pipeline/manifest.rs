@@ -245,6 +245,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_RESIDENCY_PRIORITY",
     "VICTORYX_TEXTURE_AT_CACHE",
     "VICTORYX_COPY_MEMO",
+    "VICTORYX_REBAR_OBJECTS",
+    "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS",
     "VICTORYX_D3D12_DRED",
     "VICTORYX_NAME_OBJECTS",
     "VICTORYX_GUARD_HOT",
@@ -819,6 +821,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
     ("shader_replace.rs", include_str!("../shader_replace.rs")),
     ("shader_replace/dxil_fused.rs", include_str!("../shader_replace/dxil_fused.rs")),
+    ("shader_replace/pack.rs", include_str!("../shader_replace/pack.rs")),
     ("signature.rs", include_str!("../signature.rs")),
 ];
 
@@ -1218,6 +1221,9 @@ mod tests {
             "VICTORYX_SHADER_REPLACE",
             "VICTORYX_RETIRED_REPLACEMENTS",
             "VICTORYX_RADEON_FUSED_REPLACE",
+            // Names the shader pack or turns it off (`shader_replace::pack`): its programs
+            // stand in for translations, so it is no runtime knob.
+            "VICTORYX_SHADER_PACK",
             "VICTORYX_PIPELINE_BLOBS",
             "VICTORYX_MESH_TRIM",
         ]);

@@ -1,0 +1,4 @@
+# Table SRVs in space2: t_reg table_root_slot entry shape
+0 0 0 raw
+1 0 15 raw
+2 1 6 tex2d

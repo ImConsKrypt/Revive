@@ -211,32 +211,87 @@ pub(crate) struct Shadow {
     /// tight-aligned placed buffers as well as 64 KiB committed/pooled buffers).
     room_width: u64,
     /// Of a buffer object's or a taken buffer's copy on a UMA host
-    /// (`crate::host::wb_uploads`, read once, when it was made): `buffer` is
-    /// CPU-mapped for good at `data` and title memory's bytes are written
-    /// into it directly, not uploaded through the copy queue. Kept with the
-    /// copy, so it is written as what it was made.
+    /// (`crate::host::wb_uploads`) or a discrete card with a resizable BAR
+    /// (`crate::host::rebar_direct_uploads`), read once, when it was made:
+    /// `buffer` is CPU-mapped for good at `data` and title memory's bytes are
+    /// written into it directly, not uploaded through the copy queue. Kept
+    /// with the copy, so it is written as what it was made.
     direct: Direct,
     /// Serializes direct writes to the copy ([`direct_object_upload`],
-    /// [`direct_taken_upload`]) from threads closing locks at once.
-    direct_lock: Mutex<()>,
+    /// [`direct_taken_upload`]) from threads closing locks at once. Holds,
+    /// of a buffer object's copy the CPU must not read
+    /// ([`Direct::GpuUpload`]), its [`Mirror`].
+    direct_lock: Mutex<Option<Mirror>>,
     /// Of a direct buffer object's copy: the write-watch asking after which
     /// all of it was last brought up to date with no write lock open (0:
     /// never), so the next update diff-copies only pages written since
     /// ([`direct_object_upload`]).
     direct_watch_since: AtomicU64,
+    /// Of a direct copy on a discrete card: its bytes' part of
+    /// [`REBAR_MOST`], given back when the copy is dropped.
+    _rebar: Option<RebarLease>,
+}
+
+/// The bytes a direct buffer object's copy in `GPU_UPLOAD` memory holds,
+/// kept in the PC's memory: what a close compares title memory with, since
+/// reading the copy itself over the bus is far too slow. Always equal to the
+/// copy, byte for byte: only the CPU writes a buffer object (it leaves the
+/// class otherwise, `crate::bufobj::Leave`), and every write to the copy is
+/// made from here ([`diff_copy_wc_mirrored`], [`mirrored_fill`]).
+///
+/// A taken buffer's copy has none: shaders write that copy in place
+/// (`crate::wcheap`) and title memory never holds what they wrote, so no
+/// bytes kept here would say what is on the card ([`direct_taken_upload`]).
+type Mirror = Box<[u8]>;
+
+/// The most bytes alive of direct copies in the card's memory over a
+/// resizable BAR ([`RebarLease`]), each counted on 64 KiB; one past it is
+/// made and uploaded as without them. Bounds what they take of the card (the
+/// heaps they share, `crate::copyheaps`, hold a little more) and the PC's
+/// memory of their [`Mirror`]s.
+const REBAR_MOST: u64 = 256 << 20;
+
+/// Bytes alive of the copies [`REBAR_MOST`] bounds.
+static REBAR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A direct copy's bytes, counted in `live` until dropped.
+struct RebarLease {
+    live: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl RebarLease {
+    /// `bytes` of the room under `most` in `live`, if they fit and
+    /// `may_place` allows them.
+    fn take(
+        live: &'static AtomicU64,
+        most: u64,
+        bytes: u64,
+        may_place: impl FnOnce() -> bool,
+    ) -> Result<Self, CopyRefusal> {
+        reserve_copy(live, most, bytes, |_| may_place())?;
+        Ok(Self { live, bytes })
+    }
+}
+
+impl Drop for RebarLease {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// How a copy's CPU mapping is written directly ([`Shadow::direct`]).
 /// Ported from neon-agi/tequila `3b383a4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direct {
-    /// Not: it goes up through the copy queue (`owned_upload`), as off UMA.
+    /// Not: it goes up through the copy queue (`owned_upload`).
     No,
     /// `CUSTOM` write-back `L0` memory: the CPU reads it at full speed, so
     /// only changed bytes are written ([`diff_copy_wb`]).
     WbL0,
-    /// `GPU_UPLOAD` memory, write-combined: the CPU must not read it, so it
-    /// is overwritten whole, never diff-copied.
+    /// `GPU_UPLOAD` memory, write-combined: the CPU must not read it. A
+    /// buffer object's is written where title memory differs from its
+    /// [`Mirror`] ([`diff_copy_wc_mirrored`]), a taken buffer's whole.
     GpuUpload,
 }
 
@@ -2026,6 +2081,85 @@ pub(crate) unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
     unsafe { diff_copy_scalar(dst, src) }
 }
 
+/// The bytes of one of the CPU's write-combining buffers.
+const WC_LINE: usize = 64;
+
+/// How many whole [`WC_LINE`]s from the first of `a` and `b` on differ, each
+/// of them in some byte.
+fn differing_lines(a: &[u8], b: &[u8]) -> usize {
+    let (a, b) = (a.as_chunks::<WC_LINE>().0, b.as_chunks::<WC_LINE>().0);
+    a.iter().zip(b).take_while(|(a, b)| a != b).count()
+}
+
+/// [`diff_copy_wb`] for a destination the CPU must not read (write-combined
+/// memory over the bus): `mirror` holds what `dst_wc` holds, `src` is compared
+/// with it, and each run of `dst_wc`'s [`WC_LINE`]s with a changed byte is
+/// stored in `mirror` and, in one ascending copy, in `dst_wc`. Lines with no
+/// change are not written: shaders reading them in an earlier slice of a ring
+/// are not disturbed. Returns the bytes written; the caller flushes them
+/// ([`wc_flush`]).
+///
+/// Whole lines, not the changed words alone: a line written in part leaves
+/// its write-combining buffer in pieces, one bus write each, which for
+/// vertices with fields that stay as they are cost several times the upload
+/// through the copy queue. The words written with them are the bytes the copy
+/// already holds (`mirror`), so a shader reading them reads the same.
+///
+/// The title may write `src` meanwhile. `dst_wc` is therefore written from
+/// `mirror`, never from a second read of `src`: with other bytes than the
+/// mirror's the copy would stay wrong until the title changed them again.
+///
+/// # Safety
+/// `dst_wc` must be valid for writes of `src.len()` bytes and overlap neither
+/// `src` nor `mirror`, and nothing else may write it during the call. It is
+/// never read, and no byte outside `[dst_wc, dst_wc + src.len())` is written.
+unsafe fn diff_copy_wc_mirrored(dst_wc: *mut u8, mirror: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len();
+    assert_eq!(mirror.len(), n);
+    // How far into a line of its own the destination starts.
+    let skew = dst_wc as usize % WC_LINE;
+    let (mut at, mut written) = (0, 0);
+    while let Some(first) = first_difference(&src[at..], &mirror[at..]) {
+        // The line of the changed byte, as far as it lies in the range, and
+        // the changed ones after it. (A last line that is cut short is a run
+        // of its own.)
+        let line = (skew + at + first) / WC_LINE * WC_LINE;
+        let from = line.saturating_sub(skew);
+        let mut to = (line + WC_LINE - skew).min(n);
+        to += differing_lines(&src[to..], &mirror[to..]) * WC_LINE;
+        mirror[from..to].copy_from_slice(&src[from..to]);
+        // Keeps the two copies from being made one out of `src`.
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        // SAFETY: `from < to <= n`; the caller's contract.
+        unsafe {
+            std::ptr::copy_nonoverlapping(mirror.as_ptr().add(from), dst_wc.add(from), to - from)
+        };
+        written += to - from;
+        at = to;
+    }
+    written
+}
+
+/// The first bytes of a buffer object's copy in `GPU_UPLOAD` memory: the `n`
+/// bytes of title memory from `start` (zeros where they cannot be read, as
+/// [`owned_upload_held`]'s), written whole to `dst_wc` and flushed. Returns
+/// them, the copy's [`Mirror`].
+///
+/// # Safety
+/// `dst_wc` must be valid for writes of `n` bytes, which nothing else may
+/// write during the call. It is never read.
+unsafe fn mirrored_fill(dst_wc: *mut u8, start: usize, n: usize) -> Mirror {
+    let mut mirror = vec![0u8; n].into_boxed_slice();
+    if !crate::host::read_title(start as *const u8, &mut mirror) {
+        mirror.fill(0);
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // SAFETY: the caller's contract; `mirror` is memory of ours.
+    unsafe { std::ptr::copy_nonoverlapping(mirror.as_ptr(), dst_wc, n) };
+    wc_flush();
+    mirror
+}
+
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2716,8 +2850,9 @@ impl Shadow {
             slab: None,
             room_width: len,
             direct: Direct::No,
-            direct_lock: Mutex::new(()),
+            direct_lock: Mutex::new(None),
             direct_watch_since: AtomicU64::new(0),
+            _rebar: None,
         }
     }
 
@@ -2757,7 +2892,10 @@ impl Shadow {
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
-    fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+    ///
+    /// `written`: of a taken buffer, its title memory holds bytes the CPU
+    /// wrote before this first use.
+    fn owned_copy(start: u64, len: u64, window: bool, written: bool) -> Option<Shadow> {
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size_64k) }.and_then(|(heap, offset)| {
@@ -2789,28 +2927,31 @@ impl Shadow {
             Some(buffer)
         };
         // A taken buffer with no readback object, not placed in the alias
-        // pool's heap, of up to 512 KiB ([`direct_size_ok`]), on a UMA host
-        // (`crate::host::wb_uploads`): a buffer
-        // the CPU maps for good, write-back `L0` memory else `GPU_UPLOAD`,
-        // that its title memory is written into directly
-        // ([`direct_taken_upload`]). Where neither is made, placed as
+        // pool's heap, of up to 512 KiB ([`direct_kinds`]): a buffer the CPU
+        // maps for good that its title memory is written into directly
+        // ([`direct_taken_upload`]): on a UMA host write-back `L0` memory
+        // else `GPU_UPLOAD`, on a discrete card with a resizable BAR
+        // `GPU_UPLOAD` if the CPU writes it. Where none is made, placed as
         // elsewhere. Ported from neon-agi/tequila `3b383a4`.
         let mut direct = Direct::No;
         let mut data = std::ptr::null_mut();
+        let mut lease = None;
+        let kinds = if window {
+            &[]
+        } else {
+            direct_kinds(DirectOf::Taken { written }, len)
+        };
         let pooled = match pooled {
-            None if !window
-                && direct_size_ok(len)
-                && crate::host::wb_uploads()
+            None if !kinds.is_empty()
                 && crate::regions::in_taken(start as usize, len as usize)
                 && crate::copyback::readbacks::of(start as usize, len as usize).is_none() =>
             {
-                direct_buffer(size_64k, Direct::WbL0)
-                    .or_else(|| direct_buffer(size_64k, Direct::GpuUpload))
-                    .map(|(buffer, at, kind)| {
-                        data = at;
-                        direct = kind;
-                        buffer
-                    })
+                direct_made(kinds, size_64k).map(|made| {
+                    data = made.data;
+                    direct = made.kind;
+                    lease = made.lease;
+                    made.buffer
+                })
             }
             pooled => pooled,
         };
@@ -2829,7 +2970,10 @@ impl Shadow {
             });
         } else {
             crate::host::name(&buffer, || {
-                format!("title memory {start:#x}+{len:#x}, taken (UMA {direct:?})")
+                format!(
+                    "title memory {start:#x}+{len:#x}, taken ({} {direct:?})",
+                    direct_host(&lease)
+                )
             });
         }
         // SAFETY: a live buffer.
@@ -2840,6 +2984,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.slab = slab;
         shadow.direct = direct;
+        shadow._rebar = lease;
         shadow.room_width = actual_size;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -3043,18 +3188,19 @@ impl Shadow {
     /// written into it directly, only the changed ones at a lock's close
     /// ([`direct_object_upload`]); placed as elsewhere where it cannot be
     /// made. Ported from neon-agi/tequila `3b383a4`.
+    ///
+    /// On a discrete card with a resizable BAR
+    /// (`crate::host::rebar_direct_uploads`) the same, in `GPU_UPLOAD`
+    /// memory, which the CPU never reads: the copy has a [`Mirror`], and both
+    /// are filled here, with no lock of the table held; [`lookup`] writes
+    /// what changed since.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size_64k = len.next_multiple_of(1 << 16);
         let mut actual_size = size_64k;
         let mut slab = None;
-        let direct = if direct_size_ok(len) && crate::host::wb_uploads() {
-            direct_buffer(size_64k, Direct::WbL0)
-        } else {
-            None
-        };
-        let (buffer, data, direct) = match direct {
-            Some(made) => made,
+        let (buffer, data, direct, lease) = match direct_made(direct_kinds(DirectOf::Object, len), size_64k) {
+            Some(made) => (made.buffer, made.data, made.kind, made.lease),
             None => {
                 let place_copyheap = || {
                     crate::copyheaps::buffer(size_64k, |heap, offset| {
@@ -3079,7 +3225,7 @@ impl Shadow {
                     Some(buffer) => buffer,
                     None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size_64k)?,
                 };
-                (buffer, std::ptr::null_mut(), Direct::No)
+                (buffer, std::ptr::null_mut(), Direct::No, None)
             }
         };
         if direct == Direct::No {
@@ -3088,7 +3234,10 @@ impl Shadow {
             });
         } else {
             crate::host::name(&buffer, || {
-                format!("buffer object {start:#x}+{len:#x}, uploaded (UMA {direct:?})")
+                format!(
+                    "buffer object {start:#x}+{len:#x}, uploaded ({} {direct:?})",
+                    direct_host(&lease)
+                )
             });
         }
         // SAFETY: a live buffer.
@@ -3098,8 +3247,15 @@ impl Shadow {
         shadow.owned = true;
         shadow.slab = slab;
         shadow.direct = direct;
+        shadow._rebar = lease;
         shadow.room_width = actual_size;
         shadow.uploaded = Some(object);
+        if direct == Direct::GpuUpload {
+            // SAFETY: the new copy's mapping, of `size_64k` bytes, which no
+            // other thread knows of.
+            *shadow.direct_lock.get_mut() =
+                Some(unsafe { mirrored_fill(data, start as usize, len as usize) });
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(actual_size, Ordering::Relaxed);
         Some(shadow)
@@ -4707,6 +4863,104 @@ fn direct_buffer(size: u64, kind: Direct) -> Option<(ID3D12Resource, *mut u8, Di
     }
 }
 
+/// What a direct copy is of ([`direct_kinds`]).
+#[derive(Clone, Copy, Debug)]
+enum DirectOf {
+    /// A buffer object of `crate::bufobj`.
+    Object,
+    /// A taken buffer (`crate::wcheap`); `written`: the CPU wrote its title
+    /// memory before the copy's first use.
+    Taken { written: bool },
+}
+
+/// The kinds of memory a direct copy of `len` bytes of title memory is made
+/// in on this host, in the order they are tried; none where its bytes go
+/// through the copy queue ([`direct_kinds_on`]).
+fn direct_kinds(of: DirectOf, len: u64) -> &'static [Direct] {
+    if !direct_size_ok(len) {
+        return &[];
+    }
+    direct_kinds_on(
+        of,
+        crate::host::wb_uploads(),
+        crate::host::rebar_direct_uploads(),
+    )
+}
+
+/// [`direct_kinds`] with `crate::host::wb_uploads` (`uma`) and
+/// `crate::host::rebar_direct_uploads` (`rebar`) given. A taken buffer the
+/// CPU has not written by its first use is most likely the shaders' alone:
+/// on a discrete card it takes none of [`REBAR_MOST`].
+fn direct_kinds_on(of: DirectOf, uma: bool, rebar: bool) -> &'static [Direct] {
+    match of {
+        DirectOf::Object if uma => &[Direct::WbL0],
+        DirectOf::Taken { .. } if uma => &[Direct::WbL0, Direct::GpuUpload],
+        DirectOf::Object | DirectOf::Taken { written: true } if rebar => &[Direct::GpuUpload],
+        _ => &[],
+    }
+}
+
+/// A direct copy's buffer and its CPU mapping ([`direct_made`]).
+struct DirectMade {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    kind: Direct,
+    /// On a discrete card, its part of [`REBAR_MOST`].
+    lease: Option<RebarLease>,
+}
+
+/// A buffer of `size` bytes in the first of `kinds` one can be made in. On a
+/// discrete card only with room under [`REBAR_MOST`], below the residency
+/// watermark (past it the system moves `GPU_UPLOAD` memory out to the PC's)
+/// and above the host RAM floor (the copy's [`Mirror`]); and after one could
+/// not be made there, no more are tried (said once).
+fn direct_made(kinds: &[Direct], size: u64) -> Option<DirectMade> {
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if kinds.is_empty() {
+        return None;
+    }
+    let lease = if crate::host::rebar_direct_uploads() {
+        if FAILED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let may_place = || !crate::cardmem::above_watermark() && crate::host::host_ram_ok();
+        match RebarLease::take(&REBAR_BYTES, REBAR_MOST, size, may_place) {
+            Ok(lease) => Some(lease),
+            Err(why) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        ?why,
+                        most_mib = REBAR_MOST >> 20,
+                        "buffer objects: no room for another copy written over the resizable BAR; uploaded instead (said once)"
+                    )
+                });
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let made = kinds.iter().find_map(|&kind| direct_buffer(size, kind));
+    if made.is_none() && lease.is_some() && !FAILED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            size,
+            "buffer objects: no copy could be made over the resizable BAR; later ones are uploaded"
+        );
+    }
+    made.map(|(buffer, data, kind)| DirectMade {
+        buffer,
+        data,
+        kind,
+        lease,
+    })
+}
+
+/// For a direct copy's name: the host it is direct on.
+fn direct_host(lease: &Option<RebarLease>) -> &'static str {
+    if lease.is_some() { "ReBAR" } else { "UMA" }
+}
+
 /// Flushes the CPU's write-combining buffers after direct writes to
 /// `GPU_UPLOAD` memory, so the GPU sees every store before a later
 /// submission on any thread. Ported from neon-agi/tequila `3b383a4`.
@@ -4771,35 +5025,61 @@ fn direct_size_ok(len: u64) -> bool {
     len <= DIRECT_FIRST_MOST
 }
 
-/// Writes into a direct buffer object's copy ([`Direct::WbL0`]) only the
-/// bytes of title memory that differ from it ([`diff_copy_wb`]): unchanged
-/// bytes are never touched, so shaders reading an earlier slice of an
-/// open-lock ring are not disturbed. With the object inside a heap kept
-/// committed (`crate::regions::in_committed_heap`), read in place, and for
-/// 256 KiB and more only the pages the write watch says were written since
-/// the last update with no lock open ([`watch_plan`]); else read through a
-/// 16 KiB buffer on the stack. Ported from neon-agi/tequila `3b383a4`.
-fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
+/// Writes into a direct buffer object's copy only the bytes of title memory
+/// that differ from it, for `why`: compared with the copy itself in
+/// write-back memory ([`Direct::WbL0`], [`diff_copy_wb`]), with its
+/// [`Mirror`] in `GPU_UPLOAD` memory, which is never read
+/// ([`diff_copy_wc_mirrored`]). Unchanged bytes are never touched (there: or
+/// written as they are, beside a changed one), so shaders reading an earlier
+/// slice of an open-lock ring are not disturbed. With the
+/// object inside a heap kept committed (`crate::regions::in_committed_heap`),
+/// read in place, and for 256 KiB and more only the pages the write watch
+/// says were written since the last update with no lock open
+/// ([`watch_plan`]); else read through a 16 KiB buffer on the stack. Ported
+/// from neon-agi/tequila `3b383a4` (the mirror added).
+fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object, why: crate::bufobj::Sent) {
     const CHUNK: usize = 16 << 10;
     const WATCH_MIN_BYTES: usize = 256 << 10;
-    debug_assert_eq!(shadow.direct, Direct::WbL0);
-    let _guard = shadow.direct_lock.lock();
+    debug_assert_ne!(shadow.direct, Direct::No);
+    let mut mirror = shadow.direct_lock.lock();
     let n = shadow.len as usize;
     let start = shadow.start as usize;
     let dst = shadow.data;
+    if shadow.direct == Direct::GpuUpload && mirror.is_none() {
+        // (Not met: `Shadow::uploaded_copy` fills both.)
+        // SAFETY: the copy's mapping of at least `n` bytes, written only
+        // under `direct_lock`.
+        let filled = mirror.insert(unsafe { mirrored_fill(dst, start, n) });
+        crate::bufobj::sent(object, why, filled);
+        return;
+    }
+    let mut written = 0usize;
+    // Title memory's bytes `src` at `at` on, `at + src.len() <= n`.
+    let mut put = |at: usize, src: &[u8]| {
+        written += match mirror.as_deref_mut() {
+            // SAFETY: `dst` is the copy's mapping of at least `n` bytes,
+            // written only under `direct_lock`; not read.
+            Some(mirror) => unsafe {
+                diff_copy_wc_mirrored(dst.add(at), &mut mirror[at..at + src.len()], src)
+            },
+            // SAFETY: as above, and with no mirror write-back memory.
+            None => unsafe { diff_copy_wb(dst.add(at), src) },
+        };
+    };
     if crate::regions::in_committed_heap(start, n) {
         // SAFETY: `in_committed_heap` says `[start, start + n)` is committed
         // read-write title memory for the rest of the run.
         let src = unsafe { std::slice::from_raw_parts(start as *const u8, n) };
+        // (Not at a first use, made under the table's lock: the watch has
+        // locks of its own and may ask the system.)
         if n >= WATCH_MIN_BYTES
+            && matches!(why, crate::bufobj::Sent::Close)
             && let Some((now, dirty, fresh)) = crate::watch::writes_fresh(start, start + n)
         {
             let since = shadow.direct_watch_since.load(Ordering::Relaxed);
             let (pages_only, may_mark) = watch_plan(since, fresh);
             if !pages_only {
-                // SAFETY: `dst` is the copy's write-back mapping of at least
-                // `n` bytes, written only under `direct_lock`.
-                unsafe { diff_copy_wb(dst, src) };
+                put(0, src);
             } else {
                 let pages: Vec<usize> = dirty
                     .iter()
@@ -4807,8 +5087,7 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
                     .map(|&(p, _)| p)
                     .collect();
                 for (at, len) in watch_pages_to_copy(&pages, start, n, PAGE) {
-                    // SAFETY: as above; `at + len <= n`.
-                    unsafe { diff_copy_wb(dst.add(at), &src[at..at + len]) };
+                    put(at, &src[at..at + len]);
                 }
             }
             // Only with no write lock open: a write under an open lock is
@@ -4817,8 +5096,7 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
                 shadow.direct_watch_since.store(now, Ordering::Relaxed);
             }
         } else {
-            // SAFETY: as above.
-            unsafe { diff_copy_wb(dst, src) };
+            put(0, src);
         }
     } else {
         let mut buf = [0u8; CHUNK];
@@ -4829,21 +5107,42 @@ fn direct_object_upload(shadow: &Shadow, object: &crate::bufobj::Object) {
             if !crate::host::read_title((start + at) as *const u8, slice) {
                 slice.fill(0);
             }
-            // SAFETY: as above; `at + step <= n`.
-            unsafe { diff_copy_wb(dst.add(at), slice) };
+            put(at, slice);
             at += step;
         }
     }
-    std::sync::atomic::fence(Ordering::Release);
-    // SAFETY: the mapping of `n` bytes, written above under `direct_lock`.
-    let bytes = unsafe { std::slice::from_raw_parts(dst, n) };
-    crate::bufobj::sent(object, crate::bufobj::Sent::Close, bytes);
+    let bytes = match mirror.as_deref() {
+        Some(mirror) => {
+            if written != 0 {
+                wc_flush();
+            }
+            mirror
+        }
+        None => {
+            std::sync::atomic::fence(Ordering::Release);
+            // SAFETY: the write-back mapping of `n` bytes, written above
+            // under `direct_lock`.
+            unsafe { std::slice::from_raw_parts(dst, n) }
+        }
+    };
+    crate::bufobj::sent(object, why, bytes);
 }
 
 /// Writes a direct taken buffer's copy from title memory: in write-back
 /// `L0` memory only the changed bytes ([`diff_copy_wb`]); in `GPU_UPLOAD`
 /// memory (write-combined, never read) all of it, then the write-combining
 /// buffers flushed. Ported from neon-agi/tequila `3b383a4`.
+///
+/// All of it, and not only where title memory differs from what was last
+/// written ([`Mirror`]): every taken buffer has a GPU-write bind, and shaders
+/// rewrite the ring members the CPU fills in place (`crate::wcheap`). Where
+/// the CPU writes the same bytes again (an instance that did not move), only
+/// the card's bytes differ from them, which the CPU cannot see: they would
+/// stay the shaders'. The upload through the copy queue sends the whole
+/// buffer too, ordered after nothing on the card either
+/// (`Host::small_and_heap_send`): the title writes a member again only once
+/// the lists of its last use are done, and a member is a buffer of its own,
+/// so the others of its ring are not touched.
 fn direct_taken_upload(shadow: &Shadow, why: Upload) {
     const CHUNK: usize = 16 << 10;
     let _guard = shadow.direct_lock.lock();
@@ -4897,8 +5196,8 @@ fn direct_taken_upload(shadow: &Shadow, why: Upload) {
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
-/// does (that use reads title memory). A direct copy ([`Direct::WbL0`]) is
-/// written now instead ([`direct_object_upload`]).
+/// does (that use reads title memory). A direct copy is written now instead
+/// ([`direct_object_upload`]).
 /// Ported from neon-agi/tequila `3b383a4` (the direct copy).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
     let start = object.start as u64;
@@ -4911,8 +5210,8 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            if shadow.direct == Direct::WbL0 && !shadow.data.is_null() {
-                direct_object_upload(&shadow, object);
+            if shadow.direct != Direct::No && !shadow.data.is_null() {
+                direct_object_upload(&shadow, object, crate::bufobj::Sent::Close);
             } else {
                 owned_upload(&shadow, Upload::Written);
             }
@@ -5133,8 +5432,11 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// ([`direct_taken_upload`]), so the table's lock nests over `direct_lock`
 /// too, in that order. Deliberate, as tequila does it (neon-agi/tequila
 /// `3b383a4`), so a close on another thread comes after the first bytes;
-/// and only on an AMD APU, the one host whose copies are direct
-/// (`crate::host::wb_uploads`). The copy is new and not yet in the table, so
+/// and only on the hosts whose copies are direct, an AMD APU
+/// (`crate::host::wb_uploads`) and a discrete card with a resizable BAR
+/// (`crate::host::rebar_direct_uploads`), where a buffer object's first bytes
+/// are written before the lock is taken and only what changed since under it
+/// ([`Shadow::uploaded_copy`]). The copy is new and not yet in the table, so
 /// no other thread holds its `direct_lock`; nothing done under
 /// `direct_lock` takes the table's lock or [`OWNED_SENDS`] (it reads title
 /// memory, asks the write watch, writes the mapping and counts). Its cost:
@@ -5906,8 +6208,9 @@ enum Plan {
     /// ahead of the next submission.
     Uploaded(Arc<crate::bufobj::Object>),
     /// Memory the GPU owns (`crate::regions::owned`): a copy in the card's
-    /// memory and nothing else ([`Shadow::owned_copy`]).
-    Owned,
+    /// memory and nothing else ([`Shadow::owned_copy`]); whether it is a
+    /// taken buffer's whose title memory holds bytes the CPU wrote.
+    Owned { written: bool },
     /// The title's graphics heap while it is fed (`crate::heapfeed`): the
     /// fed heap's copy, which the heap's title buffer `[.0, .1)` is made
     /// and filled as if it is not yet ([`fed_for`]).
@@ -6016,7 +6319,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
-                _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
+                _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned {
+                    written: entry.taken && entry.upload,
+                },
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
                 // copy. While the card buffer is not yet made, the heap's own
@@ -6052,7 +6357,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         crate::bufahead::creating();
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            Plan::Owned { written } => Arc::new(Shadow::owned_copy(key.0, bytes, false, written)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
@@ -6092,8 +6397,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // [`DIRECT_FIRST_MOST`] bytes is written now instead, under the
             // table's lock, so a close on another thread comes after it.
             // Ported from neon-agi/tequila `3b383a4`.
-            let direct_first = ((copy.uploaded.is_some() && copy.direct == Direct::WbL0)
-                || (entry.taken && entry.upload && copy.taken && copy.direct != Direct::No))
+            let direct_first = copy.direct != Direct::No
+                && (copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken))
                 && !copy.data.is_null()
                 && copy.len <= DIRECT_FIRST_MOST;
             let first = !direct_first
@@ -6117,6 +6422,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             if direct_first {
                 match &copy.uploaded {
+                    // Filled when it was made: what the title wrote since.
+                    Some(object) if copy.direct == Direct::GpuUpload => {
+                        direct_object_upload(&copy, object, crate::bufobj::Sent::First);
+                    }
                     Some(object) => {
                         let n = copy.len as usize;
                         // SAFETY: the copy's write-back mapping of at least
@@ -6694,7 +7003,7 @@ impl WindowAsk {
                 self.address as usize,
                 (self.end - self.address) as usize,
             );
-            return Shadow::owned_copy(start, len, true);
+            return Shadow::owned_copy(start, len, true, false);
         }
         crate::bufahead::creating();
         let mapped = window_mapped_for(len);
@@ -7248,6 +7557,227 @@ mod tests {
         }
     }
 
+    /// A small reproducible stream of numbers.
+    fn numbers(mut seed: u64) -> impl FnMut() -> usize {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        }
+    }
+
+    /// Bytes from the start of a line of their own on, as a copy's mapping is.
+    #[repr(C, align(64))]
+    struct Lines<const N: usize>([u8; N]);
+
+    /// Over places in a line, lengths and changes: the mirror ends as the
+    /// source, exactly the lines with a changed byte are written, and the
+    /// destination's other bytes stay as they were. They hold here what
+    /// neither the mirror nor the source does, so a read of the destination
+    /// would show in what is written.
+    #[test]
+    fn a_mirrored_diff_writes_the_changed_lines_alone_and_never_reads_the_copy() {
+        const OTHER: u8 = 0xEE;
+        let mut rnd = numbers(0x9E37_79B9_7F4A_7C15);
+        for off in [0, 1, 7, 8, 40, 63, 64] {
+            for len in 0..400usize {
+                let old: Vec<u8> = (0..len).map(|_| (rnd() % 0x70) as u8).collect();
+                let mut src = old.clone();
+                for _ in 0..if len == 0 { 0 } else { rnd() % 4 } {
+                    let at = rnd() % len;
+                    for b in src.iter_mut().skip(at).take(1 + rnd() % 40) {
+                        *b = (*b + 1 + (rnd() % 0x60) as u8) % 0x70;
+                    }
+                }
+                let mut want = Lines([OTHER; 640]);
+                let mut count = 0;
+                for line in (0..640).step_by(WC_LINE) {
+                    // What of the line lies in the range.
+                    let (from, to) = (line.max(off), (line + WC_LINE).min(off + len));
+                    if from < to && src[from - off..to - off] != old[from - off..to - off] {
+                        count += to - from;
+                        want.0[from..to].copy_from_slice(&src[from - off..to - off]);
+                    }
+                }
+                let mut dst = Lines([OTHER; 640]);
+                let mut mirror = old;
+                // SAFETY: `len` bytes inside `dst`, which is neither other slice.
+                let mut go = |mirror: &mut [u8]| unsafe {
+                    diff_copy_wc_mirrored(dst.0.as_mut_ptr().add(off), mirror, &src)
+                };
+                assert_eq!(go(&mut mirror), count, "off={off} len={len}");
+                assert_eq!(
+                    go(&mut mirror),
+                    0,
+                    "off={off} len={len}: nothing changed since"
+                );
+                assert_eq!(mirror, src, "off={off} len={len}: mirror");
+                assert_eq!(dst.0, want.0, "off={off} len={len}: copy");
+            }
+        }
+    }
+
+    #[test]
+    fn differing_lines_stops_at_the_first_equal_line() {
+        for len in [0, 63, 64, 65, 200, 1027usize] {
+            let a = vec![1u8; len];
+            // One byte of a line is enough for it to differ.
+            let differs: Vec<u8> = (0..len).map(|i| if i % 64 == 33 { 2 } else { 1 }).collect();
+            assert_eq!(differing_lines(&a, &differs), len / 64, "len={len}");
+            for equal in 0..len / 64 {
+                let mut b = differs.clone();
+                b[equal * 64 + 33] = 1;
+                assert_eq!(differing_lines(&a, &b), equal, "len={len}");
+            }
+        }
+    }
+
+    /// Each byte on its own, and runs that end at the last one.
+    #[test]
+    fn a_mirrored_diff_finds_every_byte_and_ends_runs_at_the_end() {
+        const LEN: usize = 131; // The last line is of 3 bytes.
+        for at in 0..LEN {
+            for to_end in [false, true] {
+                let mut src = vec![0x3C_u8; LEN];
+                let end = if to_end { LEN } else { at + 1 };
+                src[at..end].fill(0xC3);
+                let (mut mirror, mut dst) = (vec![0x3C_u8; LEN], Lines([0x3C_u8; LEN]));
+                // SAFETY: `dst` holds `LEN` bytes and is neither other slice.
+                let written =
+                    unsafe { diff_copy_wc_mirrored(dst.0.as_mut_ptr(), &mut mirror, &src) };
+                let want = end.next_multiple_of(WC_LINE).min(LEN) - at / WC_LINE * WC_LINE;
+                assert_eq!(written, want, "at={at} to_end={to_end}");
+                assert_eq!(mirror, src, "at={at} to_end={to_end}");
+                assert_eq!(dst.0[..], src[..], "at={at} to_end={to_end}");
+            }
+        }
+    }
+
+    /// A ring in one object, its slices written in turn while the card reads
+    /// the others: a slice's close writes no line of another, and where two
+    /// share a line the other's bytes in it are written as they are.
+    #[test]
+    fn a_mirrored_diff_leaves_the_other_slices_of_a_ring_alone() {
+        const SLICES: usize = 3;
+        const MOST: usize = 4096;
+        for slice_len in [MOST, 1000] {
+            let mut title = vec![0u8; slice_len * SLICES];
+            let mut mirror = title.clone();
+            let mut card = Lines([0u8; MOST * SLICES]);
+            for turn in 1..=7u8 {
+                let from = usize::from(turn) % SLICES * slice_len;
+                let slice = from..from + slice_len;
+                title[slice.clone()].fill(turn);
+                let before = card.0;
+                // SAFETY: `card` holds the ring's bytes and is neither other slice.
+                let go = |to: &mut Lines<{ MOST * SLICES }>, mirror: &mut [u8]| unsafe {
+                    diff_copy_wc_mirrored(to.0.as_mut_ptr(), mirror, &title)
+                };
+                // Where it writes: over bytes that are nowhere else.
+                let mut shown = Lines([0xEE; MOST * SLICES]);
+                let written = go(&mut shown, &mut mirror.clone());
+                let lines = slice.start / WC_LINE * WC_LINE
+                    ..slice.end.next_multiple_of(WC_LINE).min(title.len());
+                assert_eq!(written, lines.len(), "slices of {slice_len}, turn {turn}");
+                for (i, &b) in shown.0.iter().enumerate() {
+                    let want = if slice.contains(&i) {
+                        turn
+                    } else if lines.contains(&i) {
+                        before[i]
+                    } else {
+                        0xEE
+                    };
+                    assert_eq!(b, want, "slices of {slice_len}, turn {turn}, byte {i}");
+                }
+                go(&mut card, &mut mirror);
+                assert_eq!(
+                    card.0[..title.len()],
+                    title[..],
+                    "slices of {slice_len}, turn {turn}"
+                );
+            }
+        }
+    }
+
+    /// Why a taken buffer's copy has no [`Mirror`]: shaders rewrite it in
+    /// place, and where the CPU writes the same bytes again a diff against
+    /// what the CPU last wrote finds nothing to restore. The whole buffer
+    /// written ([`direct_taken_upload`]) does.
+    #[test]
+    fn a_mirror_cannot_restore_what_shaders_rewrote() {
+        let title = [7u8; 64];
+        let (mut mirror, mut card) = (title, title);
+        card[16..32].fill(9);
+        // SAFETY: `card` holds 64 bytes and is neither other slice.
+        assert_eq!(
+            unsafe { diff_copy_wc_mirrored(card.as_mut_ptr(), &mut mirror, &title) },
+            0
+        );
+        assert_ne!(card, title);
+        card.copy_from_slice(&title);
+        assert_eq!(card, title);
+    }
+
+    #[test]
+    fn direct_kinds_by_host_and_buffer() {
+        use Direct::{GpuUpload, WbL0};
+        let (object, written, unwritten) = (
+            DirectOf::Object,
+            DirectOf::Taken { written: true },
+            DirectOf::Taken { written: false },
+        );
+        // UMA: as before the resizable BAR, whatever the CPU wrote.
+        assert_eq!(direct_kinds_on(object, true, false), [WbL0]);
+        assert_eq!(direct_kinds_on(written, true, false), [WbL0, GpuUpload]);
+        assert_eq!(direct_kinds_on(unwritten, true, false), [WbL0, GpuUpload]);
+        // A discrete card with one: never write-back, and no buffer the
+        // shaders have to themselves.
+        assert_eq!(direct_kinds_on(object, false, true), [GpuUpload]);
+        assert_eq!(direct_kinds_on(written, false, true), [GpuUpload]);
+        assert_eq!(direct_kinds_on(unwritten, false, true), []);
+        for of in [object, written, unwritten] {
+            assert_eq!(direct_kinds_on(of, false, false), []);
+            assert_eq!(direct_kinds(of, DIRECT_FIRST_MOST + 1), []);
+        }
+    }
+
+    #[test]
+    fn a_rebar_lease_is_bounded_and_given_back() {
+        const K64: u64 = 64 << 10;
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let live = || LIVE.load(Ordering::Relaxed);
+        let take = |bytes| RebarLease::take(&LIVE, 4 * K64, bytes, || true);
+        let first = take(3 * K64).expect("room");
+        // Past the bound: refused with nothing counted, and what fits still is.
+        assert_eq!(take(2 * K64).err(), Some(CopyRefusal::LocalCap));
+        assert_eq!(take(u64::MAX).err(), Some(CopyRefusal::LocalCap));
+        assert_eq!(live(), 3 * K64);
+        let second = take(K64).expect("room for one");
+        assert_eq!(live(), 4 * K64);
+        drop(first);
+        assert_eq!(live(), K64);
+        // The card's memory short: refused, and the bytes given back.
+        let short = RebarLease::take(&LIVE, 4 * K64, K64, || false);
+        assert_eq!(short.err(), Some(CopyRefusal::CardBudget));
+        assert_eq!(live(), K64);
+        drop(second);
+        assert_eq!(live(), 0);
+        // Many threads never hold more than the bound together.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..500 {
+                        let held = take(K64);
+                        assert!(live() <= 4 * K64);
+                        drop(held);
+                    }
+                });
+            }
+        });
+        assert_eq!(live(), 0);
+    }
+
     /// Fraction-of-lines bench input: `a` and `b` differ on `pct` percent of
     /// 64-byte lines (spread evenly), byte-wise on the whole line.
     #[cfg(target_arch = "x86_64")]
@@ -7363,6 +7893,339 @@ mod tests {
                     let gbps = size as f64 / 1e9 / best;
                     println!("BENCH diff_copy/{name}/{size_label}/{pct} {gbps:.2} GB/s");
                 }
+            }
+        }
+    }
+}
+
+/// Direct copies over a resizable BAR on the real card: run alone, with
+/// `--ignored --test-threads=1`.
+#[cfg(test)]
+mod rebar_hardware_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A queue of its own on the host's device, waited for after each list.
+    struct Card {
+        host: &'static crate::host::Host,
+        queue: ID3D12CommandQueue,
+    }
+
+    impl Card {
+        /// `None` (said) where this host has no direct copies of the kind.
+        fn new() -> Option<Card> {
+            let host = host().expect("host device");
+            if !crate::host::rebar_direct_uploads() {
+                eprintln!("skipping: no direct copies over a resizable BAR on this host");
+                return None;
+            }
+            // SAFETY: plain creation on a live device.
+            let queue = unsafe {
+                host.device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+            }
+            .unwrap();
+            Some(Card { host, queue })
+        }
+
+        fn run(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            // SAFETY: plain creation and submission on live objects, which
+            // all outlive the wait.
+            unsafe {
+                let device = &self.host.device;
+                let allocator: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .unwrap();
+                record(&list);
+                list.Close().unwrap();
+                self.queue
+                    .ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                self.queue.Signal(&fence, 1).unwrap();
+                // (No event: the call returns once the fence is reached.)
+                fence.SetEventOnCompletion(1, Default::default()).unwrap();
+                device.GetDeviceRemovedReason().unwrap();
+            }
+        }
+
+        /// The bytes the card reads in `shadow`'s copy.
+        fn reads(&self, shadow: &Shadow) -> Vec<u8> {
+            let len = shadow.len as usize;
+            let back = self
+                .host
+                .read_back_buffer(crate::hostmem::Pool::ReadBack, shadow.len)
+                .unwrap();
+            // SAFETY: live buffers of `len` bytes at least; mapped after the copy is done.
+            self.run(|list| unsafe {
+                list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, shadow.len)
+            });
+            let mut at = std::ptr::null_mut();
+            unsafe {
+                back.Map(0, None, Some(&mut at)).unwrap();
+                std::slice::from_raw_parts(at.cast::<u8>(), len).to_vec()
+            }
+        }
+
+        /// The card writes `bytes` at `at` in `shadow`'s copy.
+        fn writes(&self, shadow: &Shadow, at: usize, bytes: &[u8]) {
+            let (from, data) = self
+                .host
+                .upload_buffer(crate::hostmem::Pool::Upload, bytes.len() as u64)
+                .unwrap();
+            // SAFETY: the upload buffer's mapping; the range lies in the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                self.run(|list| {
+                    list.CopyBufferRegion(&shadow.buffer, at as u64, &from, 0, bytes.len() as u64)
+                });
+            }
+        }
+    }
+
+    /// `len` bytes of committed, write-watched memory standing for a title
+    /// heap reserved with these arguments, kept for the process's life (a
+    /// heap committed at its reservation is taken to be).
+    fn heap(len: usize, kind: u32, flags: u64, protect: u32) -> usize {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a plain allocation.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        crate::regions::reserved(base, len, kind, flags, protect, false);
+        assert!(crate::regions::in_committed_heap(base, len));
+        base
+    }
+
+    /// The title's bytes at `at`, through its address.
+    fn title<'a>(at: usize, len: usize) -> &'a mut [u8] {
+        // SAFETY: inside a [`heap`], used by one thread.
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) }
+    }
+
+    fn object(start: usize, len: usize) -> Arc<crate::bufobj::Object> {
+        crate::bufobj::Object::new(
+            start,
+            len,
+            0x8,
+            0,
+            crate::bufobj::Heap::Coherent,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    #[ignore = "real GPU: buffer objects written over a resizable BAR"]
+    fn hardware_rebar_buffer_objects_hold_title_memory_after_every_close() {
+        let Some(card) = Card::new() else { return };
+        let base = heap(8 << 20, 0x3000, 0x183, 0x2_2004);
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        };
+        // By start in its 64 KiB and length; the last two ask the write watch.
+        let shapes = [
+            (0, 100),
+            (0x104, 4096 + 5),
+            (0, 64 << 10),
+            (16, 200_000),
+            (0, 300 << 10),
+            (0, 512 << 10),
+        ];
+        for (i, (from, len)) in shapes.into_iter().enumerate() {
+            let start = base + (i << 20) + from;
+            title(start, len).iter_mut().for_each(|b| *b = rnd() as u8);
+            let object = object(start, len);
+            register_object(object.clone());
+            let copy = find(start as u64, len as u64).expect("the object's copy");
+            assert_eq!(copy.direct, Direct::GpuUpload);
+            assert!(!owned_sends_waiting(), "nothing staged");
+            assert_eq!(card.reads(&copy), title(start, len), "first use of {len}");
+            for round in 0..24 {
+                for _ in 0..rnd() % 4 {
+                    let at = rnd() % len;
+                    let most = if round % 2 == 0 { 64 } else { len };
+                    let end = (at + 1 + rnd() % most).min(len);
+                    title(start, len)[at..end]
+                        .iter_mut()
+                        .for_each(|b| *b = rnd() as u8);
+                }
+                assert!(matches!(
+                    object_written(&object),
+                    crate::bufobj::Closed::Sent
+                ));
+                assert!(!owned_sends_waiting(), "nothing staged");
+                assert_eq!(
+                    copy.direct_lock.lock().as_deref().unwrap(),
+                    title(start, len)
+                );
+                assert!(
+                    card.reads(&copy) == title(start, len),
+                    "{len} bytes, close {round}"
+                );
+            }
+            // Lines the title does not change are not written: what is put
+            // there behind the copy's back stays over a close.
+            if len >= 4096 {
+                let there = card.reads(&copy)[1024..1040].to_vec();
+                let other: Vec<u8> = there.iter().map(|b| !b).collect();
+                card.writes(&copy, 1024, &other);
+                title(start, len)[2048] ^= 0xFF;
+                object_written(&object);
+                let mut want = title(start, len).to_vec();
+                want[1024..1040].copy_from_slice(&other);
+                assert!(
+                    card.reads(&copy) == want,
+                    "{len} bytes: an unchanged line was written"
+                );
+            }
+            let_go_object(&object);
+        }
+    }
+
+    #[test]
+    #[ignore = "real GPU: the bound on copies over a resizable BAR"]
+    fn hardware_rebar_copies_are_bounded_and_uploaded_past_the_bound() {
+        let Some(_card) = Card::new() else { return };
+        let base = heap(1 << 20, 0x3000, 0x183, 0x2_2004);
+        let live = || REBAR_BYTES.load(Ordering::Relaxed);
+        let before = live();
+        let copy = Shadow::uploaded_copy(object(base, 100_000)).unwrap();
+        assert_eq!(
+            (copy.direct, live()),
+            (Direct::GpuUpload, before + (128 << 10))
+        );
+        let rest =
+            RebarLease::take(&REBAR_BYTES, REBAR_MOST, REBAR_MOST - live(), || true).unwrap();
+        let past = Shadow::uploaded_copy(object(base, 100_000)).unwrap();
+        assert_eq!(
+            (past.direct, past.data.is_null(), live()),
+            (Direct::No, true, REBAR_MOST)
+        );
+        drop((past, rest));
+        drop(copy);
+        assert_eq!(live(), before);
+    }
+
+    /// The bytes the CPU writes again are on the card also where the card
+    /// wrote others over them and the CPU's did not change.
+    #[test]
+    #[ignore = "real GPU: taken buffers written over a resizable BAR"]
+    fn hardware_rebar_taken_buffers_are_written_whole_over_the_shaders_bytes() {
+        let Some(card) = Card::new() else { return };
+        const LEN: usize = 128 << 10;
+        let base = heap(4 << 20, 0x2000_3000, 0x283, 0x2404);
+        let make = |start: usize, written: bool| {
+            crate::wcheap::creating(0x80, 0, true, false);
+            register(1, start as u64, LEN as u64);
+            crate::wcheap::create_ended(true);
+            if written {
+                assert_eq!(
+                    taken_written(start as u64),
+                    Some(false),
+                    "before its copy is made"
+                );
+            }
+            find(start as u64, LEN as u64).expect("the buffer's copy")
+        };
+        title(base, LEN)
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i * 7 % 251) as u8);
+        let copy = make(base, true);
+        assert!(copy.taken);
+        assert_eq!(copy.direct, Direct::GpuUpload);
+        assert!(
+            copy.direct_lock.lock().is_none(),
+            "a taken buffer has no mirror"
+        );
+        assert!(card.reads(&copy) == title(base, LEN), "first use");
+        for round in 0..16u8 {
+            card.writes(&copy, 4096 * usize::from(round), &[0xEE; 8192]);
+            assert!(card.reads(&copy) != title(base, LEN));
+            title(base, LEN)[usize::from(round)] ^= 0xFF;
+            assert_eq!(taken_written(base as u64), Some(true));
+            assert!(!owned_sends_waiting(), "nothing staged");
+            assert!(card.reads(&copy) == title(base, LEN), "close {round}");
+        }
+        // One the CPU has not written by its first use is the shaders'.
+        let shaders = make(base + (1 << 20), false);
+        assert!(shaders.taken);
+        assert_eq!(shaders.direct, Direct::No);
+        assert!(card.reads(&shaders).iter().all(|&b| b == 0), "made zeroed");
+        crate::wcheap::released(base, 0);
+        crate::wcheap::released(base + (1 << 20), 0);
+    }
+
+    /// The closing thread's time for a close, written over the BAR and
+    /// staged (without the staged one's copy on the card). By how the title
+    /// changes the object: its first bytes, or `n` words of each `of`
+    /// (vertices with fields that stay as they are; 8 of 16: every other
+    /// line).
+    #[test]
+    #[ignore = "benchmark"]
+    fn hardware_rebar_close_bench() {
+        let Some(card) = Card::new() else { return };
+        let base = heap(4 << 20, 0x3000, 0x183, 0x2_2004);
+        eprintln!(
+            "{:>8} {:>14} {:>10} {:>10}",
+            "object", "changed", "direct us", "staged us"
+        );
+        for len in [4 << 10, 64 << 10, 256 << 10, 512usize << 10] {
+            let firsts = [0, 256, len / 4, len].map(|n| (format!("first {n}"), n, 1, 1));
+            let words = [(1, 8), (1, 2), (7, 8), (8, 16)]
+                .map(|(n, of)| (format!("{n} of {of} words"), len, n, of));
+            for (name, most, n, of) in firsts.into_iter().chain(words) {
+                let us = [false, true].map(|staged| {
+                    let rest = staged.then(|| {
+                        let left = REBAR_MOST - REBAR_BYTES.load(Ordering::Relaxed);
+                        RebarLease::take(&REBAR_BYTES, REBAR_MOST, left, || true).unwrap()
+                    });
+                    let object = object(base, len);
+                    register_object(object.clone());
+                    let copy = find(base as u64, len as u64).unwrap();
+                    drop(rest);
+                    assert_eq!(copy.direct == Direct::No, staged);
+                    let mut times: Vec<f64> = (0..200)
+                        .map(|i| {
+                            for element in title(base, len)[..most].chunks_mut(of * 8) {
+                                element[..n * 8].fill(i as u8);
+                            }
+                            let at = std::time::Instant::now();
+                            object_written(&object);
+                            let us = at.elapsed().as_secs_f64() * 1e6;
+                            drop(owned_sends(0));
+                            us
+                        })
+                        .collect();
+                    if !staged {
+                        assert!(card.reads(&copy) == title(base, len));
+                    }
+                    let_go_object(&object);
+                    times.sort_by(f64::total_cmp);
+                    times[times.len() / 2]
+                });
+                eprintln!(
+                    "{:>7}K {name:>14} {:>10.2} {:>10.2}",
+                    len >> 10,
+                    us[0],
+                    us[1]
+                );
             }
         }
     }

@@ -70,8 +70,10 @@ fn can_import(c: &Core) -> bool {
 }
 
 fn unavailable(c: &Core, filled: bool) -> Option<&'static str> {
-    if c.preparing() {
+    if c.preparation.pipelines_active() {
         Some("Wait for preparation to finish, or cancel it.")
+    } else if c.preparation.pack_active() {
+        Some("Wait for shader pack compilation to finish, or cancel it.")
     } else if c.running() || c.copying() {
         Some("Close the game and wait for any file copy to finish.")
     } else if updating(c) {
@@ -85,6 +87,87 @@ fn unavailable(c: &Core, filled: bool) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn runtime_ready_for_pack(c: &Core) -> bool {
+    c.d.facts.paths.runtime_exe.as_ref().is_some_and(|p| p.is_file())
+        && c.d
+            .runtime_version
+            .as_deref()
+            .is_none_or(crate::settings::is_vx_runtime_version)
+}
+
+fn shader_pack_unavailable(c: &Core, has_shaders: bool, dxc_available: bool) -> Option<&'static str> {
+    if c.preparation.pack_active() {
+        Some("A shader pack build is already running.")
+    } else if c.preparation.pipelines_active() {
+        Some("Wait for preparation to finish, or cancel it.")
+    } else if c.running() || c.copying() {
+        Some("Close the game and wait for any file copy to finish.")
+    } else if updating(c) {
+        Some("Wait for the launcher update to finish.")
+    } else if !runtime_ready_for_pack(c) {
+        Some("revive-runtime.exe was not found. Check Tools > Advanced > Paths.")
+    } else if !has_shaders {
+        Some("No recorded shaders (created-shaders.bin) yet. Play once or import a cache first.")
+    } else if !dxc_available {
+        Some("Windows SDK dxc.exe was not found. Install the Windows SDK, set DXC, or place dxc.exe beside the runtime.")
+    } else {
+        None
+    }
+}
+
+type DxcCacheKey = (Option<String>, Option<PathBuf>, Option<std::ffi::OsString>);
+static DXC_CACHE: Mutex<Option<(DxcCacheKey, Instant, Option<PathBuf>)>> = Mutex::new(None);
+
+fn discover_dxc_cached(c: &Core) -> Option<PathBuf> {
+    let runtime_dir = c.d.facts.paths.workdir();
+    let plan_dxc = c
+        .d
+        .plan
+        .env
+        .iter()
+        .rev()
+        .find(|(k, v)| k.eq_ignore_ascii_case("DXC") && !v.trim().is_empty())
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("DXC").ok());
+    let key: DxcCacheKey = (plan_dxc, runtime_dir.clone(), std::env::var_os("PATH"));
+    if let Ok(guard) = DXC_CACHE.lock()
+        && let Some((cached_key, at, cached_path)) = guard.as_ref()
+        && *cached_key == key
+        && at.elapsed() < std::time::Duration::from_secs(5)
+        && cached_path.as_ref().is_none_or(|p| p.is_file())
+    {
+        return cached_path.clone();
+    }
+    let found = crate::preparation::discover_dxc(runtime_dir.as_deref(), &c.d.plan.env);
+    if let Ok(mut guard) = DXC_CACHE.lock() {
+        *guard = Some((key, Instant::now(), found.clone()));
+    }
+    found
+}
+
+pub(crate) fn shader_pack_view(c: &Core) -> Value {
+    let cache_dir = c.effective_cache_dir();
+    let info = crate::preparation::inspect_shader_pack(&cache_dir);
+    let has_shaders = c.has_effective_shader_catalogue();
+    let dxc = discover_dxc_cached(c);
+    let why = shader_pack_unavailable(c, has_shaders, dxc.is_some());
+    let mut sp = c.preparation.pack_view();
+    sp["present"] = json!(info.present);
+    sp["valid"] = json!(info.valid);
+    sp["bytes"] = json!(info.bytes);
+    sp["size_text"] = json!(crate::saves::size_text(info.bytes));
+    sp["entries"] = json!(info.entries);
+    sp["cache_dir"] = json!(cache_dir.display().to_string());
+    sp["has_shaders"] = json!(has_shaders);
+    sp["dxc_available"] = json!(dxc.is_some());
+    sp["dxc_path"] = json!(dxc.as_ref().map(|p| p.display().to_string()));
+    sp["available"] = json!(why.is_none());
+    if let Some(reason) = why.filter(|_| !c.preparation.pack_active()) {
+        sp["blocked"] = json!(reason);
+    }
+    sp
 }
 
 pub fn view(c: &mut Core) -> Value {
@@ -114,7 +197,9 @@ pub fn view(c: &mut Core) -> Value {
     let built = std::fs::metadata(&folder).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .filter(|_| filled).map(|d| crate::runs::ago(d.as_secs(), now));
-    let (state, sub, tone) = if c.preparing() {
+    let (state, sub, tone) = if c.preparation.pack_active() {
+        ("Building shader pack", "You can use the launcher while the runtime works.", "warn")
+    } else if c.preparing() {
         ("Preparing for this PC", "You can use the launcher while the runtime works.", "warn")
     } else if running {
         ("Game running", "New pipelines are recorded as you play.", "warn")
@@ -126,12 +211,13 @@ pub fn view(c: &mut Core) -> Value {
     let mut prep = c.preparation.view();
     let why = unavailable(c, filled);
     prep["available"] = json!(why.is_none());
-    if let Some(reason) = why.filter(|_| !c.preparing()) {
+    if let Some(reason) = why.filter(|_| !c.preparation.pipelines_active()) {
         prep["blocked"] = json!(reason);
     }
     let can_clear = crate::gamedata::cache_filled(&cache);
     let can_change = c.copy.is_none() && !running && !c.preparing() && !custom && !updating(c);
-    let cache_ready = cache_readiness_json(&folder, filled, c.preparing());
+    let cache_ready = cache_readiness_json(&folder, filled, c.preparation.pipelines_active());
+    let shader_pack = shader_pack_view(c);
     let seeds = session_seeds_view(c);
     let install = install_root(c);
     let items = install.as_ref().map_err(Clone::clone)
@@ -149,6 +235,7 @@ pub fn view(c: &mut Core) -> Value {
     json!({
         "filled": filled,
         "prep": prep,
+        "shader_pack": shader_pack,
         "custom": custom,
         "pipeline_dir": folder.display().to_string(),
         "running": running,
@@ -282,6 +369,41 @@ pub fn cancel_preparation(app: State<App>, h: AppHandle) -> Value {
     })
 }
 
+#[tauri::command(async)]
+pub fn warmup_compile_shader_pack(app: State<App>, h: AppHandle) -> Value {
+    with(&app, &h, compile_shader_pack)
+}
+
+#[tauri::command(async)]
+pub fn warmup_cancel_shader_pack(app: State<App>, h: AppHandle) -> Value {
+    with(&app, &h, |c| {
+        c.preparation.cancel_shader_pack();
+        view(c)
+    })
+}
+
+pub(crate) fn compile_shader_pack(c: &mut Core) -> Value {
+    c.rederive();
+    let cache_dir = c.effective_cache_dir();
+    let has_shaders = c.has_effective_shader_catalogue();
+    let runtime_dir = c.d.facts.paths.workdir();
+    let dxc = crate::preparation::discover_dxc(runtime_dir.as_deref(), &c.d.plan.env);
+    if let Some(reason) = shader_pack_unavailable(c, has_shaders, dxc.is_some()) {
+        c.say(reason, "attn");
+        return view(c);
+    }
+    match c.preparation.start_shader_pack(&c.d.plan, &cache_dir, dxc.as_deref(), c.wake.clone()) {
+        Ok(_) => {
+            c.preparation_stats_pending = true;
+            view(c)
+        }
+        Err(e) => {
+            c.say(e, "err");
+            view(c)
+        }
+    }
+}
+
 /// The page asks for confirmation before removing the catalogue and compiled files.
 #[tauri::command(async)]
 pub fn warmup_rebuild(app: State<App>, h: AppHandle) -> Value {
@@ -291,11 +413,19 @@ pub fn warmup_rebuild(app: State<App>, h: AppHandle) -> Value {
             return view(c);
         }
         let cache = c.d.facts.paths.cache_dir.clone();
+        let eff_cache = c.effective_cache_dir();
         match crate::gamedata::clear_compiled(&cache) {
-            Ok(_) => c.say(
-                "Cache cleared. Play to record new pipelines or import an earlier cache.",
-                "ok",
-            ),
+            Ok(_) => {
+                let _ = std::fs::remove_file(cache.join(crate::preparation::SHADER_PACK_FILE));
+                if eff_cache != cache {
+                    let _ =
+                        std::fs::remove_file(eff_cache.join(crate::preparation::SHADER_PACK_FILE));
+                }
+                c.say(
+                    "Cache cleared. Play to record new pipelines or import an earlier cache.",
+                    "ok",
+                );
+            }
             Err(e) => c.say(format!("Pipelines not deleted: {e}"), "err"),
         }
         c.invalidate_preparation();
@@ -1113,4 +1243,62 @@ pub(crate) fn session_seeds_view(c: &mut Core) -> Option<Value> {
         "catalogue_pipelines": snap.catalogue_pipelines,
         "samples": samples,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn shader_pack_availability_checks_runtime_shaders_and_dxc() {
+        let dir = std::env::temp_dir().join(format!("revive-wu-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pipelines")).unwrap();
+        let runtime = dir.join("revive-runtime.exe");
+        std::fs::write(&runtime, b"mz").unwrap();
+        let dxc = dir.join("dxc.exe");
+        std::fs::write(&dxc, b"mz").unwrap();
+
+        let mut user = crate::settings::UserSettings {
+            game_cache_dir: Some(dir.clone()),
+            runtime_exe: Some(runtime.clone()),
+            ..Default::default()
+        };
+
+        // Missing created-shaders.bin -> blocked.
+        let mut pack_bytes = Vec::new();
+        pack_bytes.extend_from_slice(b"VICPACK1");
+        pack_bytes.extend_from_slice(&1u32.to_le_bytes());
+        pack_bytes.extend_from_slice(&128u32.to_le_bytes());
+        pack_bytes.extend_from_slice(&88u32.to_le_bytes());
+        pack_bytes.extend_from_slice(&12u32.to_le_bytes());
+        pack_bytes.extend_from_slice(&32u64.to_le_bytes());
+        pack_bytes.resize(128 + 12 * 88 + 32, 0);
+        std::fs::write(dir.join("shader-pack.bin"), &pack_bytes).unwrap();
+        let info = crate::preparation::inspect_shader_pack(&dir);
+        assert!(info.valid && info.entries == Some(12));
+        assert!(!crate::preparation::has_shader_catalogue(&dir.join("pipelines")));
+
+        // Valid created-shaders.bin + dxc.exe beside runtime -> discover_dxc finds it.
+        std::fs::write(dir.join("pipelines").join("created-shaders.bin"), b"VICPSHD1\x01\0\0\0s").unwrap();
+        assert!(crate::preparation::has_shader_catalogue(&dir.join("pipelines")));
+        assert_eq!(
+            crate::preparation::discover_dxc(Some(&dir), &BTreeMap::new()),
+            Some(dxc.clone())
+        );
+
+        // extra_env VICTORYX_CACHE_DIR overrides cache_dir in plan without mutating launcher.toml/state.json.
+        let custom_cache = dir.join("custom-cache");
+        user.extra_env
+            .insert("VICTORYX_CACHE_DIR".into(), custom_cache.display().to_string());
+        let eff = crate::core::effective_user_with_isolated_cache(&user, &dir);
+        let hw = crate::hw::HardwareInfo::default();
+        let facts = crate::profile::Facts::gather(&eff);
+        let plan = crate::profile::plan(&hw, &eff, &facts);
+        assert_eq!(
+            plan.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+            Some(custom_cache.to_string_lossy().as_ref())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

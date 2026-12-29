@@ -2706,6 +2706,60 @@ pub(crate) fn wb_uploads() -> bool {
     uma_opt() && host_if_initialized().is_some_and(|h| h.gpu_upload_supported())
 }
 
+/// The least dedicated memory a discrete card has for [`rebar_direct_uploads`]
+/// to be on by itself: cards sold as 12 GB and more (which report a little
+/// less). A smaller card keeps its memory for textures and targets.
+const REBAR_LEAST_VRAM: u64 = 11 << 30;
+
+/// What `VICTORYX_REBAR_OBJECTS` asks for: off (default when unset), on (`1`),
+/// or (`None`: `auto`) by the card's dedicated memory (`>= 11 GiB`).
+fn rebar_asked(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("auto") => None,
+        _ => Some(false),
+    }
+}
+
+/// [`rebar_direct_uploads`]'s rule: a discrete card (`uma` false) with
+/// `GPU_UPLOAD` heaps, and either asked for or `vram` bytes of dedicated
+/// memory of at least [`REBAR_LEAST_VRAM`].
+fn rebar_scope(uma: bool, gpu_upload: bool, vram: u64, asked: Option<bool>) -> bool {
+    !uma && gpu_upload && asked.unwrap_or(vram >= REBAR_LEAST_VRAM)
+}
+
+/// Whether buffer objects' copies and CPU-written taken buffers' copies of a
+/// discrete card are in `GPU_UPLOAD` memory (the card's own, which the CPU
+/// maps over a resizable BAR) and written straight from title memory
+/// (`crate::shadow`), as [`wb_uploads`] says of a UMA host; the two are never
+/// both on. The CPU must not read that memory. `VICTORYX_REBAR_OBJECTS=0`
+/// turns it off, `=1` on for cards under [`REBAR_LEAST_VRAM`] too. False
+/// while no host exists (not cached then); cached and said once it does.
+pub(crate) fn rebar_direct_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = host_if_initialized() else {
+        return false;
+    };
+    *ON.get_or_init(|| {
+        let value = std::env::var("VICTORYX_REBAR_OBJECTS").ok();
+        let (uma, gpu_upload, vram) = (host.is_uma(), host.gpu_upload_supported(), host.adapter_memory());
+        let on = rebar_scope(uma, gpu_upload, vram, rebar_asked(value.as_deref()));
+        tracing::info!(
+            on,
+            uma,
+            gpu_upload,
+            vram_mib = vram >> 20,
+            VICTORYX_REBAR_OBJECTS = value.as_deref().unwrap_or("off"),
+            "buffer objects: small copies written straight into the card's memory over a resizable BAR"
+        );
+        on
+    })
+}
+
 /// `CUSTOM` heap properties of memory the CPU maps write-back (cached) in
 /// the GPU's own pool (`L0`): on a UMA host, the card's memory.
 fn wb_l0_heap() -> D3D12_HEAP_PROPERTIES {
@@ -9795,16 +9849,33 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
-            return;
+        match crate::queue::plan_monotonic_wait(elide, &mut waited[queue], value, || {
+            // SAFETY: a plain query of our monotonic copy fence.
+            unsafe { self.copy_fence.GetCompletedValue() }
+        }) {
+            crate::queue::WaitDecision::Zero => return,
+            crate::queue::WaitDecision::AlreadyWaited => {
+                if elide {
+                    crate::submitcpu::queue_wait_elided_watermark();
+                }
+                return;
+            }
+            crate::queue::WaitDecision::AlreadyCompleted { .. } => {
+                if !elide {
+                    waited[queue] = value;
+                }
+                COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                if elide {
+                    crate::submitcpu::queue_wait_elided_completed();
+                }
+                return;
+            }
+            crate::queue::WaitDecision::IssueWait => {}
         }
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
-            return;
-        }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
@@ -11833,24 +11904,41 @@ impl Host {
         if value == 0 {
             return false;
         }
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
+        let other = crate::queues::other(queue);
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
-            return false;
-        }
-        // SAFETY: a plain query.
-        if unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
-            drop(waited);
-            self.clear_queue_twin_sync(queue);
-            return false;
+        match crate::queue::plan_monotonic_wait(elide, &mut waited[queue], value, || {
+            // SAFETY: a plain query of our monotonic host fence.
+            unsafe { self.fences[other].GetCompletedValue() }
+        }) {
+            crate::queue::WaitDecision::Zero => return false,
+            crate::queue::WaitDecision::AlreadyWaited => {
+                if elide {
+                    crate::submitcpu::queue_wait_elided_watermark();
+                }
+                return false;
+            }
+            crate::queue::WaitDecision::AlreadyCompleted { .. } => {
+                // Clear twin sync while `waited` is held so no concurrent caller can
+                // observe the advanced watermark before stale twin state is cleared
+                // (`queue_twin_sync` is a leaf lock).
+                self.clear_queue_twin_sync(queue);
+                drop(waited);
+                if elide {
+                    crate::submitcpu::queue_wait_elided_completed();
+                }
+                return false;
+            }
+            crate::queue::WaitDecision::IssueWait => {}
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
+        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[other], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
-        drop(waited);
         self.clear_queue_twin_sync(queue);
+        drop(waited);
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -11863,6 +11951,26 @@ impl Host {
             clock.waits[queue].notify_one();
         }
         true
+    }
+
+    /// Highest fence value of the other host queue that `queue` can depend on
+    /// during held-run coalescing with zero extra GPU wait and zero `bracketed`
+    /// delay: either already ordered by earlier title waits on `queue`, or
+    /// completed while the other host queue has zero flights in flight.
+    pub(crate) fn other_queue_coalesce_floor(&self, queue: usize) -> u64 {
+        let ordered = self.ordered[queue].load(Ordering::Acquire);
+        let other = crate::queues::other(queue);
+        let signalled = self.signalled[other].load(Ordering::Acquire);
+        if signalled <= ordered {
+            return ordered;
+        }
+        // SAFETY: a plain query of our monotonic host fence.
+        let done = unsafe { self.fences[other].GetCompletedValue() };
+        if done != u64::MAX && done >= signalled {
+            ordered.max(done)
+        } else {
+            ordered
+        }
     }
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
@@ -12218,14 +12326,25 @@ impl Host {
         geom_targets: &[usize],
         send: impl FnOnce(&ID3D12CommandQueue),
     ) -> (u64, u64) {
-        let waited_before = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
-        self.graphics_send(crate::queues::SEND_TILES, |_| false);
-        let compute_val = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-        let extra = self.order(crate::queues::GRAPHICS, compute_val, crate::queues::WHY_UNTOLD);
-        let waited_after = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
-        if waited_after > waited_before || extra {
-            crate::sparse::note_compute_join();
-        }
+        let compute_val = if crate::submitcpu::elide_redundant_queue_waits() {
+            self.sends_made.store(true, Ordering::Relaxed);
+            let compute_val = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            if self.order(crate::queues::GRAPHICS, compute_val, crate::queues::WHY_UNTOLD) {
+                crate::queues::untold_send(crate::queues::SEND_TILES);
+                crate::sparse::note_compute_join();
+            }
+            compute_val
+        } else {
+            let waited_before = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
+            self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            let compute_val = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            let extra = self.order(crate::queues::GRAPHICS, compute_val, crate::queues::WHY_UNTOLD);
+            let waited_after = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
+            if waited_after > waited_before || extra {
+                crate::sparse::note_compute_join();
+            }
+            compute_val
+        };
         let mut copy_val = self.wait_sparse_copies_on_graphics(geom_targets);
         if unmap_after_copies() {
             self.behind_copies(crate::queues::GRAPHICS);
@@ -12342,14 +12461,29 @@ impl Host {
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
         let value = self.geom_tiles_sent.load(Ordering::Acquire);
-        if value <= self.tiles_waited.load(Ordering::Relaxed) {
-            return;
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
+        let mut watermark = self.tiles_waited.load(Ordering::Relaxed);
+        match crate::queue::plan_monotonic_wait(elide, &mut watermark, value, || {
+            // SAFETY: a plain query of our monotonic tiles fence.
+            unsafe { self.tiles_fence.GetCompletedValue() }
+        }) {
+            crate::queue::WaitDecision::Zero => return,
+            crate::queue::WaitDecision::AlreadyWaited => {
+                if elide {
+                    crate::submitcpu::queue_wait_elided_watermark();
+                }
+                return;
+            }
+            crate::queue::WaitDecision::AlreadyCompleted { .. } => {
+                self.tiles_waited.store(if elide { watermark } else { value }, Ordering::Relaxed);
+                if elide {
+                    crate::submitcpu::queue_wait_elided_completed();
+                }
+                return;
+            }
+            crate::queue::WaitDecision::IssueWait => {}
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
-            return;
-        }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
@@ -12471,17 +12605,22 @@ impl Host {
     /// whose copy back takes a texture to a copy layout that the lists may
     /// reach so ([`bracketed`]). `floor` is the compute queue's fence value
     /// the title's waits put them behind ([`Host::title_ordered`]).
-    fn graphics_lists(&self, g: &Touch, floor: u64) {
+    fn graphics_lists(&self, g: &Touch, floor: u64, pending: (u64, usize)) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let Some((shared, untold)) =
             self.flights(COMPUTE, floor, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
         else {
+            self.order(GRAPHICS, pending.0, pending.1);
             return;
         };
-        let (value, why) = same_fence_wait(
+        let (list_value, list_why) = same_fence_wait(
             (shared, crate::queues::WHY_SHARED),
             untold.map(|(latest, _)| (latest, crate::queues::WHY_UNTOLD)),
         );
+        if pending.0 > 0 && list_value > 0 {
+            crate::submitcpu::queue_wait_coalesced();
+        }
+        let (value, why) = same_fence_wait(pending, (list_value > 0).then_some((list_value, list_why)));
         let waited = self.order(GRAPHICS, value, why);
         if let Some((_, found)) = untold {
             crate::queues::untold_textures(GRAPHICS, found, waited && why == crate::queues::WHY_UNTOLD);
@@ -12508,23 +12647,32 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool, budget: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
+        let raise = |need: &mut (u64, usize), value: u64, why: usize| {
             if value > need.0 {
-                need = (value, why);
+                *need = (value, why);
             }
         };
         if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+            raise(&mut need, self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        raise(&mut need, self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        if budget > 0 {
+            if need.0 > 0 {
+                crate::submitcpu::queue_wait_coalesced();
+            }
+            raise(&mut need, budget, crate::queues::WHY_SHARED);
+        }
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
-            raise(shared, crate::queues::WHY_SHARED);
+            if budget > 0 && need.0 == budget && (shared > 0 || untold.is_some()) {
+                crate::submitcpu::queue_wait_coalesced();
+            }
+            raise(&mut need, shared, crate::queues::WHY_SHARED);
             if let Some((latest, textures)) = untold {
-                raise(latest, crate::queues::WHY_UNTOLD);
+                raise(&mut need, latest, crate::queues::WHY_UNTOLD);
                 found = textures;
             }
         }
@@ -12537,18 +12685,24 @@ impl Host {
 
     /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
     /// no graphics flights above `floor`, avoiding building a [`Touch`].
-    fn compute_lists_no_flights(&self, title: u64, setup: bool) {
+    fn compute_lists_no_flights(&self, title: u64, setup: bool, budget: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
+        let raise = |need: &mut (u64, usize), value: u64, why: usize| {
             if value > need.0 {
-                need = (value, why);
+                *need = (value, why);
             }
         };
         if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+            raise(&mut need, self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        raise(&mut need, self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        if budget > 0 {
+            if need.0 > 0 {
+                crate::submitcpu::queue_wait_coalesced();
+            }
+            raise(&mut need, budget, crate::queues::WHY_SHARED);
+        }
         self.order(COMPUTE, need.0, need.1);
     }
 
@@ -12560,6 +12714,7 @@ impl Host {
     /// sent before it) or ahead of them. (Not in the card's clock's waits:
     /// the compute queue counts as running while it stands there.)
     fn behind_fetch(&self) {
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
         let mark = {
             let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
             match mark.as_mut() {
@@ -12567,12 +12722,21 @@ impl Host {
                     m.told = m.value;
                     Some((m.fence.clone(), m.value))
                 }
-                _ => None,
+                Some(_) => {
+                    if elide {
+                        crate::submitcpu::queue_wait_elided_watermark();
+                    }
+                    None
+                }
+                None => None,
             }
         };
         let Some((fence, value)) = mark else { return };
         // SAFETY: a plain query.
         if unsafe { fence.GetCompletedValue() } >= value {
+            if elide {
+                crate::submitcpu::queue_wait_elided_completed();
+            }
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -12815,6 +12979,99 @@ impl Host {
         (cleared && !busy(), crate::poolheap::let_go_of_ended())
     }
 
+    /// Whether `what` is a pure CPU-side bottom-of-pipe write that reads no
+    /// host GPU buffer produced by the command list itself.
+    fn pure_bottom_of_pipe_write(what: &crate::queue::Written) -> bool {
+        matches!(
+            what,
+            crate::queue::Written::Value(_)
+                | crate::queue::Written::GpuTimestamp
+                | crate::queue::Written::SystemTimestamp
+        )
+    }
+
+    /// Whether `list` recorded zero GPU commands and holds only pure CPU-side
+    /// bottom-of-pipe writes (`deferred.writes`, optionally with
+    /// `ends_at_write`). On the late path such a list can be elided from
+    /// `ExecuteCommandLists` while preserving its exact fence group mark and
+    /// `Late::Write` entries, letting `VICTORYX_GROUP_MARK_REUSE` collapse
+    /// consecutive write marks without executing an empty command list.
+    fn list_writes_only(list: &HostList) -> bool {
+        if list.has_gpu_work.load(Ordering::Relaxed)
+            || list.work.load(Ordering::Relaxed) != LIST_EMPTY
+            || list.hudless() != 0
+            || list.card_budget_tracked()
+            || list.has_twin_pred()
+            || list.has_away.load(Ordering::Relaxed)
+            || list.has_pending_barriers.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        {
+            let d = list.deferred();
+            if d.writes.is_empty()
+                || !d.writes.iter().all(|(_, what, _)| Self::pure_bottom_of_pipe_write(what))
+                || !d.copies.is_empty()
+                || !d.uploads.is_empty()
+                || !d.kept.is_empty()
+                || !d.copies_held.is_empty()
+                || !d.held.is_empty()
+                || !d.textures.is_empty()
+                || !d.backs.is_empty()
+                || !d.at_close.is_empty()
+                || !d.gpu_writes.is_empty()
+                || !d.wrote.is_empty()
+                || !d.texture_backs.is_empty()
+                || !d.readbacks.is_empty()
+                || !d.readback_backs.is_empty()
+                || !d.open_uses.is_empty()
+                || d.budget_zeroed
+                || d.budget_charged
+            {
+                return false;
+            }
+        }
+        list.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && list.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether `list` holds title barrier calls and (when `allow_pure_writes`
+    /// is true) at most pure CPU-side bottom-of-pipe writes, so its barriers
+    /// can safely fold into the shared prelude list of its fence group while
+    /// its `deferred.writes` still land at the exact same group mark.
+    fn list_barriers_only_for_fold(list: &HostList, allow_pure_writes: bool) -> bool {
+        if list.barriers_only() {
+            return true;
+        }
+        if !allow_pure_writes
+            || list.work.load(Ordering::Relaxed) != LIST_BARRIERS
+            || list.hudless() != 0
+            || list.card_budget_tracked()
+            || list.has_twin_pred()
+        {
+            return false;
+        }
+        let d = list.deferred();
+        !d.writes.is_empty()
+            && d.writes.iter().all(|(_, what, _)| Self::pure_bottom_of_pipe_write(what))
+            && d.copies.is_empty()
+            && d.uploads.is_empty()
+            && d.copies_held.is_empty()
+            && d.held.is_empty()
+            && d.textures.is_empty()
+            && d.backs.is_empty()
+            && d.at_close.is_empty()
+            && d.gpu_writes.is_empty()
+            && d.wrote.is_empty()
+            && d.texture_backs.is_empty()
+            && d.readbacks.is_empty()
+            && d.readback_backs.is_empty()
+            && d.open_uses.is_empty()
+            && !d.budget_zeroed
+            && !d.budget_charged
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -12923,13 +13180,19 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
+        let elide_waits = crate::submitcpu::elide_redundant_queue_waits();
         let setup = runs.iter().any(|r| r.repeat().syncs);
-        if queue == crate::queues::GRAPHICS {
-            let (value, why) = same_fence_wait(
+        let mut pending_wait = if queue == crate::queues::GRAPHICS {
+            same_fence_wait(
                 (after[crate::queues::COMPUTE], crate::queues::WHY_TITLE),
                 setup.then_some((submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP)),
-            );
-            self.order(queue, value, why);
+            )
+        } else {
+            (0, crate::queues::WHY_TITLE)
+        };
+        if !elide_waits && queue == crate::queues::GRAPHICS {
+            self.order(queue, pending_wait.0, pending_wait.1);
+            pending_wait.0 = 0;
         }
         // Only the title's own waits establish its ordering floor.
         let floor = self.title_ordered(queue, after);
@@ -13049,6 +13312,7 @@ impl Host {
         // The lists whose budget copy takes part in the zero at close
         // (`VICTORYX_BUDGET_ZERO_AT_CLOSE`), told the submission once sent.
         let mut budget_sent: Vec<&HostList> = Vec::new();
+        let mut budget_wait: u64 = 0;
         // `VICTORYX_FOLD_PRELUDES` (`fold`): the work of the lists of ours
         // ahead of title lists is collected while title lists are not sent
         // and goes into one list of ours ahead of the next one sent or of a
@@ -13058,6 +13322,7 @@ impl Host {
         let watched = crate::capture::folder().is_some() || crate::passrec::on();
         #[cfg(not(feature = "diagnostics"))]
         let watched = crate::capture::folder().is_some();
+        let elide_writes_only = elide_waits && !own && late && !watched && !dred_on();
         let runs_unique = fold::all_unique(runs.iter().map(|r| std::ptr::from_ref::<HostList>(r) as usize));
         let fold = fold::fold_submission(
             crate::submitcpu::fold_preludes(),
@@ -13109,6 +13374,7 @@ impl Host {
             let repeat = list.repeat();
             let sync = repeat.again && repeat.syncs;
             let released = list.released();
+            let writes_only = !released && elide_writes_only && Self::list_writes_only(list);
             let mut folded = false;
             let elide = if fold {
                 let fills = list.prelude_fills(&mut noted);
@@ -13119,8 +13385,8 @@ impl Host {
                 let write_mark = late && list.ends_at_write();
                 let facts = fold::RunFacts {
                     released,
-                    barriers_only: !released && list.barriers_only(),
-                    elide: !released && should_elide_untouched(own, late, list.untouched()),
+                    barriers_only: !released && Self::list_barriers_only_for_fold(list, elide_waits),
+                    elide: !released && (should_elide_untouched(own, late, list.untouched()) || writes_only),
                     write_mark,
                 };
                 let action = fold::plan_run(facts, || {
@@ -13129,12 +13395,18 @@ impl Host {
                             let repeat = next.repeat();
                             let work = next.work_level();
                             let info = fold::NextRun {
-                                work: if work == LIST_BARRIERS && !next.barriers_only() { LIST_COMMANDS } else { work },
+                                work: if work == LIST_BARRIERS && !Self::list_barriers_only_for_fold(next, elide_waits) {
+                                    LIST_COMMANDS
+                                } else {
+                                    work
+                                },
                                 sync: repeat.again && repeat.syncs,
                                 fills: next.has_card_fills(),
                             };
                             let skip = next.released()
-                                || (work == LIST_EMPTY && should_elide_untouched(own, late, next.untouched()));
+                                || (work == LIST_EMPTY
+                                    && (should_elide_untouched(own, late, next.untouched())
+                                        || (elide_writes_only && Self::list_writes_only(next))));
                             (info, skip, skip && next.ends_at_write())
                         }))
                     })
@@ -13178,7 +13450,7 @@ impl Host {
                     lists.push(Some(prelude));
                     prelude_lists += 1;
                 }
-                !released && should_elide_untouched(own, late, list.untouched())
+                !released && (should_elide_untouched(own, late, list.untouched()) || writes_only)
             };
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -13191,6 +13463,10 @@ impl Host {
             } else if elide {
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::sent_untouched();
+                if writes_only {
+                    list.zones.reset();
+                    crate::submitcpu::writes_only_elided();
+                }
                 list.layouts_submitted();
                 crate::hudless::submitted(list.take_hudless());
             } else {
@@ -13205,7 +13481,14 @@ impl Host {
                     if let Some((prior_queue, fence)) = prior
                         && prior_queue != queue
                     {
-                        self.order(queue, fence, crate::queues::WHY_SHARED);
+                        if elide_waits {
+                            if budget_wait > 0 && fence > 0 {
+                                crate::submitcpu::queue_wait_coalesced();
+                            }
+                            budget_wait = budget_wait.max(fence);
+                        } else {
+                            self.order(queue, fence, crate::queues::WHY_SHARED);
+                        }
                     }
                     budget_sent.push(list);
                 }
@@ -13380,20 +13663,27 @@ impl Host {
         // submission lock: the next on `queue` is this submission's first.)
         let touch = if late {
             let from = submitted[queue];
+            if queue == crate::queues::GRAPHICS && budget_wait > 0 {
+                if pending_wait.0 > 0 {
+                    crate::submitcpu::queue_wait_coalesced();
+                }
+                pending_wait = same_fence_wait(pending_wait, Some((budget_wait, crate::queues::WHY_SHARED)));
+            }
             if own {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                 if queue == crate::queues::GRAPHICS {
-                    self.graphics_lists(&t, floor);
+                    self.graphics_lists(&t, floor, pending_wait);
                 } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, budget_wait);
                 }
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                    self.graphics_lists(&t, floor);
+                    self.graphics_lists(&t, floor, pending_wait);
                     Some(FlightTouch::Ready(t))
                 } else {
+                    self.order(crate::queues::GRAPHICS, pending_wait.0, pending_wait.1);
                     Some(FlightTouch::Pending {
                         noted,
                         from,
@@ -13402,10 +13692,10 @@ impl Host {
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, budget_wait);
                 Some(FlightTouch::Ready(t))
             } else {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
+                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup, budget_wait);
                 Some(FlightTouch::Pending {
                     noted,
                     from,
@@ -13413,6 +13703,13 @@ impl Host {
                 })
             }
         } else {
+            if elide_waits {
+                let merged = same_fence_wait(
+                    pending_wait,
+                    (budget_wait > 0).then_some((budget_wait, crate::queues::WHY_SHARED)),
+                );
+                self.order(queue, merged.0, merged.1);
+            }
             None
         };
         if !twin_pred_runs.is_empty()
@@ -18558,9 +18855,20 @@ impl Host {
         value: u64,
     ) -> windows::core::Result<()> {
         let Some(p) = &self.present_queue else { return self.run_own(list, fence, value) };
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
+        let skip_wait = crate::queue::should_elide_completed_wait(elide, after.1, || {
+            // SAFETY: a plain query of our monotonic frame-generation fence.
+            unsafe { after.0.GetCompletedValue() }
+        });
         // SAFETY: a closed list, our queue and the caller's fences.
         unsafe {
-            p.queue.Wait(after.0, after.1)?;
+            if skip_wait {
+                if elide && after.1 != 0 {
+                    crate::submitcpu::queue_wait_elided_completed();
+                }
+            } else {
+                p.queue.Wait(after.0, after.1)?;
+            }
             p.queue.ExecuteCommandLists(&[Some((&**list).clone())]);
             p.queue.Signal(fence, value)?;
         }
@@ -18572,6 +18880,14 @@ impl Host {
     /// written again).
     pub(crate) fn graphics_after(&self, fence: &ID3D12Fence, value: u64) {
         if value == 0 {
+            return;
+        }
+        let elide = crate::submitcpu::elide_redundant_queue_waits();
+        if crate::queue::should_elide_completed_wait(elide, value, || {
+            // SAFETY: a plain query of our monotonic frame-generation fence.
+            unsafe { fence.GetCompletedValue() }
+        }) {
+            crate::submitcpu::queue_wait_elided_completed();
             return;
         }
         // SAFETY: our queue and the caller's fence.
@@ -23624,7 +23940,10 @@ mod pack2_runtime_tests {
 
 #[cfg(test)]
 mod uma_tests {
-    use super::{parse_uma_off, uma_opt, uma_scope, wb_uploads};
+    use super::{
+        REBAR_LEAST_VRAM, parse_uma_off, rebar_asked, rebar_direct_uploads, rebar_scope, uma_opt,
+        uma_scope, wb_uploads,
+    };
 
     #[test]
     fn scope_needs_uma_amd_native_and_not_switched_off() {
@@ -23657,6 +23976,65 @@ mod uma_tests {
     fn wb_uploads_false_while_no_host_exists() {
         if super::host_if_initialized().is_none() {
             assert!(!wb_uploads());
+        }
+    }
+
+    #[test]
+    fn rebar_words() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("2")] {
+            assert_eq!(rebar_asked(off), Some(false), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "Yes"] {
+            assert_eq!(rebar_asked(Some(on)), Some(true), "{on:?}");
+        }
+        for auto in [Some("auto"), Some(" AUTO ")] {
+            assert_eq!(rebar_asked(auto), None, "{auto:?}");
+        }
+    }
+
+    #[test]
+    fn rebar_is_on_by_itself_only_for_a_discrete_card_of_12_gb_and_more() {
+        const GIB: u64 = 1 << 30;
+        // As such cards report it: a little under the 16, 12 and 8 GB sold.
+        assert!(rebar_scope(false, true, 16 * GIB - (64 << 20), None));
+        assert!(rebar_scope(false, true, 12 * GIB - (300 << 20), None));
+        assert!(rebar_scope(false, true, REBAR_LEAST_VRAM, None));
+        assert!(!rebar_scope(false, true, REBAR_LEAST_VRAM - 1, None));
+        assert!(!rebar_scope(false, true, 8 * GIB, None));
+        // Memory that could not be asked is no reason to turn it on.
+        assert!(!rebar_scope(false, true, 0, None));
+    }
+
+    #[test]
+    fn rebar_switch_overrides_the_memory_rule_and_nothing_else() {
+        const GIB: u64 = 1 << 30;
+        assert!(rebar_scope(false, true, 8 * GIB, Some(true)));
+        assert!(!rebar_scope(false, true, 24 * GIB, Some(false)));
+        for asked in [None, Some(false), Some(true)] {
+            assert!(
+                !rebar_scope(true, true, 24 * GIB, asked),
+                "a UMA host has `wb_uploads`: {asked:?}"
+            );
+            assert!(
+                !rebar_scope(false, false, 24 * GIB, asked),
+                "no GPU_UPLOAD heaps: {asked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebar_and_wb_uploads_are_never_both_on() {
+        if super::host_if_initialized().is_none() {
+            assert!(!rebar_direct_uploads());
+        }
+        for (uma, amd, wine, off) in
+            (0..16).map(|b| (b & 1 != 0, b & 2 != 0, b & 4 != 0, b & 8 != 0))
+        {
+            let rebar = rebar_scope(uma, true, 24 << 30, Some(true));
+            assert!(
+                !(uma_scope(uma, amd, wine, off) && rebar),
+                "uma={uma} amd={amd} wine={wine} off={off}"
+            );
         }
     }
 }

@@ -85,6 +85,120 @@ function prepResults({ esc }, stats) {
   return body ? `<div class="prep-results selectable" lang="${language()}" data-key="prep-results">${body}</div>` : '';
 }
 
+function packSizeText(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return '';
+  if (bytes >= 1e9) return `${(bytes / 1e9).toLocaleString(language(), { maximumFractionDigits: 1 })} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toLocaleString(language(), { maximumFractionDigits: 1 })} MB`;
+  if (bytes >= 1e3) return `${Math.round(bytes / 1e3).toLocaleString(language())} KB`;
+  return `${bytes.toLocaleString(language())} B`;
+}
+
+function packProgress(api, sp) {
+  const { esc } = api.ui;
+  if (!sp.active) return '';
+  const total = Math.max(0, sp.total || 0);
+  const done = Math.min(total, Math.max(0, sp.done || 0));
+  const count = t('{done} / {total} shaders', { done: done.toLocaleString(language()), total: total.toLocaleString(language()) });
+  const label = `role="progressbar" aria-label="${esc(t('Building AOT DXC Shader Pack'))}"`;
+  if (!total) return `<div class="pack-bar indet" data-key="pack-scan" ${label}><i class="ambient"></i></div>`;
+  const pct = Math.floor(done * 100 / total);
+  const text = `${count} · ${pct}%`;
+  return `<div class="pack-bar" data-key="pack-bar" ${label} aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" aria-valuetext="${esc(text)}">
+      <i style="transform:scaleX(${done / total})"></i></div>
+    <div class="pack-count" data-key="pack-count" aria-hidden="true"><span>${esc(count)}</span><b>${pct}%</b></div>`;
+}
+
+function packResults({ esc }, stats) {
+  if (!stats) return '';
+  const valid = (n) => Number.isSafeInteger(n) && n >= 0;
+  const rows = [];
+  if (valid(stats.packed)) rows.push(['Packed', stats.packed.toLocaleString(language())]);
+  if (valid(stats.skipped) && stats.skipped > 0) rows.push(['Skipped', stats.skipped.toLocaleString(language())]);
+  if (valid(stats.refused) && stats.refused > 0) rows.push(['Refused', stats.refused.toLocaleString(language())]);
+  if (valid(stats.bytes) && stats.bytes > 0) rows.push(['Pack size', packSizeText(stats.bytes)]);
+  if (!rows.length) return '';
+  return `<dl class="pack-results selectable" lang="${language()}" data-key="pack-results">${rows.map(([label, val]) => `<div><dt>${esc(t(label))}</dt><dd>${esc(val)}</dd></div>`).join('')}</dl>`;
+}
+
+function shaderPackCard(api, v, { pending }) {
+  const { ui } = api;
+  const sp = v.shader_pack;
+  if (!sp) return '';
+  const stopping = sp.active && pending === 'cancel-pack';
+  const phase = sp.active ? 'running' : ['idle', 'done', 'error', 'cancelled'].includes(sp.phase) ? sp.phase : 'idle';
+  const blocked = sp.active ? ''
+    : v.running ? 'Close the game first.'
+      : v.copying ? 'Wait for the copy to finish first.'
+        : v.prep?.active ? 'Wait for pipeline preparation to finish first.'
+          : sp.available ? ''
+            : sp.blocked || 'Shader pack compilation is not available right now.';
+  const sizeLabel = sp.size_text || packSizeText(sp.bytes);
+  let badge;
+  let titleTone = '';
+  let tileTone = '';
+  let iconName = 'cube';
+  if (sp.active) {
+    badge = ui.badge(t('Building'), 'yellow');
+    titleTone = 'warn';
+  } else if (phase === 'error') {
+    badge = ui.badge(t('Failed'), 'red');
+    titleTone = 'err';
+    iconName = 'warn';
+  } else if (sp.valid) {
+    badge = ui.badge(t('Ready · {size}', { size: sizeLabel }), 'green');
+    if (phase === 'done') titleTone = 'ok';
+    tileTone = 'ok';
+    iconName = 'check';
+  } else if (phase === 'cancelled') {
+    badge = ui.badge(t('Cancelled'), 'yellow');
+    titleTone = 'warn';
+  } else {
+    badge = ui.badge(t('Not built yet'), 'yellow');
+  }
+  let statusText;
+  if (stopping) statusText = t('Stopping shader pack compilation…');
+  else if (sp.active) statusText = tb(sp.message || (sp.total > 0 ? 'Compiling shader pack with DXC…' : 'Scanning recorded shaders…'));
+  else if (phase === 'error') statusText = tb(sp.message || 'Shader pack compilation is not available right now.');
+  else if (phase === 'cancelled') statusText = tb(sp.message || 'Shader pack build stopped.');
+  else if (phase === 'done' && sp.message) statusText = tb(sp.message);
+  else if (sp.valid) {
+    statusText = Number.isSafeInteger(sp.entries) && sp.entries > 0
+      ? t('Ready · {n} shaders packed in shader-pack.bin ({size}).', { n: sp.entries.toLocaleString(language()), size: sizeLabel })
+      : t('Ready · shader-pack.bin ({size}) on disk.', { size: sizeLabel });
+  } else {
+    statusText = t('Not built yet · build locally from recorded shaders.');
+  }
+  const button = sp.active
+    ? ui.btn(t(stopping ? 'Cancelling…' : 'Cancel'), { cls: 'prep-btn', act: 'cancel-pack', kind: 'danger', disabled: stopping, data: { key: 'pack-action' } })
+    : ui.btn(t(pending === 'start-pack' ? 'Starting…' : 'Build shader pack'), {
+      cls: 'prep-btn', act: 'build-pack', kind: sp.valid ? '' : 'primary', disabled: !!blocked || !!pending, title: tb(blocked) || null, data: { key: 'pack-action' },
+    });
+  const stats = phase === 'done' && !pending && !v.running ? sp.stats : null;
+  const elapsed = duration(stats?.elapsed_ms);
+  const time = elapsed ? `<span class="pack-time" lang="${language()}">${api.icon('clock', 14)}${ui.esc(elapsed)}</span>` : '';
+  let hintText = '';
+  let hintWarn = false;
+  if (!sp.active) {
+    if (!sp.has_shaders && !sp.dxc_available) hintText = t('Needs created-shaders.bin (play once or import a cache) and Windows SDK dxc.exe.');
+    else if (!sp.has_shaders) hintText = t('Needs created-shaders.bin — play once or import a cache to record shaders first.');
+    else if (!sp.dxc_available) hintText = t('Windows SDK dxc.exe not found — install the Windows SDK, set DXC, or place dxc.exe beside the runtime.');
+    else if (sp.present && !sp.valid) { hintText = t('Existing shader-pack.bin has an unrecognised header and will be replaced.'); hintWarn = true; }
+    else if (phase === 'error' && sp.valid) hintText = t('Previous shader-pack.bin ({size}) remains on disk.', { size: sizeLabel });
+    else if (blocked && blocked !== statusText) hintText = tb(blocked);
+  }
+  const hint = hintText
+    ? `<div class="pack-hint${hintWarn ? ' warn' : ''}" data-key="pack-hint">${api.icon(hintWarn ? 'warn' : 'info', 14)}<span>${ui.esc(hintText)}</span></div>`
+    : '';
+  return ui.card(`<div class="pack-head" data-key="pack-head"><div class="icon-tile ${tileTone}">${api.icon(iconName, 18)}</div>
+      <div class="grow"><div aria-live="polite" data-key="pack-status"><h2 class="h2 pack-title ${titleTone}">${ui.esc(t('AOT DXC Shader Pack'))}${badge}${time}</h2>
+        <div class="sub selectable">${ui.esc(statusText)}</div></div></div>
+      <div class="hstack">${button}</div></div>
+    <p class="pack-desc" data-key="pack-desc">${ui.esc(t('Offline AOT compilation runs heavy shaders through dxc -O3 into a single local shader-pack.bin to lower GPU register pressure while keeping 100% identical visuals.'))}</p>
+    ${packResults(ui, stats)}
+    ${packProgress(api, sp)}
+    ${hint}`, { accent: true, key: 'shader-pack' });
+}
+
 function prepCard(api, v, { pending, drawnOnly, seconds, playJob }) {
   const { ui } = api;
   const p = v.prep;
@@ -98,8 +212,9 @@ function prepCard(api, v, { pending, drawnOnly, seconds, playJob }) {
   const title = stopping ? 'Cancelling…' : empty ? 'No recorded pipelines yet' : heading;
   const blocked = p.active || empty ? '' : v.running ? 'Close the game first.'
     : v.copying ? 'Wait for the copy to finish first.'
-      : p.available ? ''
-        : p.blocked || 'Preparation is not available right now.';
+      : v.shader_pack?.active ? 'Wait for shader pack compilation to finish first.'
+        : p.available ? ''
+          : p.blocked || 'Preparation is not available right now.';
   const idleMessage = canPlayAfter ? 'Prepare now builds pipelines without starting the game.'
     : 'Builds the pipelines ReVIve already knows, without starting the game.';
   let message = p.message || blocked || idleMessage;
@@ -119,12 +234,13 @@ function prepCard(api, v, { pending, drawnOnly, seconds, playJob }) {
     buttons = ui.btn(t(stopping ? 'Cancelling…' : 'Cancel'), { ...action, act: 'cancel-prep', kind: 'danger' });
   } else {
     const startingPlay = pending === 'start-play' || pending === 'play';
+    const packBusy = pending === 'start-pack' || pending === 'cancel-pack';
     buttons = ui.btn(t(pending === 'start' ? 'Starting…' : phase === 'idle' ? 'Prepare now' : 'Prepare again'), {
-      ...action, act: 'prepare', kind: 'primary', disabled: !!blocked || startingPlay, title: tb(blocked) || null,
+      ...action, act: 'prepare', kind: 'primary', disabled: !!blocked || startingPlay || packBusy, title: tb(blocked) || null,
     });
     if (canPlayAfter) buttons += ui.btn(t(startingPlay ? 'Starting…' : 'Prepare and play'), {
       act: 'prepare-play', cls: 'prep-btn', icon: 'play', data: { key: 'prep-play' },
-      disabled: !!blocked || pending === 'start' || pending === 'play', title: tb(blocked) || t(PLAY_HINT),
+      disabled: !!blocked || pending === 'start' || pending === 'play' || packBusy, title: tb(blocked) || t(PLAY_HINT),
     });
   }
   const why = blocked && blocked !== message ? `<div class="sub">${ui.esc(tb(blocked))}</div>` : '';
@@ -212,7 +328,8 @@ function copyBlock(api, c) {
 function toolsFold(api, v, open) {
   const { ui } = api;
   // The cache is being written: nothing else may change it.
-  const busy = v.prep?.active ? 'Wait for the preparation to finish, or cancel it.' : '';
+  const busy = v.prep?.active ? 'Wait for the preparation to finish, or cancel it.'
+    : v.shader_pack?.active ? 'Wait for shader pack compilation to finish, or cancel it.' : '';
   const rebuild = `<div class="tool" data-key="rebuild">
     <div class="h3">Clear the graphics cache</div>
     <p class="muted para">Use this only to recover from a broken cache. It deletes the pipeline recording and compiled shaders. Play again or import a cache to replace the recording. Saves, settings and the streaming cache stay in place.</p>
@@ -247,6 +364,7 @@ function html(api, v, open, counted, prepState) {
   return `<div class="page-head" data-key="head"><div><h1 class="h1">${ui.esc(t('Warm-up'))}</h1>
       <div class="sub">Prepare recorded pipelines for this PC to reduce stutter while you play.</div></div></div>
     ${prepCard(api, v, prepState)}
+    ${shaderPackCard(api, v, prepState)}
     ${statusCard(api, v, counted)}
     ${toolsFold(api, v, open)}
     ${explainCards(api)}`;
@@ -277,6 +395,7 @@ export function mount(el, api) {
       && v.filled && !v.running && !v.copying && v.pipeline_dir === view.pipeline_dir;
     if (!sameJob || !v.prep.active || v.prep.phase !== 'running') prepState.playJob = 0;
     if (!v.prep?.active && prepState.pending === 'cancel') prepState.pending = '';
+    if (!v.shader_pack?.active && prepState.pending === 'cancel-pack') prepState.pending = '';
     if (!view || v.prep?.active || v.prep?.phase !== view.prep?.phase) prepState.drawnOnly = !!v.prep?.drawn_only;
     prepState.seconds = remainingSeconds(samples, v.prep, performance.now());
     if ((v.copying && !view?.copying) || (!view && !v.filled && !v.running && !v.custom)) open = true;
@@ -323,6 +442,23 @@ export function mount(el, api) {
       await load();
     }
   };
+  const runPack = async (what, cmd) => {
+    if (!live() || prepState.pending) return;
+    prepState.pending = what;
+    paint();
+    const n = ++asked;
+    shown = n;
+    try {
+      const v = await api.call(cmd);
+      if (!live()) return;
+      if (what !== 'cancel-pack') prepState.pending = '';
+      if (!draw(v, n)) { paint(); await load(); }
+    } catch {
+      prepState.pending = '';
+      paint();
+      await load();
+    }
+  };
 
   // The moving bar costs a little drawing: it moves only while the window is in front.
   const sync = () => el.classList.toggle('wu-still', !(document.hasFocus() && !document.hidden));
@@ -332,7 +468,7 @@ export function mount(el, api) {
   sync();
 
   // Counting the figures and preparing run on threads that wake the page; read again meanwhile, just in case.
-  let timer = setInterval(() => { if (view && (!view.stats || view.prep?.active)) load(); }, 2000);
+  let timer = setInterval(() => { if (view && (!view.stats || view.prep?.active || view.shader_pack?.active)) load(); }, 2000);
 
   el.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-act]');
@@ -369,6 +505,8 @@ export function mount(el, api) {
       }
       case 'prepare-play': prep('start-play', 'prepare_pipelines', { drawnOnly: prepState.drawnOnly, playAfter: true }); break;
       case 'cancel-prep': prep('cancel', 'cancel_preparation'); break;
+      case 'build-pack': runPack('start-pack', 'warmup_compile_shader_pack'); break;
+      case 'cancel-pack': runPack('cancel-pack', 'warmup_cancel_shader_pack'); break;
       case 'browse': act('warmup_pick_install'); break;
       case 'import-recording': {
         const path = view.import.folder;
