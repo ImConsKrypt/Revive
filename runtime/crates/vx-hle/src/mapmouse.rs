@@ -161,6 +161,9 @@ static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
+/// When the title's own map callbacks last found the map open (0: closed).
+/// For threads that must not follow the map's pointers ([`map_open_seen`]).
+static MAP_SEEN_OPEN_US: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -188,7 +191,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn now_us() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_micros() as u64
+    // Zero denotes a closed map, including on the very first clock tick.
+    (START.elapsed().as_micros() as u64).saturating_add(1)
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -337,7 +341,29 @@ pub fn is_map_active() -> bool {
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
 }
 
+fn seen_recently(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) <= MAP_UPDATE_STALE_US
+}
+
+/// Only from the title's map callbacks, where the map's objects are alive.
+fn note_map_open(open: bool) {
+    MAP_SEEN_OPEN_US.store(if open { now_us() } else { 0 }, Ordering::Release);
+}
+
+/// [`is_map_active`] as the title's map callbacks last saw it, for the input
+/// poll: it reads no title memory, so a map being destroyed meanwhile cannot
+/// fault it. Closing shows at once by [`forget_map`], else within
+/// [`MAP_UPDATE_STALE_US`].
+///
+/// With map hooks disabled the shortcut relies on the separate player pause
+/// check. An update alone cannot tell a visible map from an unbound handler.
+pub(crate) fn map_open_seen() -> bool {
+    let last = MAP_SEEN_OPEN_US.load(Ordering::Acquire);
+    last != 0 && !crate::settings::is_open() && seen_recently(last, now_us())
+}
+
 fn forget_map() {
+    note_map_open(false);
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
@@ -357,12 +383,25 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
             return;
         }
         if is_map_handler_bound(base, handler) {
+            // The bind hook may not be available on this image.
+            if LIVE_MAP_HANDLER.load(Ordering::Acquire) != handler as usize {
+                LIVE_MAP_CAM.store(0, Ordering::Release);
+            }
             LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
             LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
+            let map_cam = LIVE_MAP_CAM.load(Ordering::Acquire) as u64;
+            note_map_open(is_map_active_at(base, handler, map_cam, true));
         } else if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler as usize {
             forget_map();
         }
     }
+}
+
+/// A rebind replaces the old camera even when the new widget is missing.
+fn store_bound_camera(slot: &AtomicUsize, camera: Option<u64>) -> bool {
+    let cam = camera.filter(|&cam| ptr_ok(cam) && cam & 0x0f == 0).unwrap_or(0);
+    slot.store(cam as usize, Ordering::Release);
+    cam != 0
 }
 
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
@@ -374,18 +413,22 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     }
     // SAFETY: pointer-validated; vtable and live binding checked.
     unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64
-            || !is_map_handler_bound(base, handler)
-        {
+        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
             return;
+        }
+        if !is_map_handler_bound(base, handler) {
+            if LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler as usize {
+                forget_map();
+            }
+            return;
+        }
+        let camera = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned());
+        let valid = store_bound_camera(&LIVE_MAP_CAM, camera);
+        if !valid || LIVE_MAP_HANDLER.load(Ordering::Acquire) != handler as usize {
+            note_map_open(false);
         }
         LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
         LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-        if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
-            && (cam & 0x0f) == 0
-        {
-            LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
-        }
     }
 }
 
@@ -580,18 +623,20 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
 
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || !ptr_ok(rax) || (rax & 0x0f) != 0 {
+    if base == 0 || !store_bound_camera(&LIVE_MAP_CAM, Some(rax)) {
+        note_map_open(false);
         let _ = take_map_inputs();
         return;
     }
-    LIVE_MAP_CAM.store(rax as usize, Ordering::Release);
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
     // SAFETY: both pointer-validated before the map's state is read.
     if !unsafe { is_map_active_at(base, handler, rax, true) } {
+        note_map_open(false);
         let _ = take_map_inputs();
         return;
     }
     LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
+    note_map_open(true);
     if !LOGGED_ACTIVE.swap(true, Ordering::Relaxed) {
         tracing::info!("mouse and keyboard: the world map is open (mouse cursor, click, drag and wheel on it)");
     }
@@ -990,8 +1035,15 @@ fn wheel_press(delta: i32) -> Option<Press> {
     }
 }
 
+/// Stop injecting desktop pointer coordinates. Native gamepad reticle
+/// placement stays with the title.
+pub(crate) fn release_pointer() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
+    release_pointer();
     let mut ui = lock(&UI);
     let on_map = ui.on_map;
     *ui = Ui::new();
@@ -1139,6 +1191,28 @@ mod tests {
         assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
         assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
         assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_camera_clears_the_previous_binding() {
+        let camera = AtomicUsize::new(0);
+        for invalid in [None, Some(0), Some(0x1_0004), Some(u64::MAX)] {
+            assert!(store_bound_camera(&camera, Some(0x1_0000)));
+            assert_eq!(camera.load(Ordering::Acquire), 0x1_0000);
+            assert!(!store_bound_camera(&camera, invalid));
+            assert_eq!(camera.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn the_map_is_seen_open_only_while_its_callbacks_keep_running() {
+        assert_ne!(now_us(), 0, "the first tick is a live timestamp");
+        assert!(!seen_recently(0, 1), "closed, or never opened");
+        assert!(seen_recently(1_000, 1_000));
+        assert!(seen_recently(1_000, 1_000 + MAP_UPDATE_STALE_US));
+        assert!(!seen_recently(1_000, 1_001 + MAP_UPDATE_STALE_US));
+        // Noted on another thread just after our clock was read.
+        assert!(seen_recently(1_001, 1_000));
     }
 
     #[test]

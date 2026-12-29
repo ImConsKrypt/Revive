@@ -99,9 +99,9 @@ pub const XESS: u32 = 4;
 const DEFAULT: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, and the render size as a part of the
-/// output size (an `f32`'s bits).
+/// output size (an `f32`'s bits; default `2/3` = console-native Quality parity).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0_f32).to_bits());
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -438,8 +438,10 @@ pub(crate) fn adjust_sampler_mip_bias(desc: D3D12_SAMPLER_DESC, native_bias: f32
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::mochi::reset();
     crate::slotfree::frame_reset();
     crate::cardmem::frame_reset();
+    crate::finer_textures::reset();
     MIP_BIAS_RATIO.clear();
     crate::rr::reset_guides(None);
     let asked = asked_for();
@@ -463,8 +465,9 @@ pub fn answers() -> bool {
 /// `height`: the scale taken of it ([`scaled_size`]), held to [`MAX_TILES`]
 /// tiles per side so the title's tiled lighting reaches every pixel.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
-    let scale = lit_scale(width, height, asked);
+    let choice = taken();
+    let asked = f64::from(f32::from_bits(choice as u32));
+    let scale = render_scale(width, height, asked, upscaler_of(choice));
     let (w, h) = scaled_size(width, height, scale);
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -487,6 +490,26 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     crate::indirect::note_render_size(w.max(0) as u32, h.max(0) as u32);
     crate::indirect::note_render_size(width.max(0) as u32, height.max(0) as u32);
     (w, h)
+}
+
+/// XeSS Ultra Performance needs at least one third of each axis. At 1440p,
+/// rounding the requested width to the nearest grid line would give 848,
+/// below the 853/854 minimum. Pick one scale for both axes so the image
+/// keeps its shape, half a pixel inside the first legal rounding interval.
+/// The lighting limit and SDK range checks still apply.
+fn render_scale(width: i32, height: i32, asked: f64, provider: u32) -> f64 {
+    let scale = if provider == XESS && width >= GRID && height >= GRID {
+        let minimum = |side: i32| {
+            let n = f64::from(side);
+            let grid = f64::from(GRID);
+            let first_line = (n / (3.0 * grid)).ceil() * grid;
+            (first_line - grid / 2.0 + 0.5) / n
+        };
+        asked.max(minimum(width)).max(minimum(height))
+    } else {
+        asked
+    };
+    lit_scale(width, height, scale)
 }
 
 /// `scale`, or the largest one that keeps both sides of the render size
@@ -1201,6 +1224,28 @@ fn mode_presets(arch: crate::mfg::Arch, preset_override: Option<u32>) -> [(&'sta
     ]
 }
 
+/// The preset hints a feature is made with: Ray Reconstruction's own where
+/// `rr_preset` is given, else Super Resolution's ([`mode_presets`]).
+///
+/// The two features read hints of different names (`nvsdk_ngx_defs_dlssd.h`
+/// and `nvsdk_ngx_defs.h`): under Super Resolution's names, Ray
+/// Reconstruction ignores `VICTORYX_RR_PRESET` and uses its library's default.
+fn preset_hints(
+    arch: crate::mfg::Arch,
+    preset_override: Option<u32>,
+    rr_preset: Option<u32>,
+) -> [(&'static std::ffi::CStr, u32); 6] {
+    let Some(p) = rr_preset else { return mode_presets(arch, preset_override) };
+    [
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", p),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", p),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", p),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", p),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", p),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", p),
+    ]
+}
+
 fn preset_for_quality(arch: crate::mfg::Arch, preset_override: Option<u32>, quality: i32) -> u32 {
     if let Some(p) = preset_override {
         return p;
@@ -1393,7 +1438,11 @@ pub fn prepare() -> Result<String, String> {
         "NGX core {core}, model folder {}, {preset_desc}, parameter maps with {}{}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         layout.name,
-        if rr_available { ", Ray Reconstruction ready" } else { "" },
+        match rr_available {
+            true if crate::rt::explicitly_off() => ", Ray Reconstruction idle (RT off)",
+            true => ", Ray Reconstruction ready",
+            false => "",
+        },
         if negate_jitter { ", jitter negated (VICTORYX_DLSS_JITTER=negate)" } else { "" }
     ))
 }
@@ -1678,7 +1727,11 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    if ctx.fsr.is_some() || ctx.xess.is_some() {
+        crate::mochi::reset();
+    }
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1850,19 +1903,16 @@ fn make_feature(
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
 
-    let (feature_id, kind_label, chosen_preset) = if let Some(roughness_packed) = packed {
-        let rr_preset = crate::rr::preset();
+    let rr_preset = packed.map(|_| crate::rr::preset());
+    for (hint, preset) in preset_hints(ngx.arch, ngx.preset_override, rr_preset) {
+        map.set_u32(hint, preset);
+    }
+    let (feature_id, kind_label, chosen_preset) = if let (Some(roughness_packed), Some(rr_preset)) = (packed, rr_preset) {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(roughness_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        for (hint, _) in mode_presets(ngx.arch, Some(rr_preset)) {
-            map.set_u32(hint, rr_preset);
-        }
         (NGX_FEATURE_SUPER_SAMPLING_DENOISING, "Ray Reconstruction", rr_preset)
     } else {
-        for (hint, preset) in mode_presets(ngx.arch, ngx.preset_override) {
-            map.set_u32(hint, preset);
-        }
         (NGX_FEATURE_SUPER_SAMPLING, "DLSS", preset_for_quality(ngx.arch, ngx.preset_override, quality))
     };
 
@@ -2131,6 +2181,22 @@ pub(crate) fn reactive_input<T, F: Fn(u32, u32)>(
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+/// Report the first successful XeSS or DLSS evaluation. FSR and DittoSR
+/// log their own dispatch sizes in fsr::dispatch.
+fn first_dispatch(upscaler: &'static str, render: [u32; 2], upscale: [u32; 2]) {
+    crate::native_denoiser::on_dispatch(upscaler, render);
+    crate::finer_textures::drawn(render, upscale);
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            upscaler,
+            render = format_args!("{}x{}", render[0], render[1]),
+            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+            "upscaler: first upscaler dispatch succeeded"
+        );
+    });
+}
+
 /// `ffxDispatch(context, description)`: dispatches FSR/DittoSR ([`crate::fsr::dispatch`]),
 /// Intel XeSS ([`crate::xess::dispatch`]), or NVIDIA DLSS SR / Ray Reconstruction.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
@@ -2188,6 +2254,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
     }
+    #[cfg(feature = "diagnostics")]
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2208,7 +2275,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 } else {
                     "DLSS"
                 },
-                "upscaler: the title's first upscaler dispatch"
+                "upscaler: the title's first dispatch inputs"
             );
         }
     }
@@ -2224,7 +2291,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        if code == FFX_OK {
+            crate::finer_textures::drawn(render, upscale);
+        }
+        return code;
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -2236,6 +2307,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 color,
                 depth,
                 vectors,
+                // FfxApiResource states for depth, motion and output.
+                states: [0x48, 0x78, 0x138].map(|offset| {
+                    read(desc, offset + std::mem::offset_of!(crate::ffx::Resource, state))
+                }),
                 exposure,
                 reactive: title_mask,
                 reactive_state,
@@ -2285,6 +2360,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "XeSS: a dispatch recorded nothing; the list the title named has no host list (said once)"
                 );
             }
+        }
+        if code == FFX_OK {
+            first_dispatch("XeSS", render, upscale);
         }
         return code;
     }
@@ -2506,6 +2584,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     }
     if evaluated_reset.is_some() {
+        first_dispatch("DLSS", render, upscale);
         FFX_OK
     } else {
         crate::dlssfg::missed_upscale(ran.then_some(title_list));
@@ -2527,6 +2606,20 @@ mod tests {
     /// The render size for an output and a scale asked for.
     fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
         scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn xess_minimum_scale_survives_grid_rounding() {
+        let size = |w, h, scale, provider| scaled_size(w, h, super::render_scale(w, h, scale, provider));
+        let third = f64::from(1.0f32 / 3.0);
+        assert_eq!(size(2560, 1440, third, super::XESS), (864, 480));
+        assert_eq!(size(2560, 1600, third, super::XESS), (864, 544));
+        assert_eq!(size(3840, 2160, 0.33, super::XESS), (1280, 720));
+        assert_eq!(size(1920, 1080, 1.0, super::XESS), (1920, 1080));
+        assert_eq!(size(5120, 1440, 1.0, super::XESS), (4096, 1152));
+        for provider in [DLSS, FSR, DITTO] {
+            assert_eq!(size(2560, 1440, third, provider), (848, 480));
+        }
     }
 
     #[test]
@@ -2688,6 +2781,32 @@ mod tests {
         assert_eq!(amp, vec![super::PRESET_K; 6]);
         let forced: Vec<u32> = super::mode_presets(Arch::Ada, Some(10)).into_iter().map(|(_, p)| p).collect();
         assert_eq!(forced, vec![10; 6]);
+    }
+
+    #[test]
+    fn ray_reconstruction_preset_goes_under_its_own_hint_names() {
+        const MODES: [&str; 6] = ["DLAA", "Quality", "Balanced", "Performance", "UltraPerformance", "UltraQuality"];
+        for arch in [Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other] {
+            // `VICTORYX_DLSS_PRESET` is Super Resolution's and does not reach Ray Reconstruction.
+            for sr_override in [None, Some(super::PRESET_K)] {
+                let hints = super::preset_hints(arch, sr_override, Some(5));
+                for ((name, preset), mode) in hints.into_iter().zip(MODES) {
+                    assert_eq!(name.to_str(), Ok(format!("RayReconstruction.Hint.Render.Preset.{mode}").as_str()));
+                    assert_eq!(preset, 5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn super_resolution_hints_are_unchanged_without_ray_reconstruction() {
+        for arch in [Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other] {
+            for sr_override in [None, Some(0), Some(10)] {
+                let hints = super::preset_hints(arch, sr_override, None);
+                assert_eq!(hints, super::mode_presets(arch, sr_override));
+                assert!(hints.iter().all(|(name, _)| name.to_bytes().starts_with(b"DLSS.Hint.Render.Preset.")));
+            }
+        }
     }
 
     #[test]

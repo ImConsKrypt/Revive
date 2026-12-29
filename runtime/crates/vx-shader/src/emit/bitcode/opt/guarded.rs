@@ -87,17 +87,9 @@ pub(crate) fn loop_lighting_gates_enabled() -> bool {
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_LOOP_LIGHTING_GATES"))
 }
 
-pub(crate) fn pixel_wave_skip_enabled() -> bool {
+pub fn pixel_wave_skip_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORYX_PIXEL_WAVE_SKIP")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| {
-                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-            })
-    })
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("VICTORYX_PIXEL_WAVE_SKIP"))
 }
 
 impl Module {
@@ -116,7 +108,8 @@ impl Module {
         // wave skipping in pixel stages until helper-independent demand is proven.
         let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
         let allow_loops = loop_lighting_gates_enabled();
-        let uniform_strict = self.wave_uniform_mode() == (true, true);
+        // `wave_uniform()` is vendor-independent and exact on AMD, NVIDIA, and Intel.
+        let uniform_strict = self.wave_uniform_mode().0;
         if !uniform_strict && !allow_wave_skip {
             return;
         }
@@ -728,5 +721,40 @@ mod tests {
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
         assert_eq!(s.m.blocks.len(), before, "derivative opcodes 83..=86 must never move into a gate");
+    }
+
+    #[test]
+    fn pixel_stage_allows_static_uniform_gate_on_non_nvidia_without_wave_any_true() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.m.pixel_stage = true;
+        s.m.wave_uniform = Some((true, false));
+        let b = s.entry;
+        let ptr_c = s.m.global("uc", s.t.i32, 3);
+        let ptr_x = s.m.global("ux", s.t.f32, 3);
+        let ptr_o = s.m.global("uo", s.t.f32, 3);
+        let raw_c = s.m.load(b, ptr_c);
+        let c_val = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[raw_c]);
+        let zero_i = s.m.i32(0);
+        let cond = s.m.cmp(b, pred::NE, c_val, zero_i);
+        let x = s.m.load(b, ptr_x);
+        let one = s.m.f32(1.0f32.to_bits());
+        let mut acc = x;
+        for _ in 0..18 {
+            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+        }
+        let zero_f = s.m.f32(0.0f32.to_bits());
+        let sel = s.m.select(b, cond, acc, zero_f);
+        s.m.store(b, ptr_o, sel);
+        s.m.terminate(b, Term::Ret);
+
+        let before = s.m.blocks.len();
+        s.m.guard_material_work();
+        assert_eq!(s.m.blocks.len(), before + 2, "static uniform pixel gate must split arm + join");
+        let any_calls: usize = s.m.blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter(|&&id| s.m.call_args(V::Inst(id), "dx.op.waveAnyTrue").is_some())
+            .count();
+        assert_eq!(any_calls, 0, "pixel stage uniform gate must never emit dx.op.waveAnyTrue");
     }
 }

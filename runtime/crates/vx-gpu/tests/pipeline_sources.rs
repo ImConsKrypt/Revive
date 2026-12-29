@@ -81,6 +81,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("reflex", "NVIDIA Reflex low-latency integration"),
     ("regions", "memory region alias tracking"),
     ("residency", "MakeResident / Evict paging manager"),
+    ("rr", "DLSS Ray Reconstruction guide capture at draws and dispatches, not shader/PSO naming"),
     ("safecopy", "safe buffer copy helpers"),
     ("shadow", "title address shadow table bookkeeping"),
     ("sharpen", "post-process sharpening pass"),
@@ -109,6 +110,12 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("writers", "diagnostics-only writer tracking"),
     // batch B7
     ("bufahead", "runtime worker making buffer host copies ahead of their draws"),
+    ("d3dbg", "runtime gameplay-only D3D12 background thread EcoQoS watcher"),
+    ("finer_textures", "runtime VRAM-guarded upscaler texture streaming factor"),
+    ("loading_rest", "runtime present-thread 125 FPS cap during menus and loading"),
+    ("moved_out", "background WDDM kernel VRAM eviction telemetry"),
+    ("native_denoiser", "runtime native denoiser probe and guide telemetry"),
+    ("twin_overwrite", "runtime depth-to-twin full-overwrite compute dispatch skip"),
 ];
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

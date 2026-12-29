@@ -76,6 +76,9 @@ pub(crate) const VARIANT_QUAD_MASKED: u8 = 1;
 pub(crate) const VARIANT_LISTS: u8 = 2;
 pub(crate) const VARIANT_NORMAL_UNPROMOTED: u8 = 3;
 pub(crate) const VARIANT_QUAD_UNPROMOTED: u8 = 4;
+// Linked stages have their own digest over the source and binding layout.
+pub(crate) const VARIANT_LINKED_MESH: u8 = 0x80;
+pub(crate) const VARIANT_LINKED_PIXEL: u8 = 0x81;
 
 const DATA_FILE: &str = "shaders.data";
 const INDEX_FILE: &str = "shaders.index";
@@ -243,6 +246,7 @@ impl PackedCache {
             Arc::<[u8]>::from(encode_record(&raw))
         };
         let Some(tx) = self.writer_tx() else {
+            WRITE_FAILED.store(true, Ordering::Release);
             return;
         };
         self.pending.lock().insert(key, Arc::clone(&entry));
@@ -255,6 +259,7 @@ impl PackedCache {
             })
             .is_err()
         {
+            WRITE_FAILED.store(true, Ordering::Release);
             let mut p = self.pending.lock();
             if p.get(&key).is_some_and(|e| Arc::ptr_eq(e, &entry)) {
                 p.remove(&key);
@@ -266,8 +271,8 @@ impl PackedCache {
     pub(crate) fn flush(&self) {
         if let Some(Some(tx)) = self.writer.get() {
             let (done_tx, done_rx) = unbounded();
-            if tx.send(WriteJob::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
+            if tx.send(WriteJob::Flush(done_tx)).is_err() || done_rx.recv_timeout(std::time::Duration::from_secs(120)).is_err() {
+                WRITE_FAILED.store(true, Ordering::Release);
             }
         }
     }
@@ -344,12 +349,19 @@ fn writer_loop(
                     match open_writer_files(&dir, &data_path, &index_path, &index, &initial_ends) {
                         Ok(f) => files = Some(f),
                         Err(e) => {
+                            WRITE_FAILED.store(true, Ordering::Release);
                             tracing::warn!(error = %e, dir = %dir.display(), "shader cache: could not open packed files for writing");
                         }
                     }
                 }
-                if let Some(f) = files.as_mut() {
-                    let _ = append_batch(f, &index, &batch, &mut data_buf, &mut index_buf);
+                if let Some(f) = files.as_mut()
+                    && let Err(e) = append_batch(f, &index, &batch, &mut data_buf, &mut index_buf)
+                {
+                    WRITE_FAILED.store(true, Ordering::Release);
+                    // A partial index write may contain complete records. Reopen
+                    // and rescan before the next batch can reuse those offsets.
+                    files = None;
+                    tracing::warn!(error = %e, "shader cache: could not save a batch");
                 }
                 // Release all completed entries from `pending` under a single lock acquisition.
                 let mut p = pending.lock();
@@ -534,6 +546,7 @@ fn scan_index(index: &File, index_len: u64, data_len: u64) -> io::Result<(FxHash
     let whole = ((index_len - FILE_HEADER) / INDEX_RECORD as u64) as usize;
     let mut map = FxHashMap::with_capacity_and_hasher(whole, Default::default());
     let mut data_end = FILE_HEADER;
+    let mut index_end = FILE_HEADER;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = FILE_HEADER;
@@ -542,7 +555,7 @@ fn scan_index(index: &File, index_len: u64, data_len: u64) -> io::Result<(FxHash
         let take = remaining.min(INDEX_CHUNK_RECORDS);
         let bytes = take * INDEX_RECORD;
         read_all_at(index, &mut chunk[..bytes], at)?;
-        for rec in chunk[..bytes].chunks_exact(INDEX_RECORD) {
+        for (slot, rec) in chunk[..bytes].chunks_exact(INDEX_RECORD).enumerate() {
             let own = u32::from_le_bytes(rec[28..32].try_into().unwrap_or_default());
             if vx_formats::deflate::crc32(0, &rec[..28]) != own {
                 continue;
@@ -555,13 +568,18 @@ fn scan_index(index: &File, index_len: u64, data_len: u64) -> io::Result<(FxHash
             }
             let mut key = [0u8; 16];
             key.copy_from_slice(&rec[..16]);
+            // A file that lost its tail can have orphaned index records.
+            // Never reuse a new shader under the key of a lost record.
+            if offset < data_end {
+                map.retain(|_, loc: &mut Loc| loc.offset + u64::from(loc.len) <= offset);
+            }
             map.insert(key, Loc { offset, len });
-            data_end = data_end.max(end);
+            data_end = end;
+            index_end = at + ((slot + 1) * INDEX_RECORD) as u64;
         }
         at += bytes as u64;
         remaining -= take;
     }
-    let index_end = FILE_HEADER + (whole as u64) * INDEX_RECORD as u64;
     Ok((map, data_end, index_end))
 }
 
@@ -619,6 +637,8 @@ impl Drop for ReadEvent {
 thread_local! {
     static READ_EVENT: Option<ReadEvent> = ReadEvent::new();
     static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Decompressed record bytes, only borrowed while `decode_record` copies out of them.
+    static INFLATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn read_exact_at_overlapped(file: &File, buf: &mut [u8], mut offset: u64) -> io::Result<()> {
@@ -708,11 +728,22 @@ fn decode_record(bytes: &[u8]) -> Option<(HostShader, NativeMeta)> {
             if bytes[16..REC_HEADER] != hasher.finalize().as_bytes()[..16] {
                 return None;
             }
-            let raw = lz4_flex::block::decompress(payload, raw_len).ok()?;
-            if raw.len() != raw_len {
-                return None;
-            }
-            decode_v5(&raw)
+            INFLATE_SCRATCH.with(|cell| {
+                let mut raw = cell.borrow_mut();
+                if raw.len() < raw_len {
+                    raw.resize(raw_len, 0);
+                }
+                // The buffer holds an earlier record's bytes: only a block that fills
+                // exactly `raw_len` of it may be parsed.
+                let out = match lz4_flex::block::decompress_into(payload, &mut raw[..raw_len]) {
+                    Ok(written) if written == raw_len => decode_v5(&raw[..raw_len]),
+                    _ => None,
+                };
+                if raw.capacity() > SCRATCH_RETAIN_CAP {
+                    *raw = Vec::new();
+                }
+                out
+            })
         }
         _ => None,
     }
@@ -737,6 +768,14 @@ fn entry_key(
     key
 }
 
+static WRITE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A warm-up process needs to distinguish an in-memory translation from
+/// one that will be available to the following game process.
+pub(crate) fn write_failed() -> bool {
+    WRITE_FAILED.load(Ordering::Acquire)
+}
+
 static CACHE: OnceLock<PackedCache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -747,7 +786,10 @@ pub fn use_shader_cache(dir: PathBuf) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            WRITE_FAILED.store(true, Ordering::Release);
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+        }
     }
 }
 
@@ -793,6 +835,7 @@ pub(crate) fn build() -> &'static [u8; 32] {
             u8::from(vx_shader::emit::host_point_loads()),
             u8::from(vx_shader::emit::host_uses_native_f16()),
             u8::from(vx_shader::emit::host_is_amd()),
+            u8::from(vx_shader::emit::host_amd_rdna4()),
             u8::from(vx_shader::emit::host_is_rdna2()),
             u8::from(vx_shader::emit::host_native_amd()),
             u8::from(vx_shader::emit::on_wine()),
@@ -808,8 +851,15 @@ pub(crate) fn build() -> &'static [u8; 32] {
             // `VICTORYX_MESH_WAVE32` takes effect only on an RDNA 4 card, which the rest
             // does not tell apart from other AMD cards
             u8::from(vx_shader::emit::mesh_wave32_asked() && vx_shader::emit::host_amd_rdna4()),
+            u8::from(vx_shader::emit::pixel_wave_skip_enabled()),
         ]);
-        for name in vx_shader::SWITCHES {
+        for &name in vx_shader::SWITCHES {
+            // static_rules_for already feeds the resolved profile (including
+            // wildcard overrides) into each entry's key. Changing one shader
+            // should keep translations for every unaffected program usable.
+            if name == "VICTORYX_SHADER_PROFILES" {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
@@ -823,6 +873,9 @@ pub(crate) fn build() -> &'static [u8; 32] {
             hash.update(&[0]);
         }
         hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
+        // Resolved IDxcOptimizer mode + loaded dxcompiler.dll binary identity,
+        // isolating portable-zip runs without dxcompiler.dll from SDK/DLL installs.
+        hash.update(&vx_shader::emit::dxc_opt_cache_key());
         *hash.finalize().as_bytes()
     })
 }
@@ -1285,6 +1338,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn index_recovery_drops_orphan_and_reused_shader_ranges() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("revive-shader-recovery-{}-{unique}.index", std::process::id()));
+        let index = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        let size = (REC_HEADER + 64) as u32;
+        let record = |slot: u64, key: u8, offset: u64| {
+            let loc = Loc { offset, len: size };
+            write_all_at(&index, &encode_index_record([key; 16], loc), FILE_HEADER + slot * INDEX_RECORD as u64).unwrap();
+        };
+        let end = FILE_HEADER + u64::from(size);
+        record(0, 1, FILE_HEADER);
+        record(1, 2, end);
+        let (map, data_end, index_end) = scan_index(&index, index.metadata().unwrap().len(), end).unwrap();
+        assert_eq!((map.len(), data_end, index_end), (1, end, FILE_HEADER + INDEX_RECORD as u64));
+        record(2, 3, end);
+        let (map, _, _) = scan_index(&index, index.metadata().unwrap().len(), end + u64::from(size)).unwrap();
+        assert!(map.contains_key(&[1; 16]) && map.contains_key(&[3; 16]));
+        assert!(!map.contains_key(&[2; 16]));
+        drop(index);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn packed_shader_cache_roundtrip_and_code_rule_invalidation() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1393,6 +1473,59 @@ mod tests {
         assert_eq!(m3, sample_meta);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compressed_records_share_one_scratch_without_leaking_bytes() {
+        let scratch = || {
+            INFLATE_SCRATCH.with(|cell| {
+                let buf = cell.borrow();
+                (buf.as_ptr(), buf.capacity())
+            })
+        };
+        let meta = NativeMeta::default();
+        let shader = |fill: u8, len: usize| {
+            let mut s = vx_shader::emit::host::stub_ps();
+            s.dxil = vec![fill; len];
+            s
+        };
+        let record = |s: &HostShader| {
+            let bytes = encode_record(&encode_v5(s, &meta));
+            assert_eq!(&bytes[..8], REC_TAG_LZ4);
+            bytes
+        };
+        let large = shader(0x42, 64 << 10);
+        let small = shader(0x17, 1 << 10);
+        let (large_rec, small_rec) = (record(&large), record(&small));
+
+        assert_eq!(decode_record(&large_rec), Some((large.clone(), meta.clone())));
+        let kept = scratch();
+        assert_eq!(decode_record(&small_rec), Some((small.clone(), meta.clone())));
+        assert_eq!(decode_record(&large_rec), Some((large.clone(), meta.clone())));
+        assert_eq!(scratch(), kept, "later hits must reuse the buffer");
+
+        // A correctly signed record whose block does not fill its declared length must
+        // not be completed with, or cut out of, the bytes of the record before it.
+        let raw_len = u64::from_le_bytes(small_rec[8..16].try_into().unwrap());
+        for declared in [raw_len - 1, raw_len + 1] {
+            let mut bad = small_rec.clone();
+            bad[8..16].copy_from_slice(&declared.to_le_bytes());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&bad[8..16]);
+            hasher.update(&bad[REC_HEADER..]);
+            bad[16..REC_HEADER].copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+            assert_eq!(decode_record(&bad), None);
+        }
+        let mut damaged = small_rec.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(decode_record(&damaged), None);
+        assert_eq!(decode_record(&small_rec), Some((small, meta.clone())));
+
+        // An oversized record is served, but its buffer is not kept.
+        let huge = shader(0x42, SCRATCH_RETAIN_CAP + 1);
+        assert_eq!(decode_record(&record(&huge)), Some((huge, meta.clone())));
+        assert_eq!(scratch().1, 0);
+        assert_eq!(decode_record(&large_rec), Some((large, meta)));
     }
 
     #[test]

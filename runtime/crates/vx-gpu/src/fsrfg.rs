@@ -27,6 +27,24 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
+pub(crate) mod earlier;
+
+/// `VICTORYX_FSR_FG_PLAIN_PICTURE`, on by default: AMD's generator is given
+/// the title's picture in a texture no shader may write, like one of a swap
+/// chain. Its library (3.1.6) makes another, worse frame of the same picture
+/// where shaders may (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`): what comes
+/// out from behind a moving thing is smeared. Ported from Xiaohu
+/// (GPL-3.0-or-later); the finding is Mandy's (CREDITS.md). `0`/`off`: as before,
+/// to compare; to go once it was seen on every FSR version the launcher offers.
+pub(crate) fn plain_picture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| plain_picture_of(std::env::var("VICTORYX_FSR_FG_PLAIN_PICTURE").ok().as_deref()))
+}
+
+fn plain_picture_of(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// `FfxApiCreateContextFramegenerationFlags` (`ffx_framegeneration.h`).
 pub(crate) const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -113,6 +131,18 @@ pub(crate) fn parse_version_tuple(name: &str) -> (u32, u32, u32) {
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),
     )
+}
+
+/// Whether a context of `library` runs AMD's learned generator (4.x, the RX
+/// 9000's), by the version its runtime names (`"4.0.2"`; any words ahead of it
+/// left out), not the analytical one (3.1). A version not named counts as the
+/// learned one: [`earlier`] given to the 3.1 generator alone leaves it be.
+fn learned_of(library: ffx::Library, provider: &str) -> bool {
+    let major = provider
+        .find(|c: char| c.is_ascii_digit())
+        .map(|at| parse_version_tuple(&provider[at..]).0)
+        .filter(|&major| major > 0);
+    matches!(library, ffx::Library::Amd) && major.is_none_or(|major| major >= 4)
 }
 
 /// Whether `name` (`"4.1.2"`) matches a user version prefix (`"4"`, `"4.1"`, `"4.1.2"`).
@@ -317,6 +347,10 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// AMD's learned generator (4.x), not the analytical one (3.1).
+    learned: bool,
+    /// The frame's depth and motion made anew for AMD's generator ([`earlier`]).
+    earlier: earlier::Earlier,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -364,6 +398,11 @@ pub(crate) struct Frame<'a> {
     pub up: [f32; 3],
     pub right: [f32; 3],
     pub forward: [f32; 3],
+    /// From this camera's clip space to that of the frame before (rows to the
+    /// left); none after a reset. And whether the motion vectors are as large
+    /// as the picture. For [`earlier`].
+    pub to_earlier: Option<[[f32; 4]; 4]>,
+    pub vectors_at_output: bool,
     /// The colour without the interface (`crate::hudless`), or a rotating
     /// copy on the proxy path (`PROXY_HUDLESS_RING`).
     pub hudless: Option<&'a ID3D12Resource>,
@@ -437,10 +476,19 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        let learned = learned_of(library, &provider);
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, learned, earlier: earlier::Earlier::new() })
     }
 
-    fn prepare(&self, list: &ID3D12GraphicsCommandList, f: &Frame, proxy: bool, allow_async: bool) -> Result<u64, String> {
+    /// `depth_vectors`: the depth and motion given (`f`'s, or [`earlier`]'s).
+    fn prepare(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        f: &Frame,
+        depth_vectors: [&ID3D12Resource; 2],
+        proxy: bool,
+        allow_async: bool,
+    ) -> Result<u64, String> {
         if ffx::device_removed() {
             return Err("the host D3D12 device was removed".to_owned());
         }
@@ -489,8 +537,8 @@ impl Context {
             far: f.planes[1],
             fov: f.fov,
             meters,
-            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+            depth: ffx::resource(depth_vectors[0], ffx::STATE_COMPUTE_READ),
+            vectors: ffx::resource(depth_vectors[1], ffx::STATE_COMPUTE_READ),
             position: f.position,
             up: f.up,
             right: f.right,
@@ -508,7 +556,13 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let output = f.output.ok_or("no output texture for manual frame generation")?;
-        let frame = self.prepare(list, f, false, false)?;
+        // Recorded ahead of the preparation that reads what it writes.
+        let made_anew = match self.library {
+            ffx::Library::Amd => self.earlier.given(list, f, f.hudless, self.learned),
+            ffx::Library::Ditto => None,
+        };
+        let depth_vectors = made_anew.as_ref().map_or([f.depth, f.vectors], |[depth, vectors]| [depth, vectors]);
+        let frame = self.prepare(list, f, depth_vectors, false, false)?;
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -659,12 +713,32 @@ fn swap_chain_version_descs(offered: &[(u64, String)]) -> Option<(CreateVersion,
     Some((header_version, override_version, picked_name))
 }
 
-#[derive(PartialEq, Eq)]
+/// What the proxy's generator context is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProxyKey {
     size: [u32; 2],
+    /// The context's `maxRenderSize`: each frame states its own size, at most
+    /// this, at its preparation.
     render: [u32; 2],
     format: DXGI_FORMAT,
     flags: u32,
+}
+
+impl ProxyKey {
+    /// The key of the context to make for frames of `wanted`; None: the one
+    /// made for `current` holds them. A render size inside the made one keeps
+    /// the context: a title's dynamic resolution would otherwise drain the
+    /// presents and make it again at every step. A larger one grows it to hold
+    /// both, so sizes that differ in either direction settle. An empty size is
+    /// held by none: the runtime refuses it, as it does at a first making.
+    fn remade(current: Option<Self>, wanted: Self) -> Option<Self> {
+        let Some(current) = current.filter(|c| Self { render: wanted.render, ..*c } == wanted && !wanted.render.contains(&0))
+        else {
+            return Some(wanted);
+        };
+        let render = [0, 1].map(|i| current.render[i].max(wanted.render[i]));
+        (render != current.render).then_some(Self { render, ..wanted })
+    }
 }
 
 /// AMD FidelityFX DX12 frame-interpolation proxy swap chain state.
@@ -752,9 +826,14 @@ impl FsrProxy {
         Some((chain, proxy))
     }
 
+    fn remade(&self, wanted: ProxyKey) -> Option<ProxyKey> {
+        ProxyKey::remade(self.generator.as_ref().map(|(current, _)| *current), wanted)
+    }
+
+    /// Whether frames of `render` (their own size, not the most) need another
+    /// generator context than the one made.
     pub(crate) fn needs_generator(&self, size: [u32; 2], render: [u32; 2], format: DXGI_FORMAT, flags: u32) -> bool {
-        let key = ProxyKey { size, render, format, flags };
-        self.generator.as_ref().is_none_or(|(current, _)| *current != key)
+        self.remade(ProxyKey { size, render, format, flags }).is_some()
     }
 
     /// Caller must wait on any in-flight `PREPARE_V2` command list before replacing.
@@ -766,12 +845,9 @@ impl FsrProxy {
         flags: u32,
         swap_chain: *mut c_void,
     ) -> Result<Option<(String, u64)>, String> {
-        let key = ProxyKey { size, render, format, flags };
-        if self.generator.as_ref().is_some_and(|(current, _)| *current == key) {
-            return Ok(None);
-        }
+        let Some(key) = self.remade(ProxyKey { size, render, format, flags }) else { return Ok(None) };
         self.disable(swap_chain);
-        let context = Context::make(ffx::Library::Amd, size, format, render, flags)?;
+        let context = Context::make(ffx::Library::Amd, size, format, key.render, flags)?;
         let info = (context.provider.clone(), context.memory);
         self.generator = Some((key, context));
         Ok(Some(info))
@@ -789,7 +865,7 @@ impl FsrProxy {
         let allow_async = flags & ASYNC_WORKLOAD_SUPPORT != 0;
         let result = {
             let (_, context) = self.generator.as_ref().expect("created above");
-            context.prepare(list, f, true, allow_async)
+            context.prepare(list, f, [f.depth, f.vectors], true, allow_async)
         };
         if let Err(err) = result {
             self.disable(f.swap_chain);
@@ -973,6 +1049,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_picture_is_plain_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("what")] {
+            assert!(plain_picture_of(on), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!plain_picture_of(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn the_learned_generator_is_amd_s_4_x_or_one_not_named() {
+        use ffx::Library::{Amd, Ditto};
+        assert!(learned_of(Amd, "4.0.2") && learned_of(Amd, "FSR 4.1.0") && learned_of(Amd, "?"));
+        assert!(!learned_of(Amd, "3.1.7") && !learned_of(Amd, "FidelityFX 3.1.4"));
+        assert!(!learned_of(Ditto, "4.0.2") && !learned_of(Ditto, "DittoSR"));
+    }
+
+    #[test]
     fn meters_are_zero_unless_the_title_s_are_asked_for() {
         for unset_or_other in [None, Some(""), Some("0"), Some("off"), Some("zero")] {
             assert!(!meters_from_title(unset_or_other), "{unset_or_other:?}");
@@ -984,6 +1078,32 @@ mod tests {
         assert_eq!(meters_for(0.01, true), 0.01);
         assert_eq!(meters_for(f32::NAN, true), 0.0);
         assert_eq!(meters_for(-1.0, true), 0.0);
+    }
+
+    #[test]
+    fn proxy_generator_is_kept_for_render_sizes_inside_the_made_one() {
+        let key = |render| ProxyKey { size: [3840, 2160], render, format: DXGI_FORMAT_R8G8B8A8_UNORM, flags: 0 };
+        let made = key([2560, 1440]);
+        assert_eq!(ProxyKey::remade(None, made), Some(made));
+        for inside in [[2560, 1440], [2558, 1440], [2560, 1438], [1920, 1080]] {
+            assert_eq!(ProxyKey::remade(Some(made), key(inside)), None, "{inside:?}");
+        }
+        assert_eq!(ProxyKey::remade(Some(made), key([3000, 1700])), Some(key([3000, 1700])));
+        // Larger one way only: the new context holds both, and neither makes it again.
+        let both = key([2600, 1440]);
+        assert_eq!(ProxyKey::remade(Some(made), key([2600, 1400])), Some(both));
+        assert_eq!(ProxyKey::remade(Some(both), made), None);
+        assert_eq!(ProxyKey::remade(Some(both), key([2600, 1400])), None);
+        assert_eq!(ProxyKey::remade(Some(made), key([0, 1080])), Some(key([0, 1080])));
+        // Anything else that differs makes it again, for the wanted size alone.
+        let small = key([1920, 1080]);
+        for other in [
+            ProxyKey { size: [2560, 1440], ..small },
+            ProxyKey { format: DXGI_FORMAT_R10G10B10A2_UNORM, ..small },
+            ProxyKey { flags: DEPTH_INVERTED, ..small },
+        ] {
+            assert_eq!(ProxyKey::remade(Some(made), other), Some(other));
+        }
     }
 
     #[test]

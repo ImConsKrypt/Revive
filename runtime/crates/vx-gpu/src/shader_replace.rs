@@ -51,6 +51,60 @@ use vx_shader::emit::{
 };
 use vx_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
+mod dxil_fused;
+
+/// Environment switch controlling the in-memory `!dx.precise` metadata strip
+/// for compute and pixel replacement shaders on AMD Radeon GPUs.
+const RADEON_FUSED_SWITCH: &str = "VICTORYX_RADEON_FUSED_REPLACE";
+
+/// Replacement stages eligible for `!dx.precise` stripping.
+///
+/// Vertex and mesh shaders are intentionally excluded: replacements such as
+/// `ped_mesh_common.hlsli` rely on unfused `precise` transforms for
+/// `SV_Position` bit-exact depth invariance against translated `DepthFunc = EQUAL`
+/// prepasses. Compute and pixel replacements never emit rasterizer `SV_Position`.
+fn radeon_fused_stage(stage: &str) -> bool {
+    matches!(stage, "compute" | "pixel")
+}
+
+/// Parses `VICTORYX_RADEON_FUSED_REPLACE`: `1`/`on`/`true`/`yes` forces on,
+/// `0`/`off`/`false`/`no` forces off, and unset/empty/`auto` follows `is_amd`.
+fn parse_radeon_fused_override(value: Option<&str>) -> Option<bool> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "{RADEON_FUSED_SWITCH}: unknown value (expected 0|1|auto), using host default"
+            );
+            None
+        }
+    }
+}
+
+fn radeon_fused_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        parse_radeon_fused_override(std::env::var(RADEON_FUSED_SWITCH).ok().as_deref())
+    })
+}
+
+/// Whether `!dx.precise` metadata is stripped in memory from compute and pixel
+/// replacement shaders to restore single-instruction fused FMA (`v_fma_f32` /
+/// `v_fmac_f32`) on AMD Radeon while keeping LLVM fast-math flags off.
+///
+/// Reads `VICTORYX_RADEON_FUSED_REPLACE` once and resolves `host_is_amd()`
+/// dynamically so startup ordering (`open()` before host device init, or
+/// `VICTORYX_TRANSLATE_AS=rdna4`) always sees the active host vendor.
+pub(crate) fn radeon_fused_enabled() -> bool {
+    radeon_fused_override().unwrap_or_else(vx_shader::emit::host_is_amd)
+}
+
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
     ("vertex", ShaderKind::Vertex),
@@ -164,13 +218,16 @@ impl ReplacementHash {
 // so line endings and comments do not affect runtime selection.
 macro_rules! promotion_contract {
     ($stem:literal) => {
+        promotion_contract!($stem, include_str!(concat!("../../../shaders/replace/", $stem, ".tuavs")))
+    };
+    ($stem:literal, $uavs:expr) => {
         (
             $stem,
             [
                 include_str!(concat!("../../../shaders/replace/", $stem, ".cbvs")),
                 include_str!(concat!("../../../shaders/replace/", $stem, ".srvs")),
                 include_str!(concat!("../../../shaders/replace/", $stem, ".tsrvs")),
-                include_str!(concat!("../../../shaders/replace/", $stem, ".tuavs")),
+                $uavs,
             ],
         )
     };
@@ -179,6 +236,8 @@ macro_rules! promotion_contract {
 const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("60aa3af524b8e3d4.pixel", ""),
+    promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
@@ -207,7 +266,7 @@ struct File {
     tsrvs: Vec<(u8, u8, u32, u8)>,
     /// Optional `shift <dword>` declared by `.tsrvs` when `.srvs` is absent.
     tsrv_shift_dword: Option<u32>,
-    /// 1-DWORD descriptor-table texture UAVs declared by `<hash>.<stage>.tuavs`:
+    /// 1-DWORD descriptor-table typed UAVs declared by `<hash>.<stage>.tuavs`:
     /// `(u_reg, table_slot, entry, encoded_shape)` in `PROMOTED_TABLE_SRV_SPACE`.
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
@@ -216,6 +275,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Container bytes with `!dx.precise` metadata stripped for Radeon fused FMA,
+    /// computed once on demand when [`radeon_fused_enabled`] is active for compute
+    /// and pixel stages. `None` when no marks were present or stripping fell back.
+    fused: OnceLock<Option<(Vec<u8>, usize)>>,
 }
 
 impl File {
@@ -283,12 +346,13 @@ impl File {
         };
         let (shift, roots) = srvs_of(srvs)?;
         let (table_shift, tables) = tsrvs_of(tsrvs)?;
+        let uavs = if tuavs.is_empty() { Vec::new() } else { tuavs_of(tuavs)? };
         if self.cbvs != cbvs_of(cbvs)?
             || self.srvs != roots
             || self.srv_shift_dword != Some(shift)
             || self.tsrvs != tables
             || self.tsrv_shift_dword != table_shift
-            || self.tuavs != tuavs_of(tuavs)?
+            || self.tuavs != uavs
         {
             return Err("promotion declarations differ from the bundled shader".to_owned());
         }
@@ -337,6 +401,31 @@ impl File {
             || !self.tsrvs.is_empty()
             || !self.tuavs.is_empty()
     }
+
+    /// Container bytes with `!dx.precise` stripped for Radeon fused FMA, computed
+    /// at most once per file. Falls back to the unmodified container if no marks
+    /// exist or if bitcode stripping returns an error.
+    fn fused_bytes(&self) -> (&[u8], usize) {
+        let cached = self.fused.get_or_init(|| match dxil_fused::without_precise(&self.bytes) {
+            Ok((bytes, stripped)) if stripped > 0 => {
+                FUSED_FILES.fetch_add(1, Relaxed);
+                FUSED_MARKS.fetch_add(stripped as u64, Relaxed);
+                Some((bytes, stripped))
+            }
+            Ok(_) => None,
+            Err(why) => {
+                tracing::warn!(
+                    file = %self.path.display(),
+                    "shader replacement: keeping !dx.precise metadata ({why})"
+                );
+                None
+            }
+        });
+        match cached {
+            Some((bytes, stripped)) => (bytes.as_slice(), *stripped),
+            None => (self.bytes.as_slice(), 0),
+        }
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -350,6 +439,9 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// Replacement files and `!dx.precise` attachments stripped in memory for Radeon fused FMA.
+static FUSED_FILES: AtomicU64 = AtomicU64::new(0);
+static FUSED_MARKS: AtomicU64 = AtomicU64::new(0);
 
 /// The file `apps/victory/build.rs` writes into the folder with the kind of build its
 /// counting replacements were made for: `diagnostics` (their ray-tracing counters,
@@ -387,6 +479,9 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // Whether `read` leaves the retired replacements out ([`RETIRED`]).
     hash.update(&[u8::from(retired_left_out())]);
+    // Whether `!dx.precise` metadata is stripped in memory for compute/pixel replacements
+    // on AMD Radeon (`VICTORYX_RADEON_FUSED_REPLACE`).
+    hash.update(&[u8::from(radeon_fused_enabled())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("VICTORYX_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -515,6 +610,25 @@ pub(crate) fn has(hash: &str, stage: &str) -> bool {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
+}
+
+/// The full lighting pass needs one range and packed list words, as in the
+/// translation. Separate tables would cost 77 DWORDs for the pixel stage alone.
+fn lighting_layout(host: &mut HostShader, tables: &[(u8, u8, u32, u8)]) {
+    if tables.len() != 42 || !tables.iter().enumerate().all(|(i, t)| usize::from(t.0) == i) {
+        return;
+    }
+    host.promoted_bundle = 42;
+    host.packed_shifts = true;
+    // NVIDIA graphics translations put their zero at dword 15. The replacement
+    // uses 15 for SRV biases and reads the otherwise zero-filled dword 0 instead.
+    if !host.user_data.iter().any(|u| u.index == 0)
+        && let Some(zero) = host.user_data.iter_mut().find(|u| {
+            u.index == 15 && u.root == RootType::Other(vx_shader::emit::USER_ZERO)
+        })
+    {
+        zero.index = 0;
+    }
 }
 
 /// Reads the folder, once. Called at the start of `revive-runtime run` and
@@ -1325,7 +1439,7 @@ fn tsrvs_of(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String>
 
 const MOST_TABLE_UAVS: usize = 16;
 
-/// 1-DWORD descriptor-table texture UAVs a `.tuavs` sidecar declares (`space2`).
+/// 1-DWORD descriptor-table typed UAVs a `.tuavs` sidecar declares (`space2`).
 fn read_tuavs(path: &Path) -> Result<Vec<(u8, u8, u32, u8)>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     tuavs_of(&text)
@@ -1347,6 +1461,7 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
         let slot: u8 = slot_s.parse().map_err(|_| bad("root parameter slot out of range"))?;
         let entry: u32 = entry_s.parse().map_err(|_| bad("entry index out of range"))?;
         let shape: u8 = match shape_s {
+            "buf" => 10,
             "tex1d" => 1,
             "tex1du" => 1 | 0x80,
             "tex2d" => 2,
@@ -1462,6 +1577,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        fused: OnceLock::new(),
     };
     Ok(((hash, stage), file))
 }
@@ -1806,10 +1922,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    // Hand-written replacements read table CBVs/SRVs through `t252` (`SLOT_TABLES`)
-    // and view shifts through `t253` (`SLOT_SHIFTS`), not auto-promoted root CBVs/SRVs
-    // or packed shifts. Normalize `with` BEFORE validating replacement bindings so
-    // stock `.dxil` replacements are never refused on promoted caches.
+    // Strip the cached translation's promotions before installing the replacement's
+    // own sidecars. Replacements without promotions keep the list-based interface.
     let had_abi_opt = !with.promoted_cbvs.is_empty()
         || !with.promoted_srvs.is_empty()
         || !with.promoted_table_srvs.is_empty()
@@ -1866,6 +1980,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_cbvs.push((b_reg, table_slot, entry));
     }
+    if (hash, stage) == ("60aa3af524b8e3d4", "pixel") && !binds_shifts {
+        lighting_layout(&mut with, &file.tsrvs);
+    }
     let needs_raw_shift = !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11);
     if needs_raw_shift {
         let Some(shift_dw) = file.srv_shift_dword.or(file.tsrv_shift_dword) else {
@@ -1916,8 +2033,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    let (dxil_bytes, precise_stripped) = if radeon_fused_stage(stage) && radeon_fused_enabled() {
+        static FUSED_SAID: std::sync::Once = std::sync::Once::new();
+        FUSED_SAID.call_once(|| {
+            tracing::info!(
+                override_env = ?radeon_fused_override(),
+                host_is_amd = vx_shader::emit::host_is_amd(),
+                "shader replacements: stripping !dx.precise metadata from compute/pixel replacements \
+                 for Radeon fused FMA ({RADEON_FUSED_SWITCH}=0 disables)"
+            );
+        });
+        file.fused_bytes()
+    } else {
+        (file.bytes.as_slice(), 0)
+    };
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = dxil_bytes.to_vec();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -1947,10 +2078,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         hash,
         stage,
         file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
+        size = dxil_bytes.len(),
+        blake3 = %&blake3::hash(dxil_bytes).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(dxil_bytes)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        precise_stripped,
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
@@ -2120,11 +2252,15 @@ pub fn counts() -> [u64; 3] {
 pub(crate) fn report() {
     let [replaced, refused, untranslated] = counts();
     let without_translation = WITHOUT.load(Relaxed);
+    let fused_files = FUSED_FILES.load(Relaxed);
+    let fused_marks = FUSED_MARKS.load(Relaxed);
     tracing::debug!(
         replaced,
         without_translation,
         refused,
         untranslated,
+        fused_files,
+        fused_marks,
         "shader replacements since the start: programs replaced, of which without a translation (an interface \
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
@@ -2260,8 +2396,9 @@ mod tests {
             interface: None,
             wide: None,
             od: None,
+            fused: OnceLock::new(),
         };
-        // Validate bundled contracts match the 16 repo sidecar files in `shaders/replace/`.
+        // Each bundled contract must match its source sidecars, including an absent UAV declaration.
         for &(stem, [cbvs, srvs, tsrvs, tuavs]) in PROMOTIONS {
             let mut file = make_file(&format!("{stem}.dxil"));
             assert!(file.validate_contract().is_err());
@@ -2270,13 +2407,20 @@ mod tests {
             file.srv_shift_dword = Some(shift);
             file.srvs = roots;
             (file.tsrv_shift_dword, file.tsrvs) = tsrvs_of(tsrvs).unwrap();
-            file.tuavs = tuavs_of(tuavs).unwrap();
+            if !tuavs.is_empty() {
+                file.tuavs = tuavs_of(tuavs).unwrap();
+            }
             assert!(file.validate_contract().is_ok());
             assert!(file.uses_promoted_bindings());
             file.tsrvs[0].2 += 1;
             assert!(file.validate_contract().is_err());
             assert!(file.validate_sidecars(false).is_ok());
         }
+        // A typed buffer UAV must not match a texture at the same register.
+        let uav = Binding { kind: 6, space: 2, lower: 0, upper: 0, resource_kind: Some(10) };
+        assert!(uav.matches_shape(tuavs_of("0 1 10 buf").unwrap()[0].3));
+        assert!(!uav.matches_shape(tuavs_of("0 1 10 tex2d").unwrap()[0].3));
+        assert!(tuavs_of("").is_err());
         // Shift overlap detection.
         let mut f = make_file("2dc364df5d3278b8.compute.dxil");
         f.srvs.push((128, 0, 0, 16));
@@ -2330,6 +2474,29 @@ mod tests {
                 NvidiaShadowPolicy::SkipByOverride
             );
         }
+    }
+
+    #[test]
+    fn lighting_bundle_keeps_the_nvidia_zero_out_of_the_shift_word() {
+        let (_, tables) = tsrvs_of(include_str!("../../../shaders/replace/60aa3af524b8e3d4.pixel.tsrvs")).unwrap();
+        let mut host = bare_host();
+        host.stage = HwStage::Ps;
+        let zero = RootType::Other(vx_shader::emit::USER_ZERO);
+        host.user_data.push(UserData { index: 15, slot: 0, root: zero, dword: 0 });
+        lighting_layout(&mut host, &tables);
+        host.user_data.push(UserData {
+            index: 15,
+            slot: 0,
+            root: RootType::Other(vx_shader::emit::USER_PROMOTED_SRV_SHIFTS),
+            dword: 0,
+        });
+        host.promoted_table_srvs = tables;
+        host.root_cbvs = vec![128, 129, 130, 131];
+        host.root_srvs = vec![128, 129, 130, 131, 132, SLOT_TABLES];
+        assert_eq!(host.user_data[0].index, 0);
+        assert!(host.packed_shifts);
+        assert_eq!(host.bundle_range(), Some((0, 42)));
+        assert_eq!(host.root_dwords(), vx_shader::emit::stage_root_cap(HwStage::Ps));
     }
 
     /// A host that declares nothing, for [`with_views`] to add to.
@@ -2389,6 +2556,62 @@ mod tests {
         // and the diagnostics build's, with the counters, as before
         let counters = at(7, SLOT_RT_COUNTS, 11);
         assert!(declared(&with, &counters, counters.lower));
+    }
+
+    #[test]
+    fn radeon_fused_switch_defaults_to_amd_and_honors_overrides() {
+        let resolve = |value: Option<&str>, is_amd: bool| {
+            parse_radeon_fused_override(value).unwrap_or(is_amd)
+        };
+        for auto in [None, Some(""), Some("  "), Some("auto"), Some("AUTO"), Some("unknown")] {
+            assert!(!resolve(auto, false), "{auto:?} on non-AMD");
+            assert!(resolve(auto, true), "{auto:?} on AMD");
+        }
+        for on in ["1", "on", "ON", "true", " yes "] {
+            assert!(resolve(Some(on), false), "{on:?} forces on");
+            assert!(resolve(Some(on), true), "{on:?} stays on");
+        }
+        for off in ["0", "off", "OFF", "false", " no "] {
+            assert!(!resolve(Some(off), false), "{off:?} stays off");
+            assert!(!resolve(Some(off), true), "{off:?} forces off");
+        }
+    }
+
+    #[test]
+    fn radeon_fused_excludes_vertex_and_mesh_stages_for_depth_invariance() {
+        assert!(radeon_fused_stage("compute"));
+        assert!(radeon_fused_stage("pixel"));
+        assert!(!radeon_fused_stage("vertex"));
+        assert!(!radeon_fused_stage("mesh"));
+    }
+
+    #[test]
+    fn file_fused_bytes_strips_once_and_caches_in_memory() {
+        let orig = dxil_fused::synthetic_precise_container_for_test();
+        let file = File {
+            path: PathBuf::from("0123456789abcdef.compute.dxil"),
+            bytes: orig.clone(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+            interface: None,
+            wide: None,
+            od: None,
+            fused: OnceLock::new(),
+        };
+        let (first, marks) = file.fused_bytes();
+        assert_eq!(marks, 3);
+        assert!(first.len() < orig.len());
+        let (second, marks2) = file.fused_bytes();
+        assert_eq!(marks2, 3);
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()), "cached in OnceLock");
     }
 }
 

@@ -1,7 +1,8 @@
-//! How long draws of earlier runs stood for their pipelines, so that the
-//! next start makes first the ones that kept the title waiting longest and
-//! most often (`VICTORYX_WARM_BY_WAITS`, `super::make::listed` and
-//! `super::make::play_order`).
+//! `VICTORYX_WARM_BY_WAITS` orders listed graphics pipelines by earlier
+//! first-draw waits. By default the title waits for the entire startup
+//! queue, so this changes the order within that wait. The optional in-play
+//! lane also consults these scores, but normally excludes previously drawn
+//! pipelines. Its entries usually tie unless the two histories differ.
 //!
 //! The warm order of the listed pipelines knows which were drawn before
 //! (`super::created`), not which of them cost a frame. A pipeline a draw
@@ -27,6 +28,14 @@ use rustc_hash::FxHashMap;
 /// runs that drew it.
 const FILE: &str = "pipeline-waits.txt";
 const HEADER: &str = "VICWAITS1";
+const SEEDS_FILE: &str = "session-seeds.txt";
+const SEEDS_HEADER: &str = "VICSEED1";
+const MAX_SEED_SAMPLES: usize = 64;
+
+/// Live-gameplay PSO wait threshold (>= 25 ms) recorded for `zip-logs` and
+/// `launcher-web` diagnostics regardless of `VICTORYX_WARM_BY_WAITS`.
+pub(super) const LIVE_STALL_MS: u32 = 25;
+pub(super) const LIVE_STALL: Duration = Duration::from_millis(LIVE_STALL_MS as u64);
 
 /// A wait counts for no more than this: a pipeline that stood for minutes
 /// behind a stuck worker says nothing more than one that stood for two.
@@ -93,6 +102,8 @@ pub(super) fn priority_of(key: &str) -> u64 {
 
 /// This run's first draws: the longest each stood, in ms.
 static THIS_RUN: Mutex<Option<FxHashMap<String, u32>>> = Mutex::new(None);
+/// Live-gameplay PSO stalls (>= [`LIVE_STALL_MS`]) observed in this session.
+static LIVE_STALLS: Mutex<Option<FxHashMap<String, u32>>> = Mutex::new(None);
 
 /// The first draw with the pipeline with `key` in this run stood `waited`
 /// for it (nothing if it was made already).
@@ -103,8 +114,82 @@ pub(super) fn note(key: &str, waited: Duration) {
     *worst = (*worst).max(ms);
 }
 
-/// At the end of a run: the file takes in this run's draws.
+/// Records an uncached/delayed PSO wait of at least [`LIVE_STALL_MS`] during
+/// live gameplay (outside menu hold) so testers and `launcher-web` can see
+/// newly captured pipeline stall seeds.
+pub(super) fn note_live_stall(key: &str, waited: Duration) {
+    let ms = u32::try_from(waited.as_millis()).unwrap_or(u32::MAX).min(LONGEST_MS);
+    if ms < LIVE_STALL_MS {
+        return;
+    }
+    let mut stalls = LIVE_STALLS.lock();
+    let worst = stalls.get_or_insert_with(FxHashMap::default).entry(key.to_owned()).or_insert(0);
+    *worst = (*worst).max(ms);
+}
+
+/// Returns `(waited_pipelines, longest_wait_ms)` for live-gameplay stalls >= 25 ms.
+pub(super) fn live_stall_summary() -> (usize, u32) {
+    let stalls = LIVE_STALLS.lock();
+    let Some(map) = stalls.as_ref() else { return (0, 0) };
+    let longest = map.values().copied().max().unwrap_or(0);
+    (map.len(), longest)
+}
+
+fn format_session_seeds(
+    new_pipelines: u64,
+    catalogue_pipelines: u64,
+    stalls: &FxHashMap<String, u32>,
+) -> String {
+    let mut sorted: Vec<(&String, &u32)> = stalls.iter().collect();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    let longest = sorted.first().map_or(0, |(_, ms)| **ms);
+    let mut text = String::with_capacity(128 + sorted.len().min(MAX_SEED_SAMPLES) * 48);
+    text.push_str(SEEDS_HEADER);
+    text.push('\n');
+    text.push_str(&format!("new_pipelines={new_pipelines}\n"));
+    text.push_str(&format!("waited_pipelines={}\n", stalls.len()));
+    text.push_str(&format!("longest_wait_ms={longest}\n"));
+    text.push_str(&format!("catalogue_pipelines={catalogue_pipelines}\n"));
+    for (key, ms) in sorted.into_iter().take(MAX_SEED_SAMPLES) {
+        text.push_str(&format!("stall {key} {ms}\n"));
+    }
+    text
+}
+
+/// Atomically writes `session-seeds.txt` beside `created-pipelines.bin` when
+/// this session discovered new pipelines or hit live PSO waits >= 25 ms.
+pub(super) fn flush_session_seeds(new_pipelines: u64, catalogue_pipelines: u64) {
+    let Some(dir) = super::blobs::dir() else { return };
+    let body = {
+        let empty = FxHashMap::default();
+        let guard = LIVE_STALLS.lock();
+        let map = guard.as_ref().unwrap_or(&empty);
+        if new_pipelines == 0 && map.is_empty() {
+            return;
+        }
+        format_session_seeds(new_pipelines, catalogue_pipelines, map)
+    };
+    if let Err(error) = write_whole_named(&dir.join(SEEDS_FILE), SEEDS_FILE, body.as_bytes()) {
+        tracing::warn!(%error, "pipelines: session pipeline seeds were not kept");
+    }
+}
+
+/// At the end of a run: exports any newly discovered/stalled pipeline seeds and,
+/// when `VICTORYX_WARM_BY_WAITS` is enabled, updates `pipeline-waits.txt`.
 pub(super) fn save() {
+    let new_pipelines = super::blobs::new_created_this_run();
+    let catalogue_pipelines = super::blobs::last_catalogue_total();
+    let (waited_pipelines, longest_wait_ms) = live_stall_summary();
+    if new_pipelines > 0 || waited_pipelines > 0 {
+        flush_session_seeds(new_pipelines, catalogue_pipelines);
+        tracing::info!(
+            new_pipelines,
+            waited_pipelines,
+            longest_wait_ms,
+            catalogue_pipelines,
+            "pipelines: session pipeline seeds summary"
+        );
+    }
     if !on() {
         return;
     }
@@ -160,7 +245,11 @@ fn format(entries: &FxHashMap<String, Past>) -> String {
 
 /// Writes `bytes` beside `path` and renames it over it once whole.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!("{FILE}.{}.tmp", std::process::id()));
+    write_whole_named(path, FILE, bytes)
+}
+
+fn write_whole_named(path: &Path, base: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_file_name(format!("{base}.{}.tmp", std::process::id()));
     let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -242,5 +331,25 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn live_stall_seeds_order_by_worst_wait_and_skip_sub_threshold_waits() {
+        let mut stalls = FxHashMap::default();
+        stalls.insert(A.to_owned(), 68);
+        stalls.insert(B.to_owned(), 142);
+        let text = format_session_seeds(14, 84_210, &stalls);
+        assert_eq!(
+            text,
+            format!(
+                "{SEEDS_HEADER}\n\
+                 new_pipelines=14\n\
+                 waited_pipelines=2\n\
+                 longest_wait_ms=142\n\
+                 catalogue_pipelines=84210\n\
+                 stall {B} 142\n\
+                 stall {A} 68\n"
+            )
+        );
     }
 }

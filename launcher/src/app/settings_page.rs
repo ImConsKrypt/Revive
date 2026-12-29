@@ -134,6 +134,7 @@ static CATEGORIES: [Category; 8] = [
             S("ds_triggers"),
             S("ds_trigger_strength"),
             S("ds_haptics"),
+            S("ds_speaker_volume"),
         ],
         more: &[S("ds_lightbar"), S("haptics_gain")],
     },

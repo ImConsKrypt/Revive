@@ -470,6 +470,15 @@ fn schedule_wave<'a, O, D: 'a>(
         let mut spans = smallvec::SmallVec::<[(usize, u64, u64); 16]>::new();
         for d in ops.iter().filter_map(&detile) {
             let span = region(d);
+            // Packed mips can share one range for the alias check. Keep gaps
+            // separate since a later, out-of-order upload may fill one.
+            if let Some(last) = spans.last_mut()
+                && last.0 == span.0
+                && last.2 == span.1
+            {
+                last.2 = span.2;
+                continue;
+            }
             if !arenas.iter().any(|a| region(a).0 == span.0) {
                 arenas.push(d);
             }
@@ -799,6 +808,27 @@ mod tests {
         let a = Op::Gpu(1, 512, 2048);
         let alias = Op::Gpu(1, 1024, 1536);
         assert_eq!(trace(&[a, Op::Upload, alias], true), trace(&[a, Op::Upload, alias], false));
+
+        // An alias at either end of a packed run still forces serial copies.
+        for alias in [ops[0], ops[31]] {
+            let mut overlapping = ops.clone();
+            overlapping.push(alias);
+            assert_eq!(trace(&overlapping, true), trace(&overlapping, false));
+        }
+        // Filling a gap out of order remains batchable, and adjacent offsets
+        // on a different arena still require their own barrier.
+        let mixed = [ops[0], ops[1], ops[3], ops[2], Op::Gpu(2, 1536, 2048)];
+        let events = trace(&mixed, true);
+        assert_eq!(
+            events[0],
+            Event::Barrier(
+                vec![1, 2],
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )
+        );
+        assert_eq!(&events[1..6], mixed.map(Event::Dispatch).as_slice());
+        assert_eq!(&events[7..12], mixed.map(Event::Copy).as_slice());
     }
 
     #[test]

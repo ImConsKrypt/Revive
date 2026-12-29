@@ -109,6 +109,18 @@ fn idle_ms() -> u64 {
     *MS.get_or_init(|| parse_idle_ms(std::env::var("VICTORYX_STAGING_IDLE_MS").ok().as_deref()))
 }
 
+/// Each spare holds 32 MiB. Shorten its idle window only under sustained
+/// pressure, never extending a shorter retention selected by the user.
+fn retention_ms(configured: u64, pressure: u32) -> u64 {
+    if pressure >= crate::cardmem::MOST_PRESSURE {
+        configured.min(1_000)
+    } else if pressure >= crate::cardmem::CARD_OVER_MOST {
+        configured.min(5_000)
+    } else {
+        configured
+    }
+}
+
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
@@ -125,6 +137,8 @@ pub(crate) struct Piece {
 struct Arena<B = ID3D12Resource> {
     buffer: B,
     data: *mut u8,
+    /// True only when the card-mapped allocation succeeded.
+    on_card: bool,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
@@ -156,8 +170,9 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
+    fn expired(&mut self, finished: u64, now: u64, retention: u64) -> bool {
+        self.reusable(finished)
+            && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= retention
     }
 }
 
@@ -247,9 +262,25 @@ impl<B> Staging<B> {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut pressure = crate::cardmem::pressure_level();
+        if pressure < crate::cardmem::CARD_OVER_MOST && crate::cardmem::above_watermark() {
+            // Proactively switch idle card-mapped arenas from 60 s to 5 s retention
+            // as soon as VRAM crosses the 88% residency watermark instead of waiting
+            // for 16 consecutive frames past the 93.75% target.
+            pressure = crate::cardmem::CARD_OVER_MOST;
+        }
+        let uma = pressure >= crate::cardmem::CARD_OVER_MOST && crate::host::is_uma_if_ready();
+        self.trim_idle(finished, now, idle_ms(), pressure, uma)
+    }
+
+    fn trim_idle(&mut self, finished: u64, now: u64, configured: u64, pressure: u32, uma: bool) -> Vec<B> {
+        let short = retention_ms(configured, pressure);
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            let Some(a) = slot else { continue };
+            // Host UPLOAD on a discrete GPU cannot free local VRAM.
+            let retention = if a.on_card || uma { short } else { configured };
+            if Some(i) != self.current && a.usage.expired(finished, now, retention) {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -291,7 +322,13 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            on_card: made.on_card,
+            used: 0,
+            usage: Usage::default(),
+        });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -393,7 +430,7 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer, data, on_card: placement == Placement::CardMapped, own: self.own, len: bytes })
     }
 }
 
@@ -401,6 +438,7 @@ impl Want {
 pub(crate) struct Made {
     buffer: ID3D12Resource,
     data: *mut u8,
+    on_card: bool,
     own: bool,
     len: u64,
 }
@@ -413,6 +451,7 @@ mod tests {
         Some(Arena {
             buffer: id,
             data: std::ptr::null_mut(),
+            on_card: true,
             used: ARENA - left,
             usage: Usage { waiting, sent_in, idle_since: None },
         })
@@ -497,15 +536,73 @@ mod tests {
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
+        assert!(!usage.expired(12, 0, IDLE_MS));
+        assert!(!usage.expired(12, IDLE_MS, IDLE_MS));
         usage.waiting = 0;
         usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
+        assert!(!usage.expired(13, 2 * IDLE_MS, IDLE_MS));
         let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, idle_since, IDLE_MS));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(14, idle_since + IDLE_MS, IDLE_MS));
+    }
+
+    #[test]
+    fn pressure_shortens_only_longer_idle_windows() {
+        assert_eq!(retention_ms(IDLE_MS, 0), IDLE_MS);
+        assert_eq!(retention_ms(IDLE_MS, 1), IDLE_MS);
+        assert_eq!(retention_ms(IDLE_MS, 2), 5_000);
+        assert_eq!(retention_ms(IDLE_MS, 3), 5_000);
+        assert_eq!(retention_ms(IDLE_MS, 4), 1_000);
+        assert_eq!(retention_ms(2_000, 2), 2_000);
+    }
+
+    #[test]
+    fn pressure_reclaims_only_idle_completed_spares() {
+        let mut staging = Staging {
+            arenas: vec![
+                arena(0, 0, 0, 7),
+                arena(1, 0, 1, 7),
+                arena(2, 0, 0, 8),
+                arena(3, 0, 0, 7),
+            ],
+            current: Some(3),
+            name: "pressure",
+            made: |_, _| {},
+        };
+        assert!(staging.trim_idle(7, 0, IDLE_MS, 0, false).is_empty());
+        assert!(staging.trim_idle(7, 999, IDLE_MS, 4, false).is_empty());
+        assert!(staging.trim_idle(7, 1_000, IDLE_MS, 0, false).is_empty());
+        assert_eq!(staging.trim_idle(7, 1_000, IDLE_MS, 4, false), [0]);
+        assert!(staging.arenas[0].is_none());
+        assert!(staging.trim_idle(8, 2_000, IDLE_MS, 4, false).is_empty());
+        staging.taken(Some(1), 9);
+        assert_eq!(staging.trim_idle(8, 3_000, IDLE_MS, 4, false), [2]);
+        assert!(staging.trim_idle(9, 4_000, IDLE_MS, 4, false).is_empty());
+        assert_eq!(staging.trim_idle(9, 5_000, IDLE_MS, 4, false), [1]);
+        assert_eq!(staging.arenas[3].as_ref().unwrap().buffer, 3);
+    }
+
+    #[test]
+    fn pressure_only_trims_card_or_unified_backing_early() {
+        for uma in [false, true] {
+            let mut staging = Staging {
+                arenas: vec![arena(0, 0, 0, 7), arena(1, 0, 0, 7)],
+                current: None,
+                name: "mixed placement",
+                made: |_, _| {},
+            };
+            staging.arenas[1].as_mut().unwrap().on_card = false;
+            assert!(staging.trim_idle(7, 0, IDLE_MS, 4, uma).is_empty());
+            let freed = staging.trim_idle(7, 1_000, IDLE_MS, 4, uma);
+            if uma {
+                assert_eq!(freed, [0, 1]);
+            } else {
+                assert_eq!(freed, [0]);
+                assert!(staging.trim_idle(7, IDLE_MS - 1, IDLE_MS, 4, uma).is_empty());
+                assert_eq!(staging.trim_idle(7, IDLE_MS, IDLE_MS, 4, uma), [1]);
+            }
+        }
     }
 
     #[test]

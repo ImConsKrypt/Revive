@@ -181,6 +181,13 @@ static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+/// Subset of D3D12MA's allocated bytes belonging to title objects.
+/// These bytes are already included in `texheap::bytes()`.
+static TITLE_PIECES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn placed_title_texture(texture: &ID3D12Resource, bytes: u64) {
+    tag_counter(texture, &TITLE_PIECES, Pool::Textures, bytes);
+}
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -239,12 +246,21 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_counter(object, &BYTES[pool as usize][place as usize], pool, bytes);
+}
+
+fn tag_counter(object: &ID3D12Object, counter: &'static AtomicU64, pool: Pool, bytes: u64) {
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        counter,
+        bytes,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
+    counter.fetch_add(bytes, Ordering::Relaxed);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -255,15 +271,14 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     }
 }
 
-/// A counted object's pool, place and bytes: private data of the object, a
+/// A counted object's counter and bytes: private data of the object, a
 /// minimal COM object (its first field the table of `IUnknown`'s three
 /// methods) whose last release takes the bytes out.
 #[repr(C)]
 struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
-    pool: Pool,
-    place: Place,
+    counter: &'static AtomicU64,
     bytes: u64,
 }
 
@@ -305,9 +320,9 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `tag_counter`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            tag.counter.fetch_sub(tag.bytes, Ordering::Relaxed);
         }
         left
     }
@@ -338,6 +353,12 @@ impl Account {
     }
 }
 
+fn split_texture_pieces(taken: u64, title: u64) -> (u64, u64) {
+    // D3D12MA and COM accounting are sampled independently.
+    let title = title.min(taken);
+    (taken - title, title)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the
@@ -351,7 +372,9 @@ pub(crate) fn now() -> Account {
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
-    pools[Pool::Streamed as usize][Place::Card as usize] += taken;
+    let (streamed, title) = split_texture_pieces(taken, TITLE_PIECES.load(Ordering::Relaxed));
+    pools[Pool::Streamed as usize][Place::Card as usize] += streamed;
+    pools[Pool::Textures as usize][Place::Card as usize] += title;
     free[Place::Card as usize] += streamed_free;
     Account { pools, free, streamed_free }
 }
@@ -510,5 +533,22 @@ mod uma_place_tests {
         assert_eq!(place_for(&default, false), Place::Card);
         let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         assert_eq!(place_for(&upload, true), Place::Pc);
+    }
+
+    #[test]
+    fn title_placements_are_counted_exactly_once() {
+        for (taken, title, expected) in [
+            (0u64, 0u64, (0u64, 0u64)),
+            (1024, 0, (1024, 0)),
+            (1024, 256, (768, 256)),
+            (1024, 1024, (0, 1024)),
+            // Independent COM and allocator snapshots can briefly differ.
+            (512, 1024, (0, 512)),
+            (u64::MAX, 1, (u64::MAX - 1, 1)),
+        ] {
+            let actual = split_texture_pieces(taken, title);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.0 + actual.1, taken);
+        }
     }
 }

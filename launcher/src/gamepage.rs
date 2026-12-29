@@ -31,6 +31,16 @@ pub struct Fixed<'a> {
     pub args: &'a [String],
 }
 
+#[test]
+fn all_output_overrides_hide_only_the_affected_setting() {
+    for key in ["VICTORYX_RESOLUTION", "VICTORYX_NATIVE_OUTPUT", "victoryx_native_size"] {
+        let env = BTreeMap::from([(key.to_owned(), "2560x1440".to_owned())]);
+        let fixed = Fixed { env: &env, args: &[] };
+        assert!(GamePage::game_overridden("resolution", &fixed));
+        assert!(!GamePage::game_overridden("upscaler_mode", &fixed));
+    }
+}
+
 impl Fixed<'_> {
     /// `NAME=value` or `--flag value` when the launcher sets what goes first.
     fn first(&self, first: &str) -> Option<String> {
@@ -113,7 +123,8 @@ pub fn plain_help(key: &str) -> Option<&'static str> {
         "ds_triggers" => Some("Trigger resistance and rumble on a DualSense."),
         "ds_trigger_strength" => Some("How hard the DualSense triggers push back."),
         "ds_lightbar" => Some("The DualSense light bar's colour."),
-        "ds_haptics" => Some("Game haptics on the DualSense, over USB."),
+        "ds_haptics" => Some("DualSense audio and haptics over USB or Bluetooth."),
+        "ds_speaker_volume" => Some("Volume of calls and police radio on the DualSense."),
         "haptics_gain" => Some("Strength of the DualSense haptics."),
         "mfg_unlocker" => Some("Unlocks DLSS frame generation on RTX 30 cards. NVIDIA only."),
         "fg_backend" => Some("Who paces DLSS's extra frames. NVIDIA only."),
@@ -467,9 +478,15 @@ impl GamePage {
 
     /// Whether the launcher sets the setting's variable for the run (so the file's value is not used).
     pub fn game_overridden(key: &str, fixed: &Fixed) -> bool {
-        setting(key)
-            .and_then(|s| s.env)
-            .is_some_and(|v| fixed.first(v).is_some())
+        let Some(variable) = setting(key).and_then(|s| s.env) else { return false };
+        // Windows environment names ignore case. Both legacy output overrides
+        // take precedence over VICTORYX_RESOLUTION in the runtime.
+        fixed.env.keys().any(|name| {
+            name.eq_ignore_ascii_case(variable)
+                || (key == "resolution"
+                    && (name.eq_ignore_ascii_case("VICTORYX_NATIVE_OUTPUT")
+                        || name.eq_ignore_ascii_case("VICTORYX_NATIVE_SIZE")))
+        })
     }
 
     pub(crate) fn start_now(&self, o: &StartOption) -> String {

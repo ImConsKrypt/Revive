@@ -3,7 +3,8 @@
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
-//! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
+//! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance,
+//!   misses as 65504, the guide's "no hit")
 //! - Optional luminance-derived reactive mask fallback (`R8_UNORM`)
 //!
 //! Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
@@ -105,6 +106,7 @@ RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+static const float NO_HIT = 65504.0;
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -148,7 +150,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float hit = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        // The trace's misses (-1) and anything not a distance: "no hit", the
+        // largest half (the DLSS-RR guide's sky and miss value).
+        hit_out[id.xy] = (hit > 0.0 && hit < NO_HIT) ? hit : NO_HIT;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -247,6 +252,42 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
 pub(super) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
     pub view_format: u32,
+}
+
+/// The title's specular hit distance (`t4`) and the host layout it is in
+/// where the pass is recorded (`HostList::layout_now`).
+pub(super) struct Hit<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub layout: u32,
+}
+
+/// Whether the hit distance, in host layout `layout`, needs taking to a
+/// shader-resource layout for the pass and back after it: the trace leaves it
+/// in unordered access, which a shader resource view may not read.
+fn hit_needs_bracket(layout: u32) -> bool {
+    !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE)
+}
+
+/// Whether a list of this kind may read the hit distance from `layout`: a
+/// compute list none the direct queue alone has (`DIRECT_QUEUE_*`), whose
+/// barrier there would name another layout than the texture's.
+fn hit_readable(layout: u32, is_compute: bool) -> bool {
+    !is_compute || crate::barriers::sanitize_compute_layout(layout) == layout
+}
+
+/// The barriers taking the hit distance to a shader-resource layout ahead of
+/// the pass and back to `hit.layout` behind it (none where it holds one),
+/// sanitized for a compute list as the guides' are.
+fn hit_bracket(hit: &Hit<'_>, is_compute: bool) -> Option<[Texture; 2]> {
+    if !hit_needs_bracket(hit.layout) {
+        return None;
+    }
+    let mut both =
+        crate::barriers::around(hit.texture, crate::barriers::WHOLE, hit.layout, crate::barriers::ACCESS_SHADER_RESOURCE);
+    if is_compute {
+        crate::barriers::sanitize_compute_textures(&mut both);
+    }
+    Some(both)
 }
 
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
@@ -561,11 +602,11 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
     words
 }
 
-fn barriers_for(
-    outputs: &[Option<&ID3D12Resource>; 5],
-    is_compute: bool,
-) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
-    let (mut to_uav, mut to_srv): (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) =
+/// Room for the five guides' barriers and the hit distance's ([`hit_bracket`]).
+type Barriers = SmallVec<[Texture; 6]>;
+
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5], is_compute: bool) -> (Barriers, Barriers) {
+    let (mut to_uav, mut to_srv): (Barriers, Barriers) =
         outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip();
     if is_compute {
         crate::barriers::sanitize_compute_textures(&mut to_uav);
@@ -579,7 +620,7 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hit: Option<Hit<'_>>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
@@ -587,11 +628,12 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let hit_in = hit.and_then(|h| {
+    let hit = hit.filter(|h| hit_readable(h.layout, list.is_compute())).and_then(|h| {
         // SAFETY: live D3D12 resource.
-        let fmt = hit_srv_format(unsafe { h.GetDesc() }.Format)?;
+        let fmt = hit_srv_format(unsafe { h.texture.GetDesc() }.Format)?;
         Some((h, fmt))
     });
+    let hit_in = hit.as_ref().map(|(h, fmt)| (h.texture, *fmt));
     let color_in = color.and_then(|c| {
         // SAFETY: live D3D12 resource.
         let fmt = color_srv_format(unsafe { c.GetDesc() }.Format)?;
@@ -608,7 +650,11 @@ pub(super) fn record(
     }
     list.keep(&heap);
 
-    let (to_uav, to_srv) = barriers_for(&present, list.is_compute());
+    let (mut to_uav, mut to_srv) = barriers_for(&present, list.is_compute());
+    if let Some([to, back]) = hit.as_ref().and_then(|(h, _)| hit_bracket(h, list.is_compute())) {
+        to_uav.push(to);
+        to_srv.push(back);
+    }
     list.mark_work();
     record_textures7(&list.list7, &to_uav);
     // SAFETY: open command list, shader-visible descriptor ring heap & compiled root signature/PSO.
@@ -660,6 +706,36 @@ mod tests {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
+    }
+
+    #[test]
+    fn the_traces_misses_reach_the_guide_as_no_hit() {
+        let hit = block_after("if ((flags & 1u) != 0u) {");
+        assert!(SOURCE.contains("static const float NO_HIT = 65504.0;"), "the largest half");
+        assert!(hit.contains("hit_out[id.xy] = (hit > 0.0 && hit < NO_HIT) ? hit : NO_HIT;"));
+        // As the shader picks, NaN included: -1 (a miss), 0 and the
+        // infinities are no distance; a distance is kept.
+        let guide = |hit: f32| if hit > 0.0 && hit < 65504.0 { hit } else { 65504.0 };
+        for miss in [-1.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 70000.0] {
+            assert_eq!(guide(miss), 65504.0, "{miss}");
+        }
+        assert_eq!(guide(12.5), 12.5);
+    }
+
+    #[test]
+    fn the_hit_distance_is_bracketed_only_out_of_a_layout_a_view_may_read() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
+        // Where the trace leaves it: unordered access (and the direct queue's).
+        assert!(hit_needs_bracket(LAYOUT_UNORDERED_ACCESS));
+        assert!(hit_needs_bracket(20));
+        // Where the title took it to be read, or the common layout.
+        assert!(!hit_needs_bracket(LAYOUT_SHADER_RESOURCE));
+        assert!(!hit_needs_bracket(21));
+        assert!(!hit_needs_bracket(LAYOUT_COMMON));
+        // A compute list reads none of the direct queue's own layouts.
+        assert!(hit_readable(20, false) && hit_readable(21, false));
+        assert!(!hit_readable(20, true) && !hit_readable(21, true));
+        assert!(hit_readable(LAYOUT_UNORDERED_ACCESS, true) && hit_readable(LAYOUT_SHADER_RESOURCE, true));
     }
 
     #[test]
@@ -945,7 +1021,9 @@ mod tests {
                 for run in 0..=RUNS {
                     let list = host.new_list().unwrap();
                     list.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                    let _out = record(&list, size, kinds, &inputs, Some(&hit_res), Some(&color_res), None).unwrap();
+                    // Made in `ALL_SHADER_RESOURCE`: read with no bracket.
+                    let hit = Hit { texture: &hit_res, layout: crate::barriers::LAYOUT_SHADER_RESOURCE };
+                    let _out = record(&list, size, kinds, &inputs, Some(hit), Some(&color_res), None).unwrap();
                     list.list.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                     list.list.ResolveQueryData(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &readback, 0);
                     list.close();

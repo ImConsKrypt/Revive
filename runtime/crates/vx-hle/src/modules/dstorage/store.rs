@@ -23,9 +23,10 @@
 //! that fails is dropped from the index and decoded again.
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
-//! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `VICTORYX_DSTORAGE_CACHE_GB` of data
-//! (256 by default).
+//! decoded bytes; a result that does not fit is not stored (counted). One
+//! result per key waits there: the same one again, or one the store has, is
+//! not copied. The store stops taking entries at
+//! `VICTORYX_DSTORAGE_CACHE_GB` of data (256 by default).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -61,7 +62,7 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
-const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+const SCRATCH_RETAIN_CAP: usize = super::SCRATCH_RETAIN_MAX;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 64 << 10;
 /// Maximum entries and payload bytes coalesced into one index write + index lock
@@ -95,8 +96,6 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 static STATE: Aligned<AtomicU8> = Aligned(AtomicU8::new(OFF));
-/// Cleared when a write fails or the cap is reached: nothing more is stored.
-static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
 /// Hot cross-thread queue depth shared between dstorage workers and writer.
 static PENDING: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
@@ -114,11 +113,16 @@ static OVER_CAP: AtomicU64 = AtomicU64::new(0);
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 
-// Writer-thread-only counts and store size, isolated from worker counters.
+// The writer's counts and the store size, isolated from the workers' hot
+// counters (a worker adds to `DUPLICATES` only where it saves a copy).
 static STORED: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
+
+/// The keys whose results are held for the writer ([`Claim`]).
+static CLAIMED: Mutex<rustc_hash::FxHashSet<Key>> =
+    Mutex::new(rustc_hash::FxHashSet::with_hasher(rustc_hash::FxBuildHasher));
 
 // A growing map only stalls readers of the same shard. Adapted from
 // @fantastic-candy (`skuza-oss/vodka#2181`, GPL-3.0-or-later) for the batched writer.
@@ -135,6 +139,8 @@ struct Store {
     entries: AtomicU64,
     #[cfg(test)]
     checksummed_bytes: AtomicU64,
+    /// Cleared under the queue lock if startup or a write fails.
+    writing: AtomicBool,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -148,6 +154,7 @@ impl Store {
             entries: AtomicU64::new(0),
             #[cfg(test)]
             checksummed_bytes: AtomicU64::new(0),
+            writing: AtomicBool::new(true),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -179,6 +186,29 @@ impl Store {
         self.checksummed_bytes
             .fetch_add(bytes.len() as u64, Relaxed);
         vx_formats::deflate::crc32(0, bytes)
+    }
+
+    fn enqueue(&self, entry: Entry) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // The writer can stop between `keep` and `put`.
+        if !self.writing.load(Acquire) {
+            return;
+        }
+        queue.push_back(entry);
+        drop(queue);
+        self.wake.notify_one();
+    }
+
+    /// Workers can queue results while the index loads, even before a writer
+    /// starts. Close admission and detach the queue in one critical section.
+    fn stop_writing(&self) {
+        let abandoned = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.writing.store(false, Release);
+            std::mem::take(&mut *queue)
+        };
+        // Drop the payloads and give back their byte and key claims outside the lock.
+        drop(abandoned);
     }
 }
 
@@ -218,6 +248,7 @@ pub(crate) fn open(dir: PathBuf) {
     if STORE.set(store).is_err() {
         return;
     }
+    let Some(store) = STORE.get() else { return };
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
@@ -231,19 +262,20 @@ pub(crate) fn open(dir: PathBuf) {
                 );
             }
             crate::modules::placement::background_thread();
-            let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
                     STATE.store(READY, Release);
                     write(store, files);
                 }
                 Err(error) => {
+                    store.stop_writing();
                     STATE.store(FAILED, Release);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
+        store.stop_writing();
         STATE.store(FAILED, Release);
     }
 }
@@ -594,8 +626,7 @@ fn write(store: &Store, mut files: Files) {
         {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if !WRITING.load(Acquire) {
-                    queue.clear();
+                if !store.writing.load(Acquire) {
                     return;
                 }
                 if !queue.is_empty() {
@@ -607,9 +638,7 @@ fn write(store: &Store, mut files: Files) {
         }
         if let Err(error) = append_batch(store, &mut files, &batch, &mut write_buf, &mut index_buf) {
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            WRITING.store(false, Release);
-            queue.clear();
+            store.stop_writing();
             return;
         }
     }
@@ -738,6 +767,25 @@ impl Reader {
         self.open.as_ref().map(|(_, file)| file)
     }
 
+    /// Cache reads are optional. Use the worker scratch growth policy, but
+    /// treat an allocation failure as a transient miss.
+    fn take_scratch(&mut self, need: usize) -> Result<Vec<u8>, Unread> {
+        if self.scratch.len() >= need {
+            return Ok(std::mem::take(&mut self.scratch));
+        }
+        let size = match super::grown_scratch(self.scratch.capacity(), need) {
+            Some(size) => {
+                self.scratch = Vec::new();
+                size
+            }
+            None => need,
+        };
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).map_err(|_| Unread::Busy)?;
+        buf.resize(size, 0);
+        Ok(buf)
+    }
+
     fn return_scratch(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > self.scratch.capacity() {
             self.scratch = buf;
@@ -777,19 +825,55 @@ impl Drop for Stored {
 }
 
 /// Why a stored result was not served: this thread has no handle on the
-/// data file, or the record did not check (dropped from the index).
+/// data file, the read ran short of memory or system resources (the entry may
+/// be good and stays), or the record did not check (dropped from the index).
 enum Unread {
     NoReader,
+    Busy,
     Bad,
 }
 
-/// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
+impl Unread {
+    /// Dropping an entry for a passing shortage would have it decoded,
+    /// copied and appended a second time, just when memory is short.
+    fn from_error(error: &std::io::Error) -> Self {
+        if super::transient_read_error(error) { Unread::Busy } else { Unread::Bad }
+    }
+}
+
+/// The one result of a key that may be held for the writer; given back when
+/// dropped, which for a stored result is after its entry is in the index.
+struct Claim(Key);
+
+impl Claim {
+    fn take(key: Key) -> Option<Claim> {
+        // `then`, not `then_some`: a `Claim` made for a key already claimed
+        // would give the other holder's claim back when dropped.
+        CLAIMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+            .then(|| Claim(key))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIMED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Decoded bytes held for the writer; their room in its queue and their
+/// key's claim are given back when they are dropped.
+pub(crate) struct Kept(Vec<u8>, Option<Claim>);
 
 impl Drop for Kept {
     fn drop(&mut self) {
         PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        drop(self.1.take());
     }
 }
 
@@ -815,14 +899,22 @@ impl Wanted<'_> {
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
                 Some(stored)
             }
-            Err(Unread::NoReader) => {
-                UNREADY.fetch_add(1, Relaxed);
+            Err(why) => {
+                self.unread(store, loc, &why);
                 None
             }
-            Err(Unread::Bad) => {
+        }
+    }
+
+    /// Counts a result that was not served, and drops a bad one's entry.
+    fn unread(&self, store: &Store, loc: Loc, why: &Unread) {
+        match why {
+            Unread::NoReader | Unread::Busy => {
+                UNREADY.fetch_add(1, Relaxed);
+            }
+            Unread::Bad => {
                 BAD.fetch_add(1, Relaxed);
                 store.evict(&self.key, loc);
-                None
             }
         }
     }
@@ -833,23 +925,17 @@ impl Wanted<'_> {
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
-            let mut record = std::mem::take(&mut reader.scratch);
+            let mut record = reader.take_scratch(need)?;
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
-                return (Vec::new(), None);
+                return Err(Unread::NoReader);
             };
-            if record.len() < need {
-                record.resize(need, 0);
-            }
-            let ok = super::io::read_exact_at(file, &mut record[..need], loc.offset).is_ok();
-            (record, Some(ok))
-        });
-        let Some(read) = read else {
-            return Err(Unread::NoReader);
-        };
+            let read = super::io::read_exact_at(file, &mut record[..need], loc.offset);
+            Ok((record, read))
+        })?;
         let start = RECORD_HEAD + loc.path_len as usize;
         let slice = &record[..need];
-        let ok = read
+        let ok = read.is_ok()
             && slice[..4] == RECORD_MAGIC.to_le_bytes()
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
@@ -859,17 +945,30 @@ impl Wanted<'_> {
             Ok(Stored { record, start, end: need })
         } else {
             READER.with(|cell| cell.borrow_mut().return_scratch(std::mem::take(&mut record)));
-            Err(Unread::Bad)
+            Err(read.err().map_or(Unread::Bad, |error| Unread::from_error(&error)))
         }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
+    /// A copy of `bytes` for the writer, if its queue has room for them and
+    /// neither it nor the store has this result already.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
+        let store = STORE.get()?;
+        if !store.writing.load(Acquire) {
             return None;
         }
         if FULL.load(Relaxed) {
             OVER_CAP.fetch_add(1, Relaxed);
+            return None;
+        }
+        self.keep_in(store, bytes)
+    }
+
+    fn keep_in(&self, store: &Store, bytes: &[u8]) -> Option<Kept> {
+        // Claimed before the lookup: the writer publishes an entry before its
+        // claim is given back, so a result it has is seen by one or the other.
+        let claim = Claim::take(self.key);
+        if claim.is_none() || store.lookup(&self.key).is_some() {
+            DUPLICATES.fetch_add(1, Relaxed);
             return None;
         }
         let n = bytes.len() as u64;
@@ -878,25 +977,27 @@ impl Wanted<'_> {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        // The copy is optional: with no memory for it the result is not
+        // stored, instead of an abort.
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(bytes.len()).is_err() {
+            PENDING.fetch_sub(n, Relaxed);
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        }
+        copy.extend_from_slice(bytes);
+        Some(Kept(copy, claim))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
         let Some(store) = STORE.get() else { return };
-        let entry = Entry {
+        store.enqueue(Entry {
             key: self.key,
             path: self.file.path.clone(),
             bytes,
-        };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        });
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -933,15 +1034,15 @@ pub(crate) fn report() {
         OFF => "off",
         LOADING => "being read",
         READY if FULL.load(Relaxed) => "full",
-        READY if !WRITING.load(Acquire) => "on, not writing",
+        READY if STORE.get().is_some_and(|s| !s.writing.load(Acquire)) => "on, not writing",
         READY => "on",
         _ => "failed",
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
-         not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
+         not looked up: memory source {}, store not readable {}, file not known {}; stored {} ({:.1} MB), \
+         already stored or queued {}, not stored: no room for the writer's copy {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
@@ -1029,7 +1130,7 @@ mod tests {
         Entry {
             key,
             path: file.path.clone(),
-            bytes: Kept(payload),
+            bytes: Kept(payload, None),
         }
     }
 
@@ -1137,6 +1238,18 @@ mod tests {
     }
 
     #[test]
+    fn reader_allocation_failure_is_busy_and_preserves_normal_scratch() {
+        let mut reader = Reader::new();
+        reader.scratch = vec![0; 4096];
+        let held = reader.scratch.as_ptr();
+        // An impossible capacity reliably exercises the failure path without
+        // exhausting the machine's memory.
+        assert!(matches!(reader.take_scratch(usize::MAX), Err(Unread::Busy)));
+        let normal = reader.take_scratch(2048).ok().expect("reuse normal scratch");
+        assert_eq!(normal.as_ptr(), held);
+    }
+
+    #[test]
     fn reader_recovers_after_transient_open_failure() {
         let dir = TempDir::new("recover");
         let store = Store::new(&dir.0, 16 << 20);
@@ -1188,6 +1301,95 @@ mod tests {
         assert!(w_a.get_from(&store).is_none());
         assert!(store.lookup(&e_a.key).is_none());
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn a_result_is_copied_once_until_stored_and_again_after_eviction() {
+        let dir = TempDir::new("claim");
+        let store = Store::new(&dir.0, 1 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        // Claims are the process's: a path no other test uses.
+        let file = fake_file("claimed-once.pak");
+        let payload = vec![0x44u8; 4096];
+        let wanted = Wanted { key: fake_key(&file, 0x100, 4096), file: &file };
+        let other = Wanted { key: fake_key(&file, 0x200, 4096), file: &file };
+
+        let first = wanted.keep_in(&store, &payload).expect("first copy");
+        assert!(wanted.keep_in(&store, &payload).is_none(), "already held");
+        assert!(wanted.keep_in(&store, &payload).is_none(), "a refusal leaves the holder's claim");
+        assert!(other.keep_in(&store, &payload).is_some(), "another key is not held back");
+        // A request that fails after its copy does not keep the key.
+        drop(first);
+        let bytes = wanted.keep_in(&store, &payload).expect("claim given back");
+
+        let entry = Entry { key: wanted.key, path: file.path.clone(), bytes };
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        assert!(wanted.keep_in(&store, &payload).is_none(), "stored, still held");
+        drop(entry);
+        assert!(wanted.keep_in(&store, &payload).is_none(), "stored");
+        assert_eq!(wanted.get_from(&store).unwrap().bytes(), payload.as_slice());
+
+        store.evict(&wanted.key, store.lookup(&wanted.key).unwrap());
+        assert!(wanted.keep_in(&store, &payload).is_some(), "an evicted result is stored again");
+    }
+
+    #[test]
+    fn failed_startup_releases_queued_racing_and_late_results() {
+        let store = Store::new(Path::new("unused"), 1 << 20);
+        let file = fake_file("failed-startup.pak");
+        let held = |offset| {
+            let key = fake_key(&file, offset, 64);
+            let wanted = Wanted { key, file: &file };
+            let bytes = wanted.keep_in(&store, &[7; 64]).expect("held during load");
+            Entry { key, path: file.path.clone(), bytes }
+        };
+        let (queued, racing, late) = (held(0), held(64), held(128));
+        let keys = [queued.key, racing.key, late.key];
+        store.enqueue(queued);
+        assert!(Claim::take(keys[0]).is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.enqueue(racing));
+            store.stop_writing();
+        });
+        assert!(!store.writing.load(Acquire));
+        assert!(Claim::take(keys[2]).is_none(), "late producer still owns its copy");
+        store.enqueue(late);
+        assert!(store.queue.lock().unwrap().is_empty());
+        // Kept::drop returns PENDING bytes before releasing each key. Other
+        // tests also use PENDING, so check only these requests' claims.
+        for key in keys {
+            assert!(Claim::take(key).is_some(), "a failed store retained a copy");
+        }
+    }
+
+    #[test]
+    fn a_resource_shortage_keeps_the_entry_and_a_short_file_drops_it() {
+        let dir = TempDir::new("shortage");
+        let store = Store::new(&dir.0, 1 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let file = fake_file("shortage.pak");
+        let payload = vec![0x66u8; 4096];
+        let entry = make_entry(&file, 0x100, payload.clone());
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        let wanted = Wanted { key: entry.key, file: &file };
+        let loc = store.lookup(&entry.key).unwrap();
+
+        // ERROR_NO_SYSTEM_RESOURCES, ERROR_COMMITMENT_LIMIT.
+        for code in [1450, 1455] {
+            let why = Unread::from_error(&std::io::Error::from_raw_os_error(code));
+            assert!(matches!(why, Unread::Busy));
+            wanted.unread(&store, loc, &why);
+        }
+        assert_eq!(wanted.get_from(&store).expect("still served").bytes(), payload.as_slice());
+
+        // ERROR_CRC is no passing shortage.
+        assert!(matches!(
+            Unread::from_error(&std::io::Error::from_raw_os_error(23)),
+            Unread::Bad
+        ));
+        files.data.set_len(loc.offset + loc.record_len() - 1).unwrap();
+        assert!(wanted.get_from(&store).is_none());
+        assert!(store.lookup(&entry.key).is_none());
     }
 
     #[test]

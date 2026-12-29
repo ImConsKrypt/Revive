@@ -197,8 +197,7 @@ pub fn spawn(spec: Spec, wake: Wake) -> anyhow::Result<Running> {
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("starting {}: {e}", spec.program.display()))?;
-    let job = Arc::new(Job::new(spec.kill_on_close));
-    job.assign(&child);
+    let job = Arc::new(guard_child(&child, spec.kill_on_close));
     let (tx, rx) = channel();
     let log = open_log(&spec).map(|f| Arc::new(Mutex::new(f)));
     let pid = child.id();
@@ -297,8 +296,16 @@ pub fn output(program: &Path, args: &[&str]) -> Option<String> {
 
 // ---------------------------------------------------------------------------
 
+/// Keep this guard in the supervisor until the child exits. Windows closes
+/// its job handle even if the launcher exits before cancellation completes.
+pub(crate) fn guard_child(child: &std::process::Child, kill_on_close: bool) -> Job {
+    let job = Job::new(kill_on_close);
+    job.assign(child);
+    job
+}
+
 #[cfg(windows)]
-struct Job(windows::Win32::Foundation::HANDLE);
+pub(crate) struct Job(windows::Win32::Foundation::HANDLE);
 
 // SAFETY: a job handle may be used from any thread.
 #[cfg(windows)]
@@ -367,7 +374,7 @@ impl Drop for Job {
 }
 
 #[cfg(not(windows))]
-struct Job;
+pub(crate) struct Job;
 #[cfg(not(windows))]
 impl Job {
     fn new(_: bool) -> Self {

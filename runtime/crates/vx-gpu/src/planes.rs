@@ -63,6 +63,16 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // FP16 scRGB stores linear light, including values above SDR white.
+    if ((flags & 4u) != 0u) {
+        if ((flags & 8u) != 0u) {
+            float3 lo = col.rgb / 12.92;
+            float3 hi = pow((max(col.rgb, 0.0) + 0.055) / 1.055, 2.4);
+            col.rgb = lerp(hi, lo, step(col.rgb, 0.04045)) * (paper_white_nits / 80.0);
+        }
+        col.rgb *= exposure_mul;
+        return col;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -339,6 +349,33 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// The first UI plane of a separate frame-generation texture overwrites
+/// its target, but still uses UI colour, exposure and viewport rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    Scene,
+    FirstUi,
+    Overlay,
+}
+
+impl Layer {
+    fn flags(self, linear: bool, hdr: bool, viewed: DXGI_FORMAT) -> u32 {
+        if linear {
+            // sRGB views have already been decoded by the sampler.
+            let encoded_ui = self != Self::Scene && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+            4 | if encoded_ui { 8 } else { 0 }
+        } else if hdr && self != Self::Scene {
+            2
+        } else {
+            u32::from(hdr)
+        }
+    }
+
+    fn exposure(self, ev: f32) -> f32 {
+        if self == Self::Scene { ev.exp2() } else { 1.0 }
+    }
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -347,8 +384,9 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
-    blend: bool,
+    layer: Layer,
 ) -> bool {
+    let blend = layer == Layer::Overlay;
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -373,15 +411,10 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
+        let exposure_mul = layer.exposure(exposure_ev());
+        let linear = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let paper_white = if linear { crate::hdr::linear_ui_white() } else { crate::hdr::paper_white() };
+        let flags = layer.flags(linear, hdr, viewed);
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -393,7 +426,7 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
+        if layer != Layer::Scene && !crate::hud_layout::active()
             && vx_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
@@ -402,7 +435,9 @@ pub(crate) fn record(
                 vp.Width = width;
             }
         }
-        if !blend && window_viewport.is_some() {
+        if layer == Layer::FirstUi && (window_viewport.is_some() || vp.Width != size[0] as f32) {
+            list.ClearRenderTargetView(target, &[0.0; 4], None);
+        } else if layer == Layer::Scene && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
@@ -417,6 +452,21 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_ui_uses_the_same_colour_rules_as_composited_ui() {
+        for ui in [Layer::FirstUi, Layer::Overlay] {
+            assert_eq!(ui.exposure(1.0), 1.0);
+            assert_eq!(ui.flags(true, true, DXGI_FORMAT_R8G8B8A8_UNORM), 4 | 8);
+            assert_eq!(ui.flags(true, false, DXGI_FORMAT_B8G8R8A8_UNORM), 4 | 8);
+            assert_eq!(ui.flags(true, true, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), 4);
+            assert_eq!(ui.flags(false, true, DXGI_FORMAT_R8G8B8A8_UNORM), 2);
+            assert_eq!(ui.flags(false, false, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+        }
+        assert_eq!(Layer::Scene.exposure(1.0), 2.0);
+        assert_eq!(Layer::Scene.flags(true, true, DXGI_FORMAT_R16G16B16A16_FLOAT), 4);
+        assert_eq!(Layer::Scene.flags(false, true, DXGI_FORMAT_R10G10B10A2_UNORM), 1);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

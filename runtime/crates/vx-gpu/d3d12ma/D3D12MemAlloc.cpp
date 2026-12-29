@@ -4846,6 +4846,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
 // vx-gpu: whether the last search of `CreateAllocationRequest` below leaves out the lists that cannot
 // hold the allocation (`vx_d3d12ma_create`, VICTORYX_TEXHEAP_FAST_SEARCH); false: every list, as released.
 std::atomic<bool> g_VxNarrowSearch{true};
+// vx-gpu: when true (VRAM usage above the proactive residency watermark), `BlockVector::Free` immediately
+// releases newly emptied heaps to WDDM instead of retaining one idle empty block per pool.
+std::atomic<bool> g_VxTrimEmptyOnFree{false};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -5845,6 +5848,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    UINT64 TrimEmptyBlocks();
 
     HRESULT CreateResource(
         UINT64 size,
@@ -6159,6 +6163,7 @@ public:
 
     HRESULT Init();
     void GetStatistics(Statistics& outStats);
+    UINT64 TrimEmptyBlocks();
     void CalculateStatistics(DetailedStatistics& outStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
     void SetName(LPCWSTR Name);
@@ -8734,11 +8739,12 @@ void BlockVector::Free(Allocation* hAllocation)
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
+        const bool trimOnFree = budgetExceeded || g_VxTrimEmptyOnFree.load(std::memory_order_relaxed);
         // pBlock became empty after this deallocation.
         if (pBlock->m_pMetadata->IsEmpty())
         {
             // Already has empty Allocation. We don't want to have two, so delete this one.
-            if ((m_HasEmptyBlock || budgetExceeded) &&
+            if ((m_HasEmptyBlock || trimOnFree) &&
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
@@ -8772,6 +8778,44 @@ void BlockVector::Free(Allocation* hAllocation)
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
+}
+
+UINT64 BlockVector::TrimEmptyBlocks()
+{
+    Vector<NormalBlock*> blocksToDelete(m_hAllocator->GetAllocs());
+    UINT64 freedBytes = 0;
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+
+        for (size_t i = m_Blocks.size(); i-- > 0 && m_Blocks.size() > m_MinBlockCount; )
+        {
+            NormalBlock* pBlock = m_Blocks[i];
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                freedBytes += pBlock->GetSize();
+                blocksToDelete.push_back(pBlock);
+                m_Blocks.remove(i);
+            }
+        }
+
+        m_HasEmptyBlock = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i]->m_pMetadata->IsEmpty())
+            {
+                m_HasEmptyBlock = true;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < blocksToDelete.size(); ++i)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), blocksToDelete[i]);
+    }
+
+    return freedBytes;
 }
 
 HRESULT BlockVector::CreateResource(
@@ -9811,6 +9855,11 @@ void PoolPimpl::GetStatistics(Statistics& outStats)
     m_CommittedAllocations.AddStatistics(outStats);
 }
 
+UINT64 PoolPimpl::TrimEmptyBlocks()
+{
+    return m_BlockVector ? m_BlockVector->TrimEmptyBlocks() : 0;
+}
+
 void PoolPimpl::CalculateStatistics(DetailedStatistics& outStats)
 {
     ClearDetailedStatistics(outStats);
@@ -10175,6 +10224,12 @@ void Pool::GetStatistics(Statistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetStatistics(*pStats);
+}
+
+UINT64 Pool::TrimEmptyBlocks()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->TrimEmptyBlocks();
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

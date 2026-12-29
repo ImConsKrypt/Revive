@@ -1066,6 +1066,18 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Only very large regular sections participate in this Windows experiment.
+/// The separate alias-pool path still reserves without committing on map.
+fn reserve_large_section(size: usize, requested: bool, wine: bool) -> bool {
+    requested && !wine && size >= 1024 * MIB
+}
+
+fn lazy_physical_commit(size: usize) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| std::env::var("VICTORYX_PHYSICAL_SEC_RESERVE").as_deref() == Ok("1"));
+    enabled && reserve_large_section(size, enabled, super::placement::on_wine())
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1100,9 +1112,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let lazy = !pool && lazy_physical_commit(size);
+    let mut handle = if pool || lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    // A failed experimental reservation must still try the regular path.
+    let mut whole = !pool && !lazy && !handle.is_null();
+    if lazy && handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, %error, "physical pages: reservation failed, trying whole section");
+        handle = make(SEC_COMMIT);
+        whole = !handle.is_null();
+    } else if lazy {
+        tracing::info!(n, mib = size / MIB, "physical pages: reserved, committing on map");
+    }
+    if !pool && !lazy && !whole {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1651,10 +1673,18 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // Still not: page by page, each inside the placeholder that holds it.
     if view.Value as usize != base && len > PAGE {
         vx_gpu::title_memory_view_short(vx_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
-            let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
-        });
+        let mut ok = true;
+        for k in 0..len / PAGE {
+            let at = base + k * PAGE;
+            // Do not request further new pages after failure, but still
+            // restore a neighbour that was lifted to the right of them.
+            if !ok && (fresh.0..fresh.1).contains(&at) {
+                continue;
+            }
+            let page = Slice { index: slice.index + k, section: slice.section.clone() };
+            ok &= map(physical, at, PAGE, page, fresh);
+        }
+        return ok;
     }
     if view.Value as usize != base {
         tracing::warn!(
@@ -1667,15 +1697,27 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     }
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
-    if !commit(base, len, &slice) {
+    // Neighbours lifted for a join and the surviving sides of a cut
+    // already have backing in the section. Only commit the added pages.
+    let (from, to) = fresh_span(base, len, fresh);
+    if from < to && !commit(from, to - from, &slice, (from - base) / PAGE) {
         // SAFETY: the view just mapped, back to a placeholder.
         if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
             physical.placeholders.one(base, len);
+            // Recover only the views lifted by map_joined. No new pages or
+            // recursive commit attempts are needed for these old mappings.
+            for (at, end) in [(base, from), (to, base + len)] {
+                if at < end {
+                    let old = Slice { index: slice.index + (at - base) / PAGE, section: slice.section.clone() };
+                    if !map(physical, at, end - at, old, (at, at)) {
+                        tracing::warn!(at, end, "physical pages: could not restore a neighbouring view");
+                    }
+                }
+            }
         }
         return false;
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
-    let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
         vx_gpu::title_memory_remapped(from, to - from);
     }
@@ -1687,12 +1729,19 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// Only the intersection of this view with the new mapping needs backing.
+/// A page-at-a-time fallback can be wholly outside the new interval.
+fn fresh_span(base: usize, len: usize, fresh: (usize, usize)) -> (usize, usize) {
+    (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len))
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
-fn commit(base: usize, len: usize, slice: &Slice) -> bool {
+fn commit(base: usize, len: usize, slice: &Slice, offset_pages: usize) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
+    let first = slice.index + offset_pages;
+    let pages = first..first + len.div_ceil(PAGE);
     if slice.section.4 {
         return true;
     }
@@ -1700,7 +1749,7 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
+    // SAFETY: `[base, base + len)` lies within a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
@@ -2232,6 +2281,39 @@ mod tests {
         // Without one made since, the released one is forgotten.
         forget_walked_out(&[(base, second)], &walked);
         assert!(!reservations().contains_key(&base));
+    }
+
+    #[test]
+    fn a_join_commits_only_the_new_pages_in_the_section() {
+        for left in 0..=64usize {
+            for right in 0..=64 - left {
+                let base = 17 * PAGE;
+                let size = (left + 1 + right) * PAGE;
+                let fresh = (base + left * PAGE, base + (left + 1) * PAGE);
+                let (from, to) = fresh_span(base, size, fresh);
+                assert_eq!((from - base) / PAGE, left);
+                assert_eq!(to - from, PAGE);
+                assert_eq!(base + size - to, right * PAGE);
+                // The exact same interval on the page-by-page fallback.
+                let mut total = 0;
+                for at in (base..base + size).step_by(PAGE) {
+                    let (a, b) = fresh_span(at, PAGE, fresh);
+                    total += b - a;
+                }
+                assert_eq!(total, PAGE);
+                assert_eq!(fresh_span(base, size, (base, base)), (base, base));
+            }
+        }
+    }
+
+    #[test]
+    fn large_section_reservation_is_explicit_and_native_only() {
+        let gib = 1024 * MIB;
+        assert!(!reserve_large_section(6 * gib, false, false));
+        assert!(!reserve_large_section(6 * gib, true, true));
+        assert!(!reserve_large_section(gib - PAGE, true, false));
+        assert!(reserve_large_section(gib, true, false));
+        assert!(reserve_large_section(6 * gib, true, false));
     }
 
     /// Physical pages count from their allocation to their release, a page

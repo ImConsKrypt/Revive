@@ -47,11 +47,9 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// How [`alias`] copies into one placed view's texture, decided at its
-/// first copy.
+/// first copy from a texture of the format written ([`planned`]).
 struct Plan {
-    /// The formats written and read (the host's), for the diagnostics count
-    /// ([`alias_counted`]).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    /// The formats written and read (the host's) the plan was made for.
     formats: [i32; 2],
     /// Whether the two textures are alike but for the format.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -63,6 +61,15 @@ struct Plan {
 
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<crate::host::FastMap<usize, Arc<Plan>>>> = Mutex::new(None);
+
+/// The plan kept for the placed view's texture `placed`, if it was made for
+/// `formats` (written, read). A placed view's texture lives for the run,
+/// but the title may release the written texture in its memory and make one
+/// of another format there: the old plan's footprints (or its direct copy)
+/// name the old format, and a copy by them is not a valid one.
+fn planned(map: &crate::host::FastMap<usize, Arc<Plan>>, placed: usize, formats: [i32; 2]) -> Option<Arc<Plan>> {
+    map.get(&placed).filter(|plan| plan.formats == formats).cloned()
+}
 
 /// `VICTORYX_ALIAS_DIRECT=1` (default off): a placed view's texture alike
 /// to the written one but for a format of the same copy family
@@ -265,15 +272,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     let (to, from) = (&placed_copy.texture, &source_copy.texture);
     let Some(host) = host() else { return false };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let formats = [of_from.Format.0, of_to.Format.0];
     let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(Default::default);
-        match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
+        match planned(map, placed as usize, formats) {
+            Some(plan) => plan,
             None => 'made: {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                let (formats, alike) = ([of_from.Format.0, of_to.Format.0], alike_but_format(&of_from, &of_to));
+                let alike = alike_but_format(&of_from, &of_to);
                 if alias_direct() && copied_directly(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
@@ -327,13 +335,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         Some(&mut bytes[1]),
                     );
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let footprints_match = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if bytes[0] == 0 || bytes[0] != bytes[1] || !footprints_match {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -846,6 +854,30 @@ mod alias_tests {
             let (read, dest) = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
             assert_eq!(seen, [(0, shading, copy, read, dest), (parts, copy, shading, dest, read)]);
         }
+    }
+
+    /// A placed view's texture outlives the written texture in its memory:
+    /// when one of another format (of the same texel width) takes its place,
+    /// the plan made for the first is not used for the second.
+    #[test]
+    fn a_copy_plan_serves_only_the_formats_it_was_made_for() {
+        use super::{Plan, planned};
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let view = DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0;
+        let (first, second) = (DXGI_FORMAT_R32_UINT.0, DXGI_FORMAT_R11G11B10_FLOAT.0);
+        let plan = |written| Arc::new(Plan { formats: [written, view], alike: true, through: None });
+        let mut map = crate::host::FastMap::default();
+        let kept = plan(first);
+        map.insert(1usize, kept.clone());
+        assert!(planned(&map, 1, [first, view]).is_some_and(|p| Arc::ptr_eq(&p, &kept)));
+        assert!(planned(&map, 1, [second, view]).is_none(), "the written texture was replaced");
+        assert!(planned(&map, 1, [first, second]).is_none(), "another format read");
+        assert!(planned(&map, 2, [first, view]).is_none(), "another view");
+        // The plan made for the new texture takes the old one's place.
+        map.insert(1, plan(second));
+        assert!(planned(&map, 1, [second, view]).is_some());
+        assert!(planned(&map, 1, [first, view]).is_none());
     }
 
     /// `VICTORYX_ALIAS_DIRECT`: only textures alike but for formats of one

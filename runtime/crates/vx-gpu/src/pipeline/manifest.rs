@@ -54,6 +54,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_KEEP_SRV_LAYOUT",
     "VICTORYX_NIGHT_WINDOW_BARRIER",
     "VICTORYX_WINDOW_FENCE",
+    "VICTORYX_EXPOSURE_WAIT",
+    "VICTORYX_TEST_EXPOSURE_EMPTY",
+    "VICTORYX_OWN_THREADS",
     "VICTORYX_REFLECTION_ORDER",
     // The CPU water pass order has no effect on a pipeline description.
     "VICTORYX_WATER_DISTURBER_ORDER",
@@ -88,6 +91,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_QUAD_PREWARM",
     "VICTORYX_QUAD_VARIANT_WAIT",
     "VICTORYX_PIPELINE_WAIT_MS",
+    "VICTORYX_PIPELINE_WAIT_MOST_S",
+    "VICTORYX_COMPILE_ROOM",
     "VICTORYX_PIPELINE_HOLD_PRIORITY",
     "VICTORYX_WAIT_BOOST",
     "VICTORYX_PIPELINE_BLOBS_MEMORY_MB",
@@ -108,6 +113,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_LAZY_PIPELINES",
     "VICTORYX_PIPELINE_ASK_AHEAD",
     "VICTORYX_BG_PROCESSING",
+    "VICTORYX_D3D_BG_WATCH",
     "VICTORYX_GPU_DETILE",
     "VICTORYX_TEX_BLOCK_MB",
     "VICTORYX_BARRIERS_TITLE_SYNC_NONE",
@@ -134,6 +140,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_RELAY_PRIORITY",
     "VICTORYX_RT_FAST_TRACE",
     "VICTORYX_RT_TLAS_FAST_BUILD",
+    "VICTORYX_RT_BLAS_CACHE",
     "VICTORYX_COPY_ENHANCED_BARRIER",
     "VICTORYX_ALIAS_SHARE",
     "VICTORYX_UMA",
@@ -143,14 +150,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_FSR_FG_VERSION",
     "VICTORYX_FSR_AUTO_EXPOSURE",
     "VICTORYX_FSR_PRE_EXPOSURE",
+    "VICTORYX_MOCHI_PATH", "VICTORYX_XESS_PATH", "VICTORYX_XESS_JITTER", "VICTORYX_XESS_FG",
+    "VICTORYX_FSR_VELOCITY_FACTOR", "VICTORYX_FSR_REACTIVE_SCALE",
+    "VICTORYX_FSR_SHADING_CHANGE_SCALE", "VICTORYX_FSR_ACCUMULATION_ADDED", "VICTORYX_FSR_MIN_DISOCCLUSION",
     "VICTORYX_DEFER_UPSCALER_RESET",
     "VICTORYX_DLSS_PATH",
+    "VICTORYX_NATIVE_DENOISER",
     "VICTORYX_FG_HUDLESS",
     "VICTORYX_FG_HUDLESS_SKIP_PLANES",
     "VICTORYX_FG_CADENCE_GATE",
     "VICTORYX_FG_GAP_CUT",
     "VICTORYX_FG_CARRY_RESET",
     "VICTORYX_FSR_FG_METERS",
+    // AMD frame generation's picture texture and its depth and motion made
+    // anew (`fsrfg`, `fsrfg::earlier`): our own textures and pass, made
+    // when the generator is, never the title's pipelines.
+    "VICTORYX_FSR_FG_PLAIN_PICTURE",
+    "VICTORYX_FSR_FG_CAR_GHOSTS",
+    // The rest of a present without a world (`loading_rest`): a sleep on
+    // the title's present thread.
+    "VICTORYX_LOADING_REST",
     "VICTORYX_ANTILAG2",
     "VICTORYX_EVEN_PACING",
     "VICTORYX_SECONDARY_BIAS",
@@ -167,6 +186,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_SEND_AS_PREPARED_PARTS",
     "VICTORYX_SEND_AS_PREPARED_MIN_WEIGHT",
     "VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT",
+    "VICTORYX_SEND_AS_PREPARED_REFILL",
     "VICTORYX_SUBMIT_AHEAD",
     "VICTORYX_DEFER_LISTS",
     "VICTORYX_THIN_THREADS",
@@ -190,9 +210,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_STACKS_AT_KILL",
     "VICTORYX_CPU_SAMPLES",
     "VICTORYX_TITLE_MEMORY",
+    "VICTORYX_PHYSICAL_SEC_RESERVE",
     "VICTORYX_HOST_RAM_FLOOR_MB",
     "VICTORYX_PLACE_LIMIT",
     "VICTORYX_PLACE_AT_RESET",
+    "VICTORYX_VRAM_WATERMARK_PCT",
+    "VICTORYX_TEXTURES_FOR_SCREEN",
+    "VICTORYX_RAY_SCENE_REST",
     "VICTORYX_MEMORY_ORPHANS",
     "VICTORYX_DS_TRIGGERS",
     "VICTORYX_DS_HAPTICS",
@@ -203,6 +227,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_CONTROLS_INI",
     "VICTORYX_MOUSE_CAMERA",
     "VICTORYX_PRESENT_QUEUE",
+    "VICTORYX_ONE_QUEUE",
+    "VICTORYX_SINGLE_QUEUE",
     "VICTORYX_ASYNC_COMPUTE_QUEUE",
     "VICTORYX_AUDIO_LOCK",
     "VICTORYX_OWNERLESS_VIEWS",
@@ -233,6 +259,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_GPU_TIMING",
     "VICTORYX_BENCH",
     "VICTORYX_BENCH_COORDS",
+    // Recording a run to a different file changes instrumentation only.
+    // Keep the same pipeline mappings across repeated captures.
+    "VICTORYX_BENCH_CSV",
     // The view-age switch (`texevents`, larpcity/larp#5655): whether a streamed
     // texture's view is made ahead and its slot held, or young ones only
     // counted. Read at record time and reaches no pipeline description, so an
@@ -248,15 +277,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_SPLIT_FIXES",
     // batch B5
     "VICTORYX_SPARSE_COALESCE",
+    "VICTORYX_SPARSE_GEOM_SYNC",
     "VICTORYX_PAGER_SLOT_REST",
     "VICTORYX_HEAP_GROW_ONE",
     "VICTORYX_HEAP_HOLD_S",
+    "VICTORYX_HEAP_ROOM_WAKES",
     "VICTORYX_LOOSE_UNLOCKED_MAKE",
     "VICTORYX_ONE_MAKER",
     "VICTORYX_MIRROR_SLABS",
     // batch B6: texture streaming. Which upload memory is cut, who reads a
     // fill and when, which lock a slot's teardown takes, where a read
     // buffer's memory comes from: none reaches a pipeline description.
+    "VICTORYX_UPLOAD_HEAP_HOLD",
     "VICTORYX_UPLOAD_HOLD_S",
     "VICTORYX_TEXEVENTS_SHOWN_BIT",
     "VICTORYX_STORAGE_WRITES_AHEAD",
@@ -280,7 +312,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_DENORMALS",
     "VICTORYX_DSTORAGE_CACHE_CHECK",
     "VICTORYX_DSTORAGE_CACHE_GB",
+    "VICTORYX_DS_BT_SPEAKER_VOLUME",
     "VICTORYX_DS_LIGHTBAR",
+    "VICTORYX_DS_SPEAKER",
+    "VICTORYX_DS_SPEAKER_GAIN_DB",
     "VICTORYX_DS_TOUCHPAD",
     "VICTORYX_DS_TRIGGER_RUMBLE",
     "VICTORYX_DS_TRIGGER_STRENGTH",
@@ -367,6 +402,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_VEHICLE_POOL_LOCK",
     "VICTORYX_GLOBAL_TABLE_RECHECK",
     "VICTORYX_TTAS_SPINFIX",
+    // The pool of the world's things made larger, the places where the title ends over
+    // what it does not look at, and the limit for a crashed process: title code and the
+    // loader alone, none reaches a pipeline description.
+    "VICTORYX_OBJECT_ROOM",
+    "VICTORYX_TITLE_ENDS",
+    "VICTORYX_CRASH_EXIT_S",
     // batch B4
     "VICTORYX_SMART_SPLIT",
     "VICTORYX_SLOT_TWO_PHASE",
@@ -409,9 +450,20 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where stdout and stderr go (the app's `pipe_relay`); read before
     // anything else, reaches no pipeline description.
     "VICTORYX_PIPE_RELAY",
-    // Depth twins (`crate::resource::twin_trim`): read at texture making and
-    // record time; no pipeline description sees it.
+    // Depth twins (`crate::resource::twin_trim`, `twin_sync`, `twin_predicate`)
+    // and read-only title texture placement (`VICTORYX_PLACE_TITLE_TEXTURES`):
+    // read at texture making, record, and submit time; no pipeline description
+    // sees them.
     "VICTORYX_TWIN_TRIM",
+    "VICTORYX_TWIN_SYNC",
+    "VICTORYX_TWIN_PREDICATE",
+    "VICTORYX_TWIN_OVERWRITE_SKIP",
+    "VICTORYX_PLACE_TITLE_TEXTURES",
+    // WDDM kernel VRAM eviction observability (`crate::moved_out`) and
+    // old-before-new alias-pool tear-down ordering (`VICTORYX_POOL_GO_FIRST`):
+    // read on present and frame-reset paths only; no pipeline description sees them.
+    "VICTORYX_MOVED_OUT",
+    "VICTORYX_POOL_GO_FIRST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = [
@@ -701,21 +753,22 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
-    let digits = text.as_bytes();
-    if digits.len() != 32 {
-        return None;
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
+    let digits: &[u8; 32] = text.as_bytes().try_into().ok()?;
+    // Check all lanes before branching so LLVM can vectorize the conversion.
+    let mut nibbles = [0u8; 32];
+    let mut invalid = 0u8;
+    for i in 0..32 {
+        let number = digits[i].wrapping_sub(b'0');
+        let letter = digits[i].wrapping_sub(b'a');
+        nibbles[i] = if number < 10 { number } else { letter.wrapping_add(10) };
+        invalid |= u8::from(!((number < 10) | (letter < 6)));
     }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
     let mut bytes = [0u8; 16];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    for i in 0..16 {
+        bytes[i] = nibbles[2 * i] << 4 | nibbles[2 * i + 1];
     }
-    Some(bytes)
+    (invalid == 0).then_some(bytes)
 }
 
 fn to_hex(bytes: &[u8; 16]) -> String {
@@ -746,9 +799,13 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline.rs", include_str!("../pipeline.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/blobs/pack.rs", include_str!("blobs/pack.rs")),
+    ("pipeline/compile_room.rs", include_str!("compile_room.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/host/links.rs", include_str!("host/links.rs")),
+    ("pipeline/host/meshtrim.rs", include_str!("host/meshtrim.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/make/prepare.rs", include_str!("make/prepare.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/split.rs", include_str!("split.rs")),
@@ -761,6 +818,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("sampler.rs", include_str!("../sampler.rs")),
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
     ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("shader_replace/dxil_fused.rs", include_str!("../shader_replace/dxil_fused.rs")),
     ("signature.rs", include_str!("../signature.rs")),
 ];
 
@@ -788,6 +846,7 @@ pub(crate) const SHADER_DATA_SOURCES: &[(&str, &str)] = &[
     ("emit/by_hash/rules.rs", include_str!("../../../vx-shader/src/emit/by_hash/rules.rs")),
     ("emit/by_hash/stripped_gone.rs", include_str!("../../../vx-shader/src/emit/by_hash/stripped_gone.rs")),
     ("emit/by_hash/whole.rs", include_str!("../../../vx-shader/src/emit/by_hash/whole.rs")),
+    ("emit/by_hash/wire_shadows.rs", include_str!("../../../vx-shader/src/emit/by_hash/wire_shadows.rs")),
     ("emit/sites/table.rs", include_str!("../../../vx-shader/src/emit/sites/table.rs")),
 ];
 
@@ -913,12 +972,22 @@ fn translation_settings() -> [u8; 32] {
         u8::from(vx_shader::emit::join_edges()),
         u8::from(vx_shader::emit::exact_opt()),
         u8::from(vx_shader::emit::defer_pixel_discards()),
+        u8::from(vx_shader::emit::mesh_wave32_asked()),
+        u8::from(vx_shader::emit::pixel_wave_skip_enabled()),
         u8::from(super::host::zero_gs_rect_enabled()),
         u8::from(super::host::rs11_static_enabled()),
+        u8::from(super::host::mesh_trim_enabled()),
     ]);
     let quads = vx_shader::emit::no_live_quads_key();
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
     hash.update(&vx_shader::emit::shader_opt().to_le_bytes());
+    // Resolved IDxcOptimizer effective mode + loaded dxcompiler.dll fingerprint:
+    // unset VICTORYX_DXC_OPT defaults to `auto`, whose output depends on whether
+    // dxcompiler.dll is present on the host (absent in the portable zip).
+    hash.update(&vx_shader::emit::dxc_opt_cache_key());
+    // The raw switch below can be a stable @path with changing contents.
+    // A warm manifest can bypass all per-shader cache lookups.
+    hash.update(&vx_shader::emit::profile_overrides_digest());
     hash.update(&(vx_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in vx_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
@@ -1122,7 +1191,11 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "VICTORYX_BENCH", "VICTORYX_BENCH_COORDS", "VICTORYX_BENCH_CSV",
             "VICTORYX_WATER_DISTURBER_ORDER",
+            "VICTORYX_MOCHI_PATH", "VICTORYX_XESS_PATH", "VICTORYX_XESS_JITTER", "VICTORYX_XESS_FG",
+            "VICTORYX_FSR_VELOCITY_FACTOR", "VICTORYX_FSR_REACTIVE_SCALE",
+            "VICTORYX_FSR_SHADING_CHANGE_SCALE", "VICTORYX_FSR_ACCUMULATION_ADDED", "VICTORYX_FSR_MIN_DISOCCLUSION",
             "VICTORYX_WINDOW_FENCE",
             "VICTORYX_REFLECTION_ORDER",
             "VICTORYX_PRELOAD", "VICTORYX_PRELOAD_FLUSH_S", "VICTORYX_KEEP_GRAPHICS_PIPELINES", "VICTORYX_KEEP_DRAWN_PIPELINES",
@@ -1141,7 +1214,13 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = vx_shader::SWITCHES.iter().copied().chain(["VICTORYX_SHADER_REPLACE", "VICTORYX_RETIRED_REPLACEMENTS", "VICTORYX_PIPELINE_BLOBS"]);
+        let inputs = vx_shader::SWITCHES.iter().copied().chain([
+            "VICTORYX_SHADER_REPLACE",
+            "VICTORYX_RETIRED_REPLACEMENTS",
+            "VICTORYX_RADEON_FUSED_REPLACE",
+            "VICTORYX_PIPELINE_BLOBS",
+            "VICTORYX_MESH_TRIM",
+        ]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -1312,6 +1391,20 @@ mod tests {
     }
 
     #[test]
+    fn every_hex_lane_rejects_noncanonical_digits() {
+        let mut digits = [b'0'; 32];
+        for i in 0..32 {
+            for c in 0..=127 {
+                digits[i] = c;
+                let text = std::str::from_utf8(&digits).unwrap();
+                let expected = c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+                assert_eq!(hex16(text).map(|key| to_hex(&key)), expected.then(|| text.to_owned()));
+            }
+            digits[i] = b'0';
+        }
+    }
+
+    #[test]
     fn only_32_hex_digit_keys_and_names_are_kept() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
@@ -1418,6 +1511,18 @@ mod tests {
     }
 
     #[test]
+    fn changing_mesh_trim_invalidates_a_warm_manifest() {
+        let identity = |value: &str| {
+            let mut p = parts();
+            p.env.extend(blob_env([(OsString::from("VICTORYX_MESH_TRIM"), OsString::from(value))].into_iter()));
+            p.identity()
+        };
+        let bytes = encode(&identity("1"), vec![(name(1), name(2))]);
+        assert!(decode(&bytes, &identity("1")).is_some());
+        assert!(decode(&bytes, &identity("0")).is_none());
+    }
+
+    #[test]
     fn launcher_and_ui_runtime_knobs_keep_the_warm_manifest() {
         for key in [
             "VICTORYX_FRAME_RATE",
@@ -1433,6 +1538,7 @@ mod tests {
             "VICTORYX_LAZY_PIPELINES",
             "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
+            "VICTORYX_TWIN_PREDICATE",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");
         }

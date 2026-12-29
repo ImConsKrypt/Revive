@@ -88,12 +88,14 @@ impl DynamicBitmap {
         map
     }
 
+    #[cfg(test)]
     #[inline]
     fn get(&self, index: u32) -> bool {
         debug_assert!(index < self.len);
         (self.words[(index >> 6) as usize] & (1u64 << (index & 63))) != 0
     }
 
+    #[cfg(test)]
     #[inline]
     fn set(&mut self, index: u32, taken: bool) {
         debug_assert!(index < self.len);
@@ -117,6 +119,37 @@ impl DynamicBitmap {
             self.words[w] |= mask;
             pos += take;
         }
+    }
+
+    /// Appends to `out`, per word from the one `start` lies in, the taken
+    /// slots of `[start, end)`.
+    fn taken_words(&self, start: u32, end: u32, out: &mut TakenWords) {
+        let end = end.min(self.len);
+        if start >= end {
+            return;
+        }
+        let (first, last) = ((start >> 6) as usize, ((end - 1) >> 6) as usize);
+        for (w, &word) in self.words[first..=last].iter().enumerate() {
+            let mut mask = word;
+            if w == 0 {
+                mask &= !0u64 << (start & 63);
+            }
+            if w == last - first {
+                mask &= !0u64 >> (63 - ((end - 1) & 63));
+            }
+            out.push(mask);
+        }
+    }
+
+    /// Frees the slots in `masks`, words from `first` on: how many of them
+    /// were still taken.
+    fn free_words(&mut self, first: usize, masks: &[u64]) -> u32 {
+        let mut count = 0;
+        for (word, &mask) in self.words[first..].iter_mut().zip(masks) {
+            count += (*word & mask).count_ones();
+            *word &= !mask;
+        }
+        count
     }
 
     /// Searches `[start, len)` then `[0, start)` for `n` consecutive free slots
@@ -204,6 +237,11 @@ impl DynamicBitmap {
         None
     }
 }
+
+/// The taken slots of a run given back, a bit each ([`give_back`]): held
+/// inline for any run of up to 193 slots, so more than the runs lists take
+/// at once (`crate::draw`), wherever they begin.
+type TakenWords = smallvec::SmallVec<[u64; 4]>;
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -932,10 +970,11 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && vx_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("VICTORYX_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = match std::env::var("VICTORYX_DESCRIPTOR_STRIPES") {
+            Ok(v) => v.trim().parse().unwrap_or(0),
+            Err(std::env::VarError::NotPresent) => 1,
+            Err(_) => 0,
+        };
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -2734,7 +2773,17 @@ impl HostHeap {
         // stands behind it, so what it says names no object of the title's.)
         #[cfg(feature = "diagnostics")]
         let pass = placed_pass;
-        let again = !matches!(again, Again::No);
+        // A drain or descriptor copy can repeat the record after its backing
+        // texture changed. Use the same hold and REMADE_AWAY path as a forced
+        // remake, without looking up registry entries on draws.
+        let replacement = matches!(again, Again::No) && !for_draw && prev_made == key && key != 0
+            && view.as_ref().is_some_and(|v| {
+                let kept = (by == By::Write).then(|| {
+                    self.kept_raw.get(index as usize).map_or(0, |p| p.load(std::sync::atomic::Ordering::Acquire))
+                });
+                crate::texevents::has_replacement(handle, v, kept)
+            });
+        let again = !matches!(again, Again::No) || replacement;
         // A buffer view slot the title freed keeps what it shows, and its
         // stride, until the title's pool has it back, for the lists that may
         // pick it by an index from before the free
@@ -2864,6 +2913,11 @@ impl HostHeap {
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
             let event = crate::texevents::takes(&view);
+            // The address may have become an object's since the recheck.
+            // Only a title write may switch a repeated record to that object.
+            if replacement && by == By::Drain && !event {
+                return Some(view);
+            }
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -2879,13 +2933,27 @@ impl HostHeap {
                             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
-                            super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if replacement {
+                                super::record_replacement(by, true);
+                            } else {
+                                super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         return Some(view);
                     }
-                    crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
+                    crate::texevents::Hold::Make(m, found) => {
+                        #[cfg(feature = "diagnostics")]
+                        if replacement {
+                            super::record_replacement(by, false);
+                        }
+                        (making, judged) = (m, Some(found));
+                    }
                 }
             } else {
+                #[cfg(feature = "diagnostics")]
+                if replacement {
+                    super::REPLACEMENTS[super::OBJECT_WRITE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 // A record that is not the registry's (a buffer view, a
                 // structure view, another texture's): the slot shows no
                 // texture of the registry from here on, and a hold of it
@@ -4082,21 +4150,12 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-fn parse_copy_memo(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
-}
-
-/// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
-/// is enabled (`VICTORYX_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+/// Whether per-list thread-local buffer copy memoization ([`found_in_list`])
+/// is enabled (`VICTORYX_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_copy_memo(std::env::var("VICTORYX_COPY_MEMO").ok().as_deref());
+        let on = vx_core::switch::on_unless_off("VICTORYX_COPY_MEMO");
         if on {
             tracing::info!("descriptor: VICTORYX_COPY_MEMO=1, per-list weak shadow copy memo enabled");
         }
@@ -4108,7 +4167,7 @@ pub(crate) fn copy_memo() -> bool {
 const LIST_MEMO_SLOTS: usize = 64;
 
 /// Direct-mapped per-list shadow lookup cache invalidated whenever the active
-/// list, shadow stage sequence (`crate::descriptor::stage::seq`), or frame
+/// list, buffer sequence (`crate::descriptor::stage::buffer_seq`), or frame
 /// counter (`crate::frame::current`) advances.
 ///
 /// Stores `Weak<T>` rather than `Arc<T>` so thread-local slots never elevate
@@ -4241,7 +4300,7 @@ fn memo_scope_with(list: usize, enabled: bool) -> MemoScope {
     MemoScope(Some(prev))
 }
 
-/// Scopes [`find_in_list`] lookups on this thread to `list` until dropped.
+/// Scopes [`found_in_list`] lookups on this thread to `list` until dropped.
 /// Returns a no-op guard without touching TLS when `VICTORYX_COPY_MEMO` is off.
 #[inline]
 pub(crate) fn memo_scope(list: usize) -> MemoScope {
@@ -4258,38 +4317,50 @@ pub(crate) fn clear_list_memo(list: usize) {
     COPY_MEMO.with(|m| m.borrow_mut().clear_for(list));
 }
 
-/// Looks up a title-memory shadow copy via the fed-heap fast path and this
-/// thread's per-list weak [`CopyMemo`] while inside [`memo_scope`] and
-/// `VICTORYX_COPY_MEMO=1`; falls back directly to [`crate::shadow::find`] without
-/// touching TLS when `VICTORYX_COPY_MEMO` is off (default) or outside a bind scope.
+/// Looks up a shadow copy to keep beyond the immediate lookup.
 #[track_caller]
 pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    found_in_list(address, len).map(crate::shadow::Found::shared)
+}
+
+/// Borrows the permanent fed-heap copy. Other copies use the thread's weak
+/// memo in a bind scope, or the ordinary lookup outside it.
+#[track_caller]
+pub(crate) fn found_in_list(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    use crate::shadow::Found;
     if !copy_memo() {
-        return crate::shadow::find(address, len);
+        return crate::shadow::found(address, len);
     }
     let list = MEMO_LIST.get();
     if list == 0 {
-        return crate::shadow::find(address, len);
+        return crate::shadow::found(address, len);
     }
-    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        return Some(fed.clone());
+    address.checked_add(len.max(1))?;
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
+        // Keep the ordinary lookup's piece precedence and its diagnostics
+        // checks. Diagnostics can reuse its generation-stamped local Rc.
+        if cfg!(feature = "diagnostics") || crate::pieces::holds(address, len) {
+            return crate::shadow::found(address, len);
+        }
+        return Some(Found::Fed(fed));
     }
-    // (Buffer copies alone: the buffer count, `stage::buffer_seq`.)
     let seq_before = crate::descriptor::stage::buffer_seq();
     let frame_before = crate::frame::current();
-    COPY_MEMO.with(|m| {
-        m.borrow_mut().get_or_insert_with(
-            list,
-            seq_before,
-            frame_before,
-            address,
-            len,
-            crate::descriptor::stage::buffer_seq,
-            crate::frame::current,
-            |shadow| shadow.used_again(),
-            crate::shadow::find,
-        )
-    })
+    COPY_MEMO
+        .with(|m| {
+            m.borrow_mut().get_or_insert_with(
+                list,
+                seq_before,
+                frame_before,
+                address,
+                len,
+                crate::descriptor::stage::buffer_seq,
+                crate::frame::current,
+                |shadow| shadow.used_again(),
+                crate::shadow::find,
+            )
+        })
+        .map(Found::Shared)
 }
 
 /// Where [`make_into`] delivers the resource a newly created view references:
@@ -4325,11 +4396,7 @@ fn buffer_srv_into(
     sink: KeepSink<'_>,
 ) -> Option<(u32, u8)> {
     let ahead = crate::bufahead::find_begin();
-    let shadow = if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    };
+    let shadow = found_in_list(address, len);
     crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
     let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
@@ -4563,11 +4630,7 @@ fn buffer_uav_into_inner(
 ) -> Option<(u32, u8)> {
     use buffer_null as w;
     let ahead = crate::bufahead::find_begin();
-    let shadow = if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    };
+    let shadow = found_in_list(address, len);
     crate::bufahead::find_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
     let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
@@ -5025,8 +5088,8 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
     match view {
         &View::Constant(address, size) => {
             let ahead = crate::bufahead::find_begin();
-            let shadow = find_in_list(address, u64::from(size));
-            let copy = shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
+            let shadow = found_in_list(address, u64::from(size));
+            let copy = shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize);
             crate::bufahead::find_end(ahead, address, u64::from(size), copy);
             let shadow = shadow?;
             let gpu = shadow.gpu(address);
@@ -5885,16 +5948,22 @@ fn give_back<T>(
     // it meanwhile; what they keep is taken with `next` free (the list threads
     // ask for their tables under it). As skuza-oss/vodka's and
     // JustNowaa/JustCity's `KEPT_APART` (the lock's wait -61 % there).
-    let taken: Vec<u32> = {
-        let guard = next.lock();
-        let end = at.saturating_add(n).min(dynamic).min(guard.1.len);
-        (at..end).filter(|&slot_i| guard.1.get(slot_i)).collect()
-    };
-    if taken.is_empty() {
+    // (Room for them is made before the lock.)
+    let end = at.saturating_add(n).min(dynamic);
+    let first_word = (at >> 6) as usize;
+    let mut taken = TakenWords::with_capacity((end.div_ceil(64) as usize).saturating_sub(first_word));
+    next.lock().1.taken_words(at, end, &mut taken);
+    if taken.iter().all(|&mask| mask == 0) {
         return old;
     }
-    for &slot_i in &taken {
-        let index = (base as usize).saturating_add(slot_i as usize);
+    let slots = taken.iter().enumerate().flat_map(|(w, &mask)| {
+        // (Each step clears the lowest bit left.)
+        std::iter::successors(Some(mask), |m| Some(m & m.wrapping_sub(1)))
+            .take_while(|&m| m != 0)
+            .map(move |m| (first_word + w) * 64 + m.trailing_zeros() as usize)
+    });
+    for slot_i in slots {
+        let index = (base as usize).saturating_add(slot_i);
         let maybe_occupied = kept_raw
             .and_then(|r| r.get(index))
             .is_none_or(|a| a.load(Acquire) != 0);
@@ -5913,13 +5982,7 @@ fn give_back<T>(
     // Second short hold: the slots go back. Only those still taken count
     // (a range given back twice at once counts once, as under one hold).
     let mut guard = next.lock();
-    let mut count = 0u32;
-    for &slot_i in &taken {
-        if guard.1.get(slot_i) {
-            guard.1.set(slot_i, false);
-            count += 1;
-        }
-    }
+    let count = guard.1.free_words(first_word, &taken);
     given(count);
     drop(guard);
     old
@@ -6483,22 +6546,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_memo_defaults_off_and_honors_enable_values() {
-        assert!(!parse_copy_memo(None));
-        assert!(!parse_copy_memo(Some("")));
-        assert!(!parse_copy_memo(Some("0")));
-        assert!(!parse_copy_memo(Some("off")));
-        assert!(!parse_copy_memo(Some("FALSE")));
-        assert!(!parse_copy_memo(Some(" no ")));
-        assert!(!parse_copy_memo(Some("invalid")));
-
-        assert!(parse_copy_memo(Some("1")));
-        assert!(parse_copy_memo(Some("on")));
-        assert!(parse_copy_memo(Some("TRUE")));
-        assert!(parse_copy_memo(Some(" yes ")));
-    }
-
-    #[test]
     fn copy_memo_weak_does_not_pin_strong_count_and_falls_back_after_eviction() {
         use std::sync::Arc;
 
@@ -6870,6 +6917,58 @@ mod tests {
             .expect("fresh lookup at seq 2");
         assert!(Arc::ptr_eq(&next, &new_arc));
         assert_eq!((misses, hits, memo.filled), (2, 0, 1));
+    }
+
+    /// Runs given back by whole words free, empty and count the slots a look
+    /// at each one does, whatever words they begin and end in; and the runs
+    /// lists take need no allocation.
+    #[test]
+    fn give_back_by_words_matches_slot_by_slot() {
+        const LEN: u32 = 200;
+        const BASE: u32 = 3;
+        // All taken, a mixed pattern, none.
+        for pattern in [|_: u32| true, |i: u32| !(i * 7 + i / 5).is_multiple_of(3), |_: u32| false] {
+            for at in (0..=LEN + 1).chain([u32::MAX]) {
+                for n in [0, 1, 2, 63, 64, 65, 128, 129, LEN, u32::MAX] {
+                    let mut bm = DynamicBitmap::new(LEN, 0);
+                    (0..LEN).filter(|&i| pattern(i)).for_each(|i| bm.set(i, true));
+                    let given_back = |i: u32| pattern(i) && i >= at && i - at < n;
+                    let expected: Vec<u32> = (0..LEN).filter(|&i| given_back(i)).collect();
+
+                    let mut words = TakenWords::new();
+                    bm.taken_words(at, at.saturating_add(n), &mut words);
+                    assert!(n > 128 || !words.spilled(), "at {at} n {n}");
+
+                    let next = Mutex::new((0u32, bm));
+                    let kept: Vec<Mutex<Option<u32>>> =
+                        (0..BASE + LEN).map(|i| Mutex::new(i.checked_sub(BASE))).collect();
+                    let mut count = 0;
+                    let old = give_back(&next, &kept, None, BASE, LEN, at, n, |given| count = given);
+                    assert_eq!(old, expected, "at {at} n {n}");
+                    assert_eq!(count as usize, expected.len(), "at {at} n {n}");
+                    let guard = next.lock();
+                    for i in 0..LEN {
+                        assert_eq!(guard.1.get(i), pattern(i) && !given_back(i), "slot {i} at {at} n {n}");
+                    }
+                    // The bits past the last slot stay set.
+                    assert_eq!(guard.1.words[3] >> (LEN & 63), !0u64 >> (LEN & 63));
+                }
+            }
+        }
+    }
+
+    /// A range given back twice at once is counted once: what was freed
+    /// between the two holds is not freed or counted again.
+    #[test]
+    fn freeing_words_counts_only_slots_still_taken() {
+        let mut bm = DynamicBitmap::new(130, 130);
+        let mut words = TakenWords::new();
+        bm.taken_words(60, 130, &mut words);
+        bm.set(61, false);
+        bm.set(129, false);
+        assert_eq!(bm.free_words(0, &words), 68);
+        assert_eq!(bm.free_words(0, &words), 0);
+        assert!((0..60).all(|i| bm.get(i)) && (60..130).all(|i| !bm.get(i)));
     }
 
     /// A slot given back and taken again at once keeps what its new taker

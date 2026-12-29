@@ -306,6 +306,39 @@ const PENDING_MAX_BYTES: usize = 16 << 20;
 /// Maximum buffered span count in `PendingBatch` before forcing a flush.
 const PENDING_MAX_SPANS: usize = 32_768;
 
+/// Clears of a batch over which [`Retain`] looks for its largest use: about
+/// a second of sends.
+const RETAIN_CLEARS: u32 = 512;
+
+/// What a batch's emptied memory is kept at: the most it held over the last
+/// [`RETAIN_CLEARS`] clears. Given back at every clear instead, a load whose
+/// sends hold a few MB each frees and grows (and copies) the same memory at
+/// every send, under the feed's lock.
+struct Retain {
+    peak: usize,
+    clears: u32,
+}
+
+impl Retain {
+    const fn new() -> Self {
+        Self { peak: 0, clears: 0 }
+    }
+
+    /// The batch is emptied: it held `used` of `capacity`. What to shrink it
+    /// to (never under `floor`), once a window ends that needed less than
+    /// half of what it has.
+    fn cleared(&mut self, used: usize, capacity: usize, floor: usize) -> Option<usize> {
+        self.peak = self.peak.max(used);
+        self.clears += 1;
+        if self.clears < RETAIN_CLEARS {
+            return None;
+        }
+        let keep = self.peak.max(floor);
+        *self = Self::new();
+        (capacity > keep.saturating_mul(2)).then_some(keep)
+    }
+}
+
 /// One small announcement buffered in CPU memory for overlap/adjacency
 /// coalescing before staging to the copy queue.
 #[derive(Clone, Copy, Debug)]
@@ -330,11 +363,13 @@ struct PendingBatch {
     bytes: Vec<u8>,
     spans: Vec<PendingSpan>,
     next_seq: u32,
+    /// For `bytes`, then `spans`.
+    retain: [Retain; 2],
 }
 
 impl PendingBatch {
     const fn new() -> Self {
-        Self { bytes: Vec::new(), spans: Vec::new(), next_seq: 0 }
+        Self { bytes: Vec::new(), spans: Vec::new(), next_seq: 0, retain: [const { Retain::new() }; 2] }
     }
 
     #[inline]
@@ -390,14 +425,16 @@ impl PendingBatch {
     }
 
     fn clear(&mut self) {
+        let bytes = self.retain[0].cleared(self.bytes.len(), self.bytes.capacity(), 1 << 20);
+        let spans = self.retain[1].cleared(self.spans.len(), self.spans.capacity(), 4096);
         self.bytes.clear();
         self.spans.clear();
         self.next_seq = 0;
-        if self.bytes.capacity() > (2 << 20) {
-            self.bytes.shrink_to(1 << 20);
+        if let Some(keep) = bytes {
+            self.bytes.shrink_to(keep);
         }
-        if self.spans.capacity() > 8192 {
-            self.spans.shrink_to(4096);
+        if let Some(keep) = spans {
+            self.spans.shrink_to(keep);
         }
     }
 }
@@ -410,11 +447,13 @@ struct FlushingBatch {
     bytes: Vec<u8>,
     runs: Vec<(u64, usize, usize)>,
     idx: usize,
+    /// For `bytes`, then `runs`.
+    retain: [Retain; 2],
 }
 
 impl FlushingBatch {
     const fn new() -> Self {
-        Self { bytes: Vec::new(), runs: Vec::new(), idx: 0 }
+        Self { bytes: Vec::new(), runs: Vec::new(), idx: 0, retain: [const { Retain::new() }; 2] }
     }
 
     #[inline]
@@ -423,14 +462,16 @@ impl FlushingBatch {
     }
 
     fn clear(&mut self) {
+        let bytes = self.retain[0].cleared(self.bytes.len(), self.bytes.capacity(), 1 << 20);
+        let runs = self.retain[1].cleared(self.runs.len(), self.runs.capacity(), 2048);
         self.bytes.clear();
         self.runs.clear();
         self.idx = 0;
-        if self.bytes.capacity() > (2 << 20) {
-            self.bytes.shrink_to(1 << 20);
+        if let Some(keep) = bytes {
+            self.bytes.shrink_to(keep);
         }
-        if self.runs.capacity() > 4096 {
-            self.runs.shrink_to(2048);
+        if let Some(keep) = runs {
+            self.runs.shrink_to(keep);
         }
     }
 }
@@ -2238,6 +2279,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     no_upload_memory();
                     let mut guard = self::feed();
                     wait_taking();
+                    // Never replay CPU snapshots in another submission. The
+                    // current one can overwrite their destinations on the GPU.
                     guard.flushing.clear();
                     guard.pending.clear();
                     QUEUED.store(false, Ordering::Release);
@@ -2630,6 +2673,28 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn batch_memory_is_kept_through_a_load_and_given_back_after_it() {
+        const LOAD: usize = 6 << 20;
+        let mut batch = PendingBatch::new();
+        batch.alloc(0, LOAD);
+        batch.clear();
+        let kept = batch.bytes.capacity();
+        assert!(kept >= LOAD);
+        // Exercise the long burst against the counter without filling
+        // gigabytes of throwaway memory in this test.
+        for _ in 0..2 * RETAIN_CLEARS {
+            assert_eq!(batch.retain[0].cleared(LOAD, kept, 1 << 20), None);
+        }
+        // Small sends after it: given back within two windows.
+        for _ in 0..2 * RETAIN_CLEARS {
+            batch.alloc(0, 256);
+            batch.clear();
+        }
+        assert!(batch.bytes.capacity() < LOAD);
+        assert!(batch.bytes.capacity() >= 1 << 20);
     }
 
     #[test]

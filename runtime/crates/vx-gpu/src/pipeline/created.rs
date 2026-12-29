@@ -44,7 +44,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -254,6 +254,8 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 /// overwrites with an unchanged mtime).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FileFingerprint {
+    /// Offline preparation never seeds a save. Its incomplete index cannot be trusted for appends.
+    Skipped,
     Missing,
     Present { len: u64, hash: blake3::Hash },
 }
@@ -264,6 +266,7 @@ impl FileFingerprint {
     /// grown, truncated, missing, or torn files reject without hashing.
     fn matches_at(self, path: &Path, whole: u64) -> bool {
         match self {
+            Self::Skipped => false,
             Self::Missing => {
                 whole == 0 && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
             }
@@ -679,6 +682,7 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
@@ -732,29 +736,161 @@ fn hex_u64(v: u64) -> [u8; 16] {
     out
 }
 
+/// Hands on what `input` gives, taking its length and BLAKE3 only for a save.
+struct Fingerprinting<R> {
+    input: R,
+    len: u64,
+    hash: Option<blake3::Hasher>,
+}
+
+impl<R: Read> Read for Fingerprinting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = loop {
+            match self.input.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
+        if let Some(hash) = &mut self.hash {
+            hash.update(&buf[..n]);
+            self.len += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+/// The shader store read once, a record at a time: the whole file is never in
+/// memory, only the containers asked for.
+struct StoredCatalog {
+    shaders: ListedShaders,
+    /// Every stored container's hash for the first save, empty during preparation.
+    hashes: HashSet<String>,
+    /// The file's length up to its last whole record, as `shader_index` reads it.
+    whole: u64,
+    /// For saves, covers every byte read, including a torn tail or an unknown file.
+    fingerprint: FileFingerprint,
+}
+
+impl StoredCatalog {
+    /// The store at `path`, keeping the containers whose short hash is in
+    /// `wanted`. An error other than a missing file is returned.
+    fn open(path: &Path, wanted: &FxHashSet<u64>, for_save: bool) -> io::Result<Self> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    shaders: ListedShaders(FxHashMap::default()),
+                    hashes: HashSet::new(),
+                    whole: 0,
+                    fingerprint: FileFingerprint::Missing,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let size = file.metadata()?.len();
+        Self::read(file, size, for_save, |short| wanted.contains(&short))
+    }
+
+    /// `size` is the file's length when it was opened. A record said to end
+    /// past it is torn, and nothing is allocated for its length. (Of a file
+    /// another instance appends to meanwhile, the fingerprint covers more than
+    /// `whole`, so the first save reads it again: [`Disk::still_seeded`].)
+    fn read(
+        input: impl Read,
+        size: u64,
+        for_save: bool,
+        wanted: impl Fn(u64) -> bool,
+    ) -> io::Result<Self> {
+        let input = Fingerprinting { input, len: 0, hash: for_save.then(blake3::Hasher::new) };
+        let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, input);
+        let mut entries = FxHashMap::default();
+        let mut hashes = HashSet::new();
+        let mut whole = 0;
+        let mut tag = [0; SHADERS_TAG.len()];
+        if read_complete(&mut reader, &mut tag)? && &tag == SHADERS_TAG {
+            whole = SHADERS_TAG.len() as u64;
+            let mut length = [0; 4];
+            let mut index = |bytes: &[u8]| {
+                let full = blake3::hash(bytes);
+                if for_save {
+                    hashes.insert(full.to_hex()[..16].to_owned());
+                }
+                let short = short_hash(full);
+                wanted(short).then_some((short, full))
+            };
+            // Only containers spanning reads need scratch space.
+            let mut container = Vec::new();
+            while read_complete(&mut reader, &mut length)? {
+                let len = u32::from_le_bytes(length) as usize;
+                let end = whole + 4 + len as u64;
+                if end > size {
+                    break;
+                }
+                if let Some(bytes) = reader.buffer().get(..len) {
+                    // Hash in place and copy only what the list names.
+                    if let Some((short, full)) = index(bytes) {
+                        entries.insert(short, (full, Box::from(bytes), None));
+                    }
+                    reader.consume(len);
+                } else {
+                    container.clear();
+                    container.reserve_exact(len);
+                    let mut body = reader.by_ref().take(len as u64);
+                    if body.read_to_end(&mut container)? != len {
+                        break;
+                    }
+                    if let Some((short, full)) = index(&container) {
+                        let bytes = std::mem::take(&mut container).into_boxed_slice();
+                        entries.insert(short, (full, bytes, None));
+                    }
+                }
+                whole = end;
+            }
+        }
+        // Include torn tails in the save fingerprint and surface read errors on either path.
+        io::copy(&mut reader, &mut io::sink())?;
+        let read = reader.into_inner();
+        let fingerprint = match read.hash {
+            Some(hash) => FileFingerprint::Present { len: read.len, hash: hash.finalize() },
+            None => FileFingerprint::Skipped,
+        };
+        Ok(Self {
+            shaders: ListedShaders(entries),
+            hashes,
+            whole,
+            fingerprint,
+        })
+    }
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(FxHashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+/// A container's bytes are held until it resolves; the shader then has its own.
+struct ListedShaders(FxHashMap<u64, (blake3::Hash, Box<[u8]>, Option<Arc<Shader>>)>);
 
-impl<'a> ListedShaders<'a> {
-    /// The index, and the file's length up to its last whole record: the
-    /// same keys and boundary as `shader_index` reads.
-    pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
-        let mut entries = FxHashMap::default();
-        let whole = visit_shaders(bytes, |full, container| {
-            entries.insert(short_hash(full), (full, container, None));
-        });
-        (Self(entries), whole)
+/// Replays keep only the stages of the requested pairs, like preparation.
+/// Keep the catalog representation private to this module.
+#[cfg(test)]
+pub(super) fn replay_shaders(
+    path: &Path,
+    wanted: &FxHashSet<u64>,
+) -> impl FnMut(&'static str, u64) -> Option<Arc<Shader>> {
+    let mut shaders = StoredCatalog::open(path, wanted, false).unwrap().shaders;
+    move |stage, short| shaders.resolve(stage, short)
+}
+
+impl ListedShaders {
+    /// Every container of the store `bytes`, and its length up to its last
+    /// whole record.
+    #[cfg(test)]
+    fn new(bytes: &[u8]) -> (Self, u64) {
+        let read = StoredCatalog::read(bytes, bytes.len() as u64, true, |_| true).unwrap();
+        (read.shaders, read.whole)
     }
 
-    /// The hashes of the stored containers, as `shader_index` has them.
-    pub(crate) fn hashes(&self) -> HashSet<String> {
-        self.0.values().map(|(full, _, _)| full.to_hex()[..16].to_owned()).collect()
-    }
-
-    pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
+    fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(&short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        Some(held.get_or_insert_with(|| super::shader_hashed(stage, &std::mem::take(bytes), *full)).clone())
     }
 
     #[cfg(test)]
@@ -1055,13 +1191,42 @@ pub(crate) struct ListedRead {
 /// Reads the stored containers and the list in `dir`, hands each record whose
 /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
 /// first save. An error other than a missing file is returned.
+///
+/// The list is read first, so that of the shader store, much the larger file,
+/// only the containers it names are kept while it streams by. A save writes
+/// the containers before the list that names them: the store read second
+/// lacks none of them.
 pub(crate) fn read_listed(
     dir: &Path,
+    hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
+) -> io::Result<ListedRead> {
+    visit_catalog(dir, true, hand)
+}
+
+/// Preparation never appends to the catalog. Skip both save indexes and file
+/// fingerprints, and keep the incomplete index private to this module.
+pub(super) fn read_for_preparation(
+    dir: &Path,
+    hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
+) -> io::Result<u64> {
+    Ok(visit_catalog(dir, false, hand)?.without_shader)
+}
+
+fn visit_catalog(
+    dir: &Path,
+    for_save: bool,
     mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
 ) -> io::Result<ListedRead> {
-    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
-    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
-    let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
+    let (list, list_fingerprint) = if for_save {
+        read_fingerprinted(&dir.join(FILE))?
+    } else {
+        (list_bytes_in(dir)?, FileFingerprint::Skipped)
+    };
+    let mut wanted = FxHashSet::default();
+    visit_listed(&list, |listed| wanted.extend(listed.shaders().iter().map(|&(_, hash)| hash)));
+    let StoredCatalog { shaders: mut stored, hashes, whole: shaders_whole, fingerprint: shaders_fingerprint } =
+        StoredCatalog::open(&dir.join(SHADERS_FILE), &wanted, for_save)?;
+    drop(wanted);
     let mut states = GraphicsStates::default();
     let (mut keys, mut without_shader) = (HashSet::new(), 0);
     let whole = visit_listed(&list, |listed| {
@@ -1069,17 +1234,21 @@ pub(crate) fn read_listed(
             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
         let (graphics, described) = listed.graphics_cached(&mut states);
         let Some(shaders) = shaders else {
-            keys.insert(listed.key_with(described));
+            if for_save {
+                keys.insert(listed.key_with(described));
+            }
             without_shader += 1;
             return;
         };
         // A container first resolved under another stage keeps that stage.
-        let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
+        let same = for_save && shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
         let p = hand(super::make::Pending::new_described(shaders, graphics, described));
-        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        if for_save {
+            keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
+        }
     });
     let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
-    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
+    Ok(ListedRead { keys, whole, shaders: hashes, shaders_whole, fingerprints, without_shader })
 }
 
 #[cfg(test)]
@@ -1096,6 +1265,10 @@ mod registration_tests;
 #[cfg(test)]
 #[path = "created/retry_tests.rs"]
 mod retry_tests;
+
+#[cfg(test)]
+#[path = "created/stream_tests.rs"]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1182,7 +1355,7 @@ mod tests {
         let live = super::super::shader("pixel", data);
         let (mut stored, stored_whole) = ListedShaders::new(&file);
         assert_eq!(stored_whole, whole as u64);
-        assert_eq!(stored.hashes(), HashSet::from([live.hash.clone()]));
+        assert_eq!(stored.0.keys().copied().collect::<Vec<_>>(), [short_hash(blake3::hash(data))]);
         assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
@@ -1487,13 +1660,15 @@ mod tests {
         let mode = std::env::var("VICTORYX_LIST_BENCH_MODE").unwrap_or_else(|_| "full".to_owned());
         let share_states = mode != "parse_only";
         let io_start = Instant::now();
-        let shader_bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let list_bytes = std::fs::read(dir.join(FILE)).unwrap();
-        let io_ms = io_start.elapsed().as_secs_f64() * 1000.0;
+        let list_io_ms = io_start.elapsed().as_secs_f64() * 1000.0;
 
         let (priv_before, ws_before) = mem_mib();
         let began = Instant::now();
-        let (mut stored, _) = ListedShaders::new(&shader_bytes);
+        // The shader store streams, so its reading is in the measured part.
+        let mut wanted = FxHashSet::default();
+        visit_listed(&list_bytes, |listed| wanted.extend(listed.shaders().iter().map(|&(_, hash)| hash)));
+        let mut stored = StoredCatalog::open(&dir.join(SHADERS_FILE), &wanted, true).unwrap().shaders;
         let mut states = GraphicsStates::default();
         let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
         let mut digest = blake3::Hasher::new();
@@ -1517,11 +1692,11 @@ mod tests {
             queued += 1;
         });
         let unique_states = states.0.len();
-        drop(states);
-        let cpu_ms = began.elapsed().as_secs_f64() * 1000.0;
+        drop((states, stored));
+        let listed_ms = began.elapsed().as_secs_f64() * 1000.0;
         let (priv_after, ws_after) = mem_mib();
         println!(
-            "BENCH mode={mode} queued={queued} unique={} unique_states={unique_states} io_ms={io_ms:.1} cpu_ms={cpu_ms:.1} priv_before_mib={priv_before:.1} priv_after_mib={priv_after:.1} delta_priv_mib={:.1} peak_ws_before_mib={ws_before:.1} peak_ws_after_mib={ws_after:.1} digest={}",
+            "BENCH mode={mode} queued={queued} unique={} unique_states={unique_states} list_io_ms={list_io_ms:.1} listed_ms={listed_ms:.1} priv_before_mib={priv_before:.1} priv_after_mib={priv_after:.1} delta_priv_mib={:.1} peak_ws_before_mib={ws_before:.1} peak_ws_after_mib={ws_after:.1} digest={}",
             shared.len(),
             priv_after - priv_before,
             &digest.finalize().to_hex()[..16]
@@ -1546,7 +1721,7 @@ mod tests {
             for r in &recipes {
                 for &(stage, short) in r.shaders() {
                     let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.0.get(&short).unwrap().1) };
+                        else { super::super::shader(stage, &stored.0.get(&short).unwrap().1) };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;
@@ -1632,6 +1807,34 @@ mod seed_tests {
             std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
             std::fs::write(dir.join(DRAWN_FILE), "d1\n").unwrap();
         }
+    }
+
+    #[test]
+    fn preparation_visits_the_same_jobs_without_save_indexes_or_fingerprints() {
+        let dir = temp_dir("preparation");
+        write_catalog(&dir, true);
+        let collect = |for_save| {
+            let mut keys = Vec::new();
+            let read = visit_catalog(&dir, for_save, |job| {
+                keys.push(job.key().to_owned());
+                Arc::new(job)
+            }).unwrap();
+            (keys, read)
+        };
+        let (listed, seed) = collect(true);
+        let (prepared, offline) = collect(false);
+        assert_eq!(listed, prepared);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(seed.keys.len(), 4);
+        assert_eq!(seed.shaders.len(), 2);
+        assert_eq!(offline.keys.capacity(), 0);
+        assert_eq!(offline.shaders.capacity(), 0);
+        assert_eq!(offline.fingerprints.list, FileFingerprint::Skipped);
+        assert_eq!(offline.fingerprints.shaders, FileFingerprint::Skipped);
+        assert_eq!((offline.whole, offline.shaders_whole), (seed.whole, seed.shaders_whole));
+        assert_eq!(offline.without_shader, 1);
+        assert_eq!(read_for_preparation(&dir, Arc::new).unwrap(), seed.without_shader);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1852,7 +2055,7 @@ mod seed_tests {
         let (stored, _) = ListedShaders::new(&bytes);
 
         // Deterministically sort containers by hash and pick 200 compute + 200 graphics.
-        let mut all: Vec<(u64, &[u8])> = stored.0.iter().map(|(&k, (_, b, _))| (k, *b)).collect();
+        let mut all: Vec<(u64, &[u8])> = stored.0.iter().map(|(&k, (_, b, _))| (k, &**b)).collect();
         all.sort_unstable_by_key(|&(k, _)| k);
 
         let inflate_start = Instant::now();

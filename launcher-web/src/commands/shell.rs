@@ -40,6 +40,7 @@ pub fn shell(c: &mut Core) -> Value {
     };
     json!({
         "running": running,
+        "preparing": c.preparing(),
         "closing": c.closing.is_some(),
         "can_play": blockers.is_empty(),
         "blockers": blockers,
@@ -112,8 +113,8 @@ pub fn dismiss_guide(app: State<App>, h: AppHandle) {
 pub fn update_install(app: State<App>, h: AppHandle) -> Value {
     with(&app, &h, |c| {
         if let U::Available(rel) = c.updater.state() {
-            if c.running() {
-                c.say("Close the game first, then install the update.", "attn");
+            if c.running() || c.preparing() {
+                c.say("Finish pipeline preparation and close the game before updating.", "attn");
             } else {
                 c.updater.install(rel, c.wake.clone());
             }
@@ -180,6 +181,7 @@ pub fn guide_use_defaults(app: State<App>, h: AppHandle) -> Value {
     with(&app, &h, |c| {
         let d = crate::settings::UserSettings::default();
         let u = &mut c.user;
+        u.skip_first_tune = true;
         u.console = d.console;
         u.stream_budget = d.stream_budget;
         u.frame_rate = d.frame_rate;
@@ -221,7 +223,7 @@ pub fn import(c: &mut Core, with_cache: bool) -> Value {
         "copies": items.as_ref().ok().map(|l| l.iter().filter_map(|i| i.from.file_name().map(|n| n.to_string_lossy().into_owned())).collect::<Vec<_>>()),
         "error": match (&root, &items) { (Ok(_), Err(e)) => Some(e.clone()), _ => None },
         "no_runtime": runtime_dir.is_none(),
-        "can": items.as_ref().is_ok_and(|l| !l.is_empty()) && !c.copying() && !c.running(),
+        "can": items.as_ref().is_ok_and(|l| !l.is_empty()) && !c.copying() && !c.running() && !c.preparing(),
         "progress": progress,
         "open": c.import_offer,
     })

@@ -5,6 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
+mod mesh_once;
 pub mod opt;
 mod pairs;
 
@@ -288,6 +289,16 @@ pub(crate) struct Module {
     /// A pixel program ([`Self::set_pixel_stage`]): guards against helper-lane
     /// dynamic wave skips and enables pixel-specific heuristics.
     pub(crate) pixel_stage: bool,
+    /// Native GFX10 VGPR count declared by the console binary (`x.native.vgprs`),
+    /// used by `opt::pressure` to avoid misclassifying low-VGPR SGPR-heavy programs
+    /// as high-VGPR-pressure `Balanced` candidates.
+    pub(crate) native_vgprs: Option<u32>,
+    /// Set by `emit::bitcode::opt` when this module has high console VGPR demand
+    /// (`native_vgprs >= 80`) or uses pressure-restricted LICM/CSE or active
+    /// sinking/rematerialization, telling `emit::dxc_opt` to run
+    /// `PRESSURE_SAFE_PASSES` without re-hoisting loop invariants (`-licm`) or
+    /// widening cross-block live ranges (`-gvn`, `-early-cse`, `-reassociate`).
+    pub(crate) preserve_vgpr_pressure: bool,
     /// `VICTORYX_WAVE_UNIFORM_OPT` as this module takes it, and whether the
     /// host is NVIDIA's for it (`None`: as the process says).
     wave_uniform: Option<(bool, bool)>,
@@ -380,6 +391,10 @@ impl Module {
 
     pub(crate) fn set_pixel_stage(&mut self) {
         self.pixel_stage = true;
+    }
+
+    pub(crate) fn set_native_vgprs(&mut self, vgprs: u32) {
+        self.native_vgprs = Some(vgprs);
     }
 
     #[cfg(test)]
@@ -818,7 +833,7 @@ impl Module {
     ///
     /// Ported from neon-agi/tequila `3b383a4`.
     pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
-        self.nonzero_f32(v, 4)
+        self.nonzero_f32(v, 4, &mut Vec::new())
     }
 
     /// Whether `v`, an `f32`, is never ±Inf or NaN.
@@ -835,7 +850,29 @@ impl Module {
     /// Ported from neon-agi/tequila `3b383a4`, without denormals (TEQUILA allows them: a
     /// denormal is +0 to a flushing compare and not to a multiply that keeps it).
     pub fn is_provably_nonneg_f32(&self, v: V) -> bool {
-        self.nonneg_f32(v, RANGE_DEPTH)
+        self.nonneg_f32(v, RANGE_DEPTH, &mut Vec::new())
+    }
+
+    /// Whether `v`, an `f32`, is never strictly negative: `v` lies in
+    /// `{-0.0} ∪ [+0.0, +Inf] ∪ {NaN}` (never negative normal, `-denormal`, or `-Inf`).
+    /// Adding any value in `[f32::MIN_POSITIVE, +Inf] ∪ {NaN}` yields a value that is
+    /// never `±0.0` or `±denormal` under both FTZ and keep-denormal modes.
+    #[allow(dead_code)]
+    pub(crate) fn is_nonneg_or_nan_f32(&self, v: V) -> bool {
+        self.nonneg_or_nan_f32(v, 4, &mut Vec::new())
+    }
+
+    /// Whether `v`, an `f32`, lies in `[f32::MIN_POSITIVE, +Inf] ∪ {NaN}`: never `±0.0`,
+    /// never `±denormal`, never negative, and never `-Inf`.
+    pub(crate) fn is_pos_normal_or_inf_or_nan_f32(&self, v: V) -> bool {
+        self.pos_normal_or_inf_or_nan_f32(v, 4, &mut Vec::new())
+    }
+
+    /// Whether `v`, an `f32`, is never `-0.0` and never `±denormal`, so `fcmp oeq v, ±0.0`
+    /// holds if and only if `v` is exact `+0.0` (`0x0000_0000`) under both FTZ and
+    /// keep-denormal modes.
+    pub(crate) fn is_no_negzero_or_denorm_f32(&self, v: V) -> bool {
+        self.no_negzero_or_denorm_f32(v, 4, &mut Vec::new())
     }
 
     /// An upper bound on `|v|` (rounded up to an `f32`, and at most `f32::MAX`, which bounds
@@ -883,46 +920,119 @@ impl Module {
         (self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Float).then_some((i, next))
     }
 
-    /// [`Module::is_provably_nonzero_finite_f32`]: a normal constant, a select of two, a
-    /// negation (`±0 - x`, exact) or `fabs` of one, or else a finite value at least
-    /// [`NONZERO_LO`]. The range check runs only where no form matches: for a select or a
-    /// bitcast it would ask no more than the check on each operand does, and it never holds
-    /// for a negation or `fabs` (lower bound at most 0).
-    fn nonzero_f32(&self, v: V, depth: u32) -> bool {
+    /// The float values behind an `i32` select or phi bitcast to `f32` when
+    /// [`Self::exact_facts`] is enabled and every arm is either a bitcast `f32` or an `i32`
+    /// literal. Returns `(phi_id_if_phi, arms)` so callers can guard cycles via `visiting`.
+    fn fact_f32_arms(&self, inner: V, visiting: &[u32]) -> Option<(Option<u32>, Vec<V>)> {
+        if !self.exact_facts {
+            return None;
+        }
+        let V::Inst(j) = inner else { return None };
+        if self.types[self.insts[j as usize].ty.0 as usize] != TypeDef::Int(32) {
+            return None;
+        }
+        let arm_f32 = |x: V| -> Option<V> {
+            if let Some(f) = self.float_source(x) {
+                Some(f)
+            } else if self.float_k(x).is_some() {
+                Some(x)
+            } else {
+                None
+            }
+        };
+        match &self.insts[j as usize].op {
+            Op::Select(_, x, y) => Some((None, vec![arm_f32(*x)?, arm_f32(*y)?])),
+            Op::Phi(inc)
+                if !inc.is_empty() && inc.len() <= MAX_K_CHOICES && !visiting.contains(&j) =>
+            {
+                let arms = inc
+                    .iter()
+                    .map(|&(x, _)| arm_f32(x))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((Some(j), arms))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Module::is_provably_nonzero_finite_f32`]: a normal constant, a select or acyclic
+    /// phi of them, a negation (`±0 - x`, exact), scaling by `|k| >= 1` (when finite), or
+    /// `fabs` of one, or else a finite value bounded away from zero (`>= NONZERO_LO` or
+    /// `<= -NONZERO_LO`).
+    fn nonzero_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
         if self.float_k(v).is_some_and(f32::is_normal) {
             return true;
         }
         if let Some((i, next)) = self.f32_inst(v, depth) {
-            match self.insts[i as usize].op {
+            match &self.insts[i as usize].op {
                 Op::Cast(Cast::Bitcast, inner) => {
-                    if let Some(f) = self.float_source(inner) {
-                        return self.nonzero_f32(f, next);
+                    if let Some(f) = self.float_source(*inner) {
+                        return self.nonzero_f32(f, next, visiting);
                     }
                     // Each constant by the constant rule above.
-                    if let Some(ks) = self.fact_choices(inner) {
+                    if let Some(ks) = self.fact_choices(*inner) {
                         return ks.iter().all(|k| k.is_normal());
+                    }
+                    if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let all = arms.into_iter().all(|a| self.nonzero_f32(a, next, visiting));
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        return all;
                     }
                 }
                 Op::Select(_, x, y) => {
-                    return self.nonzero_f32(x, next) && self.nonzero_f32(y, next);
+                    return self.nonzero_f32(*x, next, visiting)
+                        && self.nonzero_f32(*y, next, visiting);
                 }
-                Op::Bin(Bin::Sub, a, b, _) if self.float_k(a).is_some_and(|k| k == 0.0) => {
-                    return self.nonzero_f32(b, next);
+                Op::Phi(inc) => {
+                    if inc.is_empty() || visiting.contains(&i) {
+                        return false;
+                    }
+                    visiting.push(i);
+                    let all = inc
+                        .iter()
+                        .all(|&(val, _)| self.nonzero_f32(val, next, visiting));
+                    visiting.pop();
+                    return all;
+                }
+                Op::Bin(Bin::Sub, a, b, _) if self.float_k(*a).is_some_and(|k| k == 0.0) => {
+                    return self.nonzero_f32(*b, next, visiting);
+                }
+                Op::Bin(Bin::Mul, a, b, _) => {
+                    let scaled = (self
+                        .float_k(*a)
+                        .is_some_and(|k| k.is_finite() && k.abs() >= 1.0)
+                        && self.nonzero_f32(*b, next, visiting))
+                        || (self
+                            .float_k(*b)
+                            .is_some_and(|k| k.is_finite() && k.abs() >= 1.0)
+                            && self.nonzero_f32(*a, next, visiting));
+                    if scaled && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some() {
+                        return true;
+                    }
                 }
                 Op::Call(..) => {
                     if let Some(("dx.op.unary.f32", 6, &[x])) = self.dx_call(i) {
-                        return self.nonzero_f32(x, next);
+                        return self.nonzero_f32(x, next, visiting);
                     }
                 }
                 _ => {}
             }
         }
-        self.f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+        let bounded_away = self
+            .f32_lo(v, RANGE_DEPTH, &mut Vec::new())
             .is_some_and(|lo| lo >= NONZERO_LO)
-            && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some()
+            || self
+                .f32_hi(v, RANGE_DEPTH, &mut Vec::new())
+                .is_some_and(|hi| hi <= -NONZERO_LO);
+        bounded_away && self.f32_abs(v, RANGE_DEPTH, &mut Vec::new()).is_some()
     }
 
-    fn nonneg_f32(&self, v: V, depth: u32) -> bool {
+    fn nonneg_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
         if let Some(k) = self.float_k(v) {
             return !k.is_nan() && k.is_sign_positive() && !k.is_subnormal();
         }
@@ -933,26 +1043,337 @@ impl Module {
             matches!(x, V::Inst(j)
                 if matches!(self.insts[j as usize].op, Op::Cast(Cast::UiToFp | Cast::SiToFp, _)))
         };
-        match self.insts[i as usize].op {
+        match &self.insts[i as usize].op {
             // An integer: +0 or at least 1.
             Op::Cast(Cast::UiToFp, _) => true,
-            Op::Cast(Cast::Bitcast, inner) => match self.float_source(inner) {
-                Some(f) => self.nonneg_f32(f, next),
-                // Each constant by the constant rule above.
-                None => self.fact_choices(inner).is_some_and(|ks| {
-                    ks.iter()
-                        .all(|k| !k.is_nan() && k.is_sign_positive() && !k.is_subnormal())
-                }),
+            Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
+                Some(f) => self.nonneg_f32(f, next, visiting),
+                // Each constant by the constant rule above, or mixed float/literal arms.
+                None => {
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        ks.iter()
+                            .all(|k| !k.is_nan() && k.is_sign_positive() && !k.is_subnormal())
+                    } else if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let all = arms.into_iter().all(|a| self.nonneg_f32(a, next, visiting));
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        all
+                    } else {
+                        false
+                    }
+                }
             },
-            Op::Select(_, x, y) => self.nonneg_f32(x, next) && self.nonneg_f32(y, next),
-            // `fabs` clears the sign; of a value that is never a denormal.
-            Op::Call(..) => matches!(
-                self.dx_call(i),
-                Some(("dx.op.unary.f32", 6, &[x]))
-                    if integer(x) || self.nonneg_f32(x, next) || self.nonzero_f32(x, next)
-            ),
-            _ => false,
+            Op::Select(_, x, y) => {
+                self.nonneg_f32(*x, next, visiting) && self.nonneg_f32(*y, next, visiting)
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&i) {
+                    return false;
+                }
+                visiting.push(i);
+                let all = inc
+                    .iter()
+                    .all(|&(val, _)| self.nonneg_f32(val, next, visiting));
+                visiting.pop();
+                all
+            }
+            // Sum of two non-negative non-denormals (+0, normal >= MIN_POSITIVE, or +Inf)
+            // stays in the same set; otherwise fall back to `f32_lo >= MIN_POSITIVE`.
+            Op::Bin(Bin::Add, a, b, _) => {
+                (self.nonneg_f32(*a, next, visiting) && self.nonneg_f32(*b, next, visiting))
+                    || self
+                        .f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+                        .is_some_and(|lo| lo >= f64::from(f32::MIN_POSITIVE))
+            }
+            Op::Call(..) => {
+                let exact = match self.dx_call(i) {
+                    // `fabs` clears the sign; of a value that is never a denormal.
+                    Some(("dx.op.unary.f32", 6, &[x])) => {
+                        integer(x)
+                            || self.nonneg_f32(x, next, visiting)
+                            || self.nonzero_f32(x, next.min(4), visiting)
+                    }
+                    // `round_*` of a non-negative non-denormal yields +0, an integer >= 1, or +Inf.
+                    Some(("dx.op.unary.f32", 26..=29, &[x])) => self.nonneg_f32(x, next, visiting),
+                    // `fmax`/`fmin` of two non-negative non-denormals picks one of them.
+                    Some(("dx.op.binary.f32", 35 | 36, &[a, b])) => {
+                        self.nonneg_f32(a, next, visiting) && self.nonneg_f32(b, next, visiting)
+                    }
+                    // `legacyF16ToF32` on `[0x0000, 0x7c00]` yields +0, >= 2^-24 (normal f32), or +Inf.
+                    Some(("dx.op.legacyF16ToF32", 131, &[h])) => self.max_u32(h, 4) <= 0x7c00,
+                    _ => false,
+                };
+                exact
+                    || self
+                        .f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+                        .is_some_and(|lo| lo >= f64::from(f32::MIN_POSITIVE))
+            }
+            _ => self
+                .f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+                .is_some_and(|lo| lo >= f64::from(f32::MIN_POSITIVE)),
         }
+    }
+
+    fn nonneg_or_nan_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_nan() || k >= 0.0;
+        }
+        if let Some((i, next)) = self.f32_inst(v, depth) {
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp, _) => return true,
+                Op::Cast(Cast::Bitcast, inner) => {
+                    if let Some(f) = self.float_source(*inner) {
+                        return self.nonneg_or_nan_f32(f, next, visiting);
+                    }
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        return ks.iter().all(|k| k.is_nan() || *k >= 0.0);
+                    }
+                    if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let all = arms
+                            .into_iter()
+                            .all(|a| self.nonneg_or_nan_f32(a, next, visiting));
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        return all;
+                    }
+                }
+                Op::Select(_, x, y) => {
+                    return self.nonneg_or_nan_f32(*x, next, visiting)
+                        && self.nonneg_or_nan_f32(*y, next, visiting);
+                }
+                Op::Phi(inc) => {
+                    if inc.is_empty() || visiting.contains(&i) {
+                        return false;
+                    }
+                    visiting.push(i);
+                    let all = inc
+                        .iter()
+                        .all(|&(val, _)| self.nonneg_or_nan_f32(val, next, visiting));
+                    visiting.pop();
+                    return all;
+                }
+                Op::Bin(Bin::Add, a, b, _) => {
+                    if self.nonneg_or_nan_f32(*a, next, visiting)
+                        && self.nonneg_or_nan_f32(*b, next, visiting)
+                    {
+                        return true;
+                    }
+                }
+                Op::Bin(Bin::Mul, a, b, _) => {
+                    if a == b
+                        || (self.nonneg_or_nan_f32(*a, next, visiting)
+                            && self.nonneg_or_nan_f32(*b, next, visiting))
+                    {
+                        return true;
+                    }
+                }
+                Op::Call(..) => match self.dx_call(i) {
+                    // fabs, saturate, exp (2^x), frc, sqrt: never strictly negative
+                    // (`sqrt(-0)` is `-0`, `sqrt(<0)` is `NaN`).
+                    Some(("dx.op.unary.f32", 6 | 7 | 21 | 22 | 24, _)) => return true,
+                    Some(("dx.op.binary.f32", 35 | 36, &[a, b]))
+                        if self.nonneg_or_nan_f32(a, next, visiting)
+                            && self.nonneg_or_nan_f32(b, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some(("dx.op.tertiary.f32", 46, &[a, b, c]))
+                        if (a == b
+                            || (self.nonneg_or_nan_f32(a, next, visiting)
+                                && self.nonneg_or_nan_f32(b, next, visiting)))
+                            && self.nonneg_or_nan_f32(c, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some((
+                        "dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32",
+                        code @ (54..=56),
+                        args,
+                    )) => {
+                        let n = (code - 52) as usize;
+                        if args.len() == 2 * n
+                            && (0..n).all(|k| {
+                                args[k] == args[n + k]
+                                    || (self.nonneg_or_nan_f32(args[k], next, visiting)
+                                        && self.nonneg_or_nan_f32(args[n + k], next, visiting))
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    Some(("dx.op.legacyF16ToF32", 131, &[h])) if self.max_u32(h, 4) < 0x8000 => {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        self.f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+            .is_some_and(|lo| lo >= 0.0)
+    }
+
+    fn pos_normal_or_inf_or_nan_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_nan() || k >= f32::MIN_POSITIVE;
+        }
+        if let Some((i, next)) = self.f32_inst(v, depth) {
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => {
+                    if let Some(f) = self.float_source(*inner) {
+                        return self.pos_normal_or_inf_or_nan_f32(f, next, visiting);
+                    }
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        return ks.iter().all(|k| k.is_nan() || *k >= f32::MIN_POSITIVE);
+                    }
+                    if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let all = arms
+                            .into_iter()
+                            .all(|a| self.pos_normal_or_inf_or_nan_f32(a, next, visiting));
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        return all;
+                    }
+                }
+                Op::Select(_, x, y) => {
+                    return self.pos_normal_or_inf_or_nan_f32(*x, next, visiting)
+                        && self.pos_normal_or_inf_or_nan_f32(*y, next, visiting);
+                }
+                Op::Phi(inc) => {
+                    if inc.is_empty() || visiting.contains(&i) {
+                        return false;
+                    }
+                    visiting.push(i);
+                    let all = inc
+                        .iter()
+                        .all(|&(val, _)| self.pos_normal_or_inf_or_nan_f32(val, next, visiting));
+                    visiting.pop();
+                    return all;
+                }
+                Op::Bin(Bin::Add, a, b, _) => {
+                    if (self.pos_normal_or_inf_or_nan_f32(*a, next, visiting)
+                        && self.nonneg_or_nan_f32(*b, next, visiting))
+                        || (self.pos_normal_or_inf_or_nan_f32(*b, next, visiting)
+                            && self.nonneg_or_nan_f32(*a, next, visiting))
+                    {
+                        return true;
+                    }
+                }
+                Op::Bin(Bin::Mul, a, b, _) => {
+                    if (self.float_k(*a).is_some_and(|k| k >= 1.0)
+                        && self.pos_normal_or_inf_or_nan_f32(*b, next, visiting))
+                        || (self.float_k(*b).is_some_and(|k| k >= 1.0)
+                            && self.pos_normal_or_inf_or_nan_f32(*a, next, visiting))
+                    {
+                        return true;
+                    }
+                }
+                Op::Call(..) => match self.dx_call(i) {
+                    Some(("dx.op.unary.f32", 21, &[x]))
+                        if self.nonneg_or_nan_f32(x, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some(("dx.op.unary.f32", 24, &[x]))
+                        if self.pos_normal_or_inf_or_nan_f32(x, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some(("dx.op.binary.f32", 35 | 36, &[a, b]))
+                        if self.pos_normal_or_inf_or_nan_f32(a, next, visiting)
+                            && self.pos_normal_or_inf_or_nan_f32(b, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some(("dx.op.tertiary.f32", 46, &[a, b, c]))
+                        if (a == b
+                            || (self.nonneg_or_nan_f32(a, next, visiting)
+                                && self.nonneg_or_nan_f32(b, next, visiting)))
+                            && self.pos_normal_or_inf_or_nan_f32(c, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        self.f32_lo(v, RANGE_DEPTH, &mut Vec::new())
+            .is_some_and(|lo| lo >= f64::from(f32::MIN_POSITIVE))
+    }
+
+    fn no_negzero_or_denorm_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.to_bits() == 0 || (k != 0.0 && !k.is_subnormal());
+        }
+        if let Some((i, next)) = self.f32_inst(v, depth) {
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => return true,
+                Op::Cast(Cast::Bitcast, inner) => {
+                    if let Some(f) = self.float_source(*inner) {
+                        return self.no_negzero_or_denorm_f32(f, next, visiting);
+                    }
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        return ks
+                            .iter()
+                            .all(|k| k.to_bits() == 0 || (*k != 0.0 && !k.is_subnormal()));
+                    }
+                    if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let all = arms
+                            .into_iter()
+                            .all(|a| self.no_negzero_or_denorm_f32(a, next, visiting));
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        return all;
+                    }
+                }
+                Op::Select(_, x, y) => {
+                    return self.no_negzero_or_denorm_f32(*x, next, visiting)
+                        && self.no_negzero_or_denorm_f32(*y, next, visiting);
+                }
+                Op::Phi(inc) => {
+                    if inc.is_empty() || visiting.contains(&i) {
+                        return false;
+                    }
+                    visiting.push(i);
+                    let all = inc
+                        .iter()
+                        .all(|&(val, _)| self.no_negzero_or_denorm_f32(val, next, visiting));
+                    visiting.pop();
+                    return all;
+                }
+                Op::Call(..) => match self.dx_call(i) {
+                    Some(("dx.op.unary.f32", 6, &[x]))
+                        if self.no_negzero_or_denorm_f32(x, next, visiting) =>
+                    {
+                        return true;
+                    }
+                    Some(("dx.op.legacyF16ToF32", 131, &[h])) if self.max_u32(h, 4) < 0x8000 => {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        self.nonneg_f32(v, RANGE_DEPTH, &mut Vec::new())
+            || self.nonzero_f32(v, 4, &mut Vec::new())
     }
 
     /// A sound upper bound on `|v|` where `v`, an `f32`, is provably never ±Inf or NaN; at
@@ -984,9 +1405,26 @@ impl Module {
             Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
                 Some(f) => self.f32_abs(f, next, visiting),
                 // Each constant by the constant rule above: finite, and the largest size.
-                None => self.fact_choices(*inner)?.iter().try_fold(0.0f64, |m, k| {
-                    k.is_finite().then(|| m.max(f64::from(*k).abs()))
-                }),
+                None => {
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        ks.iter().try_fold(0.0f64, |m, k| {
+                            k.is_finite().then(|| m.max(f64::from(*k).abs()))
+                        })
+                    } else if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let best = arms.into_iter().try_fold(0.0f64, |m, a| {
+                            self.f32_abs(a, next, visiting).map(|ma| m.max(ma))
+                        });
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        best
+                    } else {
+                        None
+                    }
+                }
             },
             Op::Select(_, x, y) => {
                 let mx = self.f32_abs(*x, next, visiting)?;
@@ -1126,6 +1564,11 @@ impl Module {
                         }
                         bounded(sum * ROUND_UP)
                     }
+                    // legacyF16ToF32 on finite non-negative binary16 `[0x0000, 0x7bff]`:
+                    // at most `65504.0` (never ±Inf or NaN).
+                    ("dx.op.legacyF16ToF32", 131, &[h]) if self.max_u32(h, 4) < 0x7c00 => {
+                        Some(65504.0)
+                    }
                     _ => None,
                 }
             }
@@ -1185,9 +1628,26 @@ impl Module {
                 Some(f) => self.f32_lo(f, next, visiting),
                 // Each constant by the constant rule above (finite), the least of them;
                 // `f32_lo` applies the flush rule to it as to a lone constant.
-                None => self.fact_choices(*inner)?.iter().try_fold(f64::INFINITY, |m, k| {
-                    k.is_finite().then(|| m.min(f64::from(*k)))
-                }),
+                None => {
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        ks.iter().try_fold(f64::INFINITY, |m, k| {
+                            k.is_finite().then(|| m.min(f64::from(*k)))
+                        })
+                    } else if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let best = arms.into_iter().try_fold(f64::INFINITY, |m, a| {
+                            self.f32_lo(a, next, visiting).map(|la| m.min(la))
+                        });
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        best.filter(|b| b.is_finite())
+                    } else {
+                        None
+                    }
+                }
             },
             Op::Select(_, x, y) => {
                 let lx = self.f32_lo(*x, next, visiting)?;
@@ -1226,9 +1686,11 @@ impl Module {
             }
             Op::Bin(Bin::Sub, a, b, _) => {
                 let la = self.f32_lo(*a, next, visiting)?;
-                let mb = self.f32_abs(*b, next, &mut Vec::new())?;
-                let raw = la - mb;
-                let lo = if raw >= 0.0 {
+                let hb = self.f32_hi(*b, next, &mut Vec::new())?;
+                let raw = la - hb;
+                let lo = if la >= 0.0 && hb <= 0.0 {
+                    (raw * ROUND_DOWN).max(la.max(-hb))
+                } else if raw >= 0.0 {
                     raw * ROUND_DOWN
                 } else {
                     raw * ROUND_UP
@@ -1239,17 +1701,27 @@ impl Module {
                 if a == b && finite(*a) {
                     return Some(0.0);
                 }
-                let la = self.f32_lo(*a, next, visiting)?;
-                let lb = self.f32_lo(*b, next, visiting)?;
-                if la < 0.0 || lb < 0.0 {
-                    return None;
+                if let (Some(la), Some(lb)) = (
+                    self.f32_lo(*a, next, visiting),
+                    self.f32_lo(*b, next, visiting),
+                ) && la >= 0.0
+                    && lb >= 0.0
+                    && ((la >= NONZERO_LO && lb >= NONZERO_LO) || (finite(*a) && finite(*b)))
+                {
+                    let prod = la * lb;
+                    return Some(if prod < 1e-35 { 0.0 } else { prod * ROUND_DOWN });
                 }
-                // +Inf × 0 is NaN: either both are at least a normal, or both are finite.
-                if !(la >= NONZERO_LO && lb >= NONZERO_LO) && !(finite(*a) && finite(*b)) {
-                    return None;
+                if let (Some(ha), Some(hb)) = (
+                    self.f32_hi(*a, next, &mut Vec::new()),
+                    self.f32_hi(*b, next, &mut Vec::new()),
+                ) && ha <= 0.0
+                    && hb <= 0.0
+                    && ((ha <= -NONZERO_LO && hb <= -NONZERO_LO) || (finite(*a) && finite(*b)))
+                {
+                    let prod = ha * hb;
+                    return Some(if prod < 1e-35 { 0.0 } else { prod * ROUND_DOWN });
                 }
-                let prod = la * lb;
-                Some(if prod < 1e-35 { 0.0 } else { prod * ROUND_DOWN })
+                self.f32_abs(v, depth, &mut Vec::new()).map(|m| -m)
             }
             Op::Call(..) => {
                 let (name, code, args) = self.dx_call(idx)?;
@@ -1285,17 +1757,18 @@ impl Module {
                             None => 0.0,
                         })
                     }
-                    // exp (2^x): at least 2^lo.
+                    // exp (2^x): at least 2^lo. For x >= -125, 2^-125 = 2 * MIN_POSITIVE
+                    // stays strictly normal even with D3D's 3-ULP `exp2` slack.
                     ("dx.op.unary.f32", 21, &[x]) => {
                         if let Some(lo) = self.f32_lo(x, next, visiting) {
-                            Some(if lo >= -100.0 {
+                            Some(if lo >= -125.0 {
                                 2f64.powf(lo.min(100.0)) * ROUND_DOWN
                             } else {
                                 0.0
                             })
                         } else {
                             let ma = self.f32_abs(x, next, &mut Vec::new())?;
-                            Some(if ma <= 100.0 {
+                            Some(if ma <= 125.0 {
                                 2f64.powf(-ma) * ROUND_DOWN
                             } else {
                                 0.0
@@ -1317,10 +1790,79 @@ impl Module {
                         let la = self.f32_lo(a, next, visiting)?;
                         Some(la.min(self.f32_lo(b, next, visiting)?))
                     }
-                    _ => None,
+                    // mad: a * b + c (sound for both fused FMA and unfused mul+add).
+                    ("dx.op.tertiary.f32", 46, &[a, b, c]) => {
+                        let lc = self.f32_lo(c, next, visiting)?;
+                        if a == b && finite(a) {
+                            let lo = if lc >= 0.0 { lc } else { lc * ROUND_UP };
+                            return (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo);
+                        }
+                        let nonneg_prod = if let (Some(la), Some(lb)) = (
+                            self.f32_lo(a, next, visiting),
+                            self.f32_lo(b, next, visiting),
+                        ) && la >= 0.0
+                            && lb >= 0.0
+                            && ((la >= NONZERO_LO && lb >= NONZERO_LO) || (finite(a) && finite(b)))
+                        {
+                            let p = la * lb;
+                            Some(if p < 1e-35 { 0.0 } else { p * ROUND_DOWN })
+                        } else if let (Some(ha), Some(hb)) = (
+                            self.f32_hi(a, next, &mut Vec::new()),
+                            self.f32_hi(b, next, &mut Vec::new()),
+                        ) && ha <= 0.0
+                            && hb <= 0.0
+                            && ((ha <= -NONZERO_LO && hb <= -NONZERO_LO)
+                                || (finite(a) && finite(b)))
+                        {
+                            let p = ha * hb;
+                            Some(if p < 1e-35 { 0.0 } else { p * ROUND_DOWN })
+                        } else {
+                            None
+                        };
+                        if let Some(prod_lo) = nonneg_prod {
+                            let raw = prod_lo + lc;
+                            let lo = if lc >= 0.0 {
+                                (raw * ROUND_DOWN).max(prod_lo.max(lc))
+                            } else if raw >= 0.0 {
+                                raw * ROUND_DOWN
+                            } else {
+                                raw * ROUND_UP
+                            };
+                            return (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo);
+                        }
+                        let ma = self.f32_abs(a, next, &mut Vec::new())?;
+                        let mb = self.f32_abs(b, next, &mut Vec::new())?;
+                        let prod_abs = ma * mb * ROUND_UP;
+                        if !prod_abs.is_finite() || prod_abs > MAX_ARITH_BOUND {
+                            return None;
+                        }
+                        let raw = lc - prod_abs;
+                        let lo = if raw >= 0.0 {
+                            raw * ROUND_DOWN
+                        } else {
+                            raw * ROUND_UP
+                        };
+                        (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
+                    }
+                    // Self-dot of a finite vector is >= 0.
+                    ("dx.op.dot2.f32", 54, _)
+                    | ("dx.op.dot3.f32", 55, _)
+                    | ("dx.op.dot4.f32", 56, _) => {
+                        let n = (code - 52) as usize;
+                        if args.len() == 2 * n
+                            && (0..n).all(|k| args[k] == args[n + k] && finite(args[k]))
+                        {
+                            Some(0.0)
+                        } else {
+                            self.f32_abs(v, depth, &mut Vec::new()).map(|m| -m)
+                        }
+                    }
+                    // legacyF16ToF32 on `[0x0000, 0x7c00]` is >= +0.0 (never NaN or negative).
+                    ("dx.op.legacyF16ToF32", 131, &[h]) if self.max_u32(h, 4) <= 0x7c00 => Some(0.0),
+                    _ => self.f32_abs(v, depth, &mut Vec::new()).map(|m| -m),
                 }
             }
-            _ => None,
+            _ => self.f32_abs(v, depth, &mut Vec::new()).map(|m| -m),
         }
     }
 
@@ -1348,9 +1890,26 @@ impl Module {
             Op::Cast(Cast::Bitcast, inner) => match self.float_source(*inner) {
                 Some(f) => self.f32_hi(f, next, visiting),
                 // As in `f32_lo_form`: the greatest of the constants, all finite.
-                None => self.fact_choices(*inner)?.iter().try_fold(f64::NEG_INFINITY, |m, k| {
-                    k.is_finite().then(|| m.max(f64::from(*k)))
-                }),
+                None => {
+                    if let Some(ks) = self.fact_choices(*inner) {
+                        ks.iter().try_fold(f64::NEG_INFINITY, |m, k| {
+                            k.is_finite().then(|| m.max(f64::from(*k)))
+                        })
+                    } else if let Some((phi_id, arms)) = self.fact_f32_arms(*inner, visiting) {
+                        if let Some(pid) = phi_id {
+                            visiting.push(pid);
+                        }
+                        let best = arms.into_iter().try_fold(f64::NEG_INFINITY, |m, a| {
+                            self.f32_hi(a, next, visiting).map(|ha| m.max(ha))
+                        });
+                        if phi_id.is_some() {
+                            visiting.pop();
+                        }
+                        best.filter(|b| b.is_finite())
+                    } else {
+                        None
+                    }
+                }
             },
             Op::Select(_, x, y) => {
                 let hx = self.f32_hi(*x, next, visiting)?;
@@ -1384,9 +1943,36 @@ impl Module {
                 };
                 (hi.is_finite() && hi <= MAX_ARITH_BOUND).then_some(hi)
             }
-            // A negation (`±0 - x`, exact).
-            Op::Bin(Bin::Sub, a, b, _) if self.float_k(*a).is_some_and(|k| k == 0.0) => {
-                self.f32_lo(*b, next, &mut Vec::new()).map(|lo| -lo)
+            // Negation (`±0 - x`, exact) or general subtraction `a - b <= hi(a) - lo(b)`.
+            Op::Bin(Bin::Sub, a, b, _) => {
+                if self.float_k(*a).is_some_and(|k| k == 0.0) {
+                    return self.f32_lo(*b, next, &mut Vec::new()).map(|lo| -lo);
+                }
+                let ha = self.f32_hi(*a, next, visiting)?;
+                let lb = self.f32_lo(*b, next, &mut Vec::new())?;
+                let raw = ha - lb;
+                let hi = if raw >= 0.0 {
+                    raw * ROUND_UP
+                } else {
+                    raw * ROUND_DOWN
+                };
+                (hi.is_finite() && hi <= MAX_ARITH_BOUND).then_some(hi)
+            }
+            Op::Bin(Bin::Mul, a, b, _) => {
+                let finite = |u: V| self.f32_abs(u, next, &mut Vec::new()).is_some();
+                let opp = |pos: V, neg: V| -> Option<f64> {
+                    let lp = self.f32_lo(pos, next, &mut Vec::new())?;
+                    let hn = self.f32_hi(neg, next, &mut Vec::new())?;
+                    if lp < 0.0 || hn > 0.0 {
+                        return None;
+                    }
+                    if !(lp >= NONZERO_LO && hn <= -NONZERO_LO) && !(finite(pos) && finite(neg)) {
+                        return None;
+                    }
+                    let prod = lp * hn;
+                    Some(if prod > -1e-35 { 0.0 } else { prod * ROUND_DOWN })
+                };
+                opp(*a, *b).or_else(|| opp(*b, *a)).or_else(|| abs(v))
             }
             Op::Call(..) => match self.dx_call(idx) {
                 // saturate.
@@ -1405,6 +1991,57 @@ impl Module {
                 Some(("dx.op.binary.f32", 35, &[a, b])) => {
                     let ha = self.f32_hi(a, next, visiting)?;
                     Some(ha.max(self.f32_hi(b, next, visiting)?))
+                }
+                // mad: a * b + c.
+                Some(("dx.op.tertiary.f32", 46, &[a, b, c])) => {
+                    let finite = |u: V| self.f32_abs(u, next, &mut Vec::new()).is_some();
+                    if let Some(hc) = self.f32_hi(c, next, visiting) {
+                        let opp = |pos: V, neg: V| -> Option<f64> {
+                            let lp = self.f32_lo(pos, next, &mut Vec::new())?;
+                            let hn = self.f32_hi(neg, next, &mut Vec::new())?;
+                            if lp < 0.0 || hn > 0.0 {
+                                return None;
+                            }
+                            if !(lp >= NONZERO_LO && hn <= -NONZERO_LO)
+                                && !(finite(pos) && finite(neg))
+                            {
+                                return None;
+                            }
+                            let prod = lp * hn;
+                            Some(if prod > -1e-35 { 0.0 } else { prod * ROUND_DOWN })
+                        };
+                        if let Some(prod_hi) = opp(a, b).or_else(|| opp(b, a)) {
+                            let raw = prod_hi + hc;
+                            let hi = if hc <= 0.0 {
+                                (raw * ROUND_DOWN).min(prod_hi.min(hc))
+                            } else if raw >= 0.0 {
+                                raw * ROUND_UP
+                            } else {
+                                raw * ROUND_DOWN
+                            };
+                            if hi.is_finite() && hi <= MAX_ARITH_BOUND {
+                                return Some(hi);
+                            }
+                        }
+                        if let (Some(ma), Some(mb)) = (
+                            self.f32_abs(a, next, &mut Vec::new()),
+                            self.f32_abs(b, next, &mut Vec::new()),
+                        ) {
+                            let prod_abs = ma * mb * ROUND_UP;
+                            if prod_abs.is_finite() && prod_abs <= MAX_ARITH_BOUND {
+                                let raw = hc + prod_abs;
+                                let hi = if raw >= 0.0 {
+                                    raw * ROUND_UP
+                                } else {
+                                    raw * ROUND_DOWN
+                                };
+                                if hi.is_finite() && hi <= MAX_ARITH_BOUND {
+                                    return Some(hi);
+                                }
+                            }
+                        }
+                    }
+                    abs(v)
                 }
                 _ => abs(v),
             },

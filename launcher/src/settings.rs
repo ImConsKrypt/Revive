@@ -169,6 +169,8 @@ pub struct UserSettings {
     /// When "Set up for this PC" last applied the settings recommended for this PC (seconds since
     /// 1970): the first-run steps on Play count that step as done.
     pub detected_at: Option<u64>,
+    /// A settings import or explicit choice of defaults takes precedence over first-run tuning.
+    pub skip_first_tune: bool,
     /// A plain dark window instead of the picture behind it and the glass panels.
     pub plain_background: bool,
 }
@@ -202,6 +204,7 @@ impl Default for UserSettings {
             import_offer_answered: false,
             fixes: BTreeMap::new(),
             detected_at: None,
+            skip_first_tune: false,
             plain_background: false,
         }
     }

@@ -31,12 +31,16 @@
 //! are packed the same way into heaps of their own memory, one being filled
 //! per kind ([`buffer_wb_l0`], [`buffer_gpu_upload`]).
 //!
-//! Lock order: [`FILLING`] (and each kind's) is taken with no lock of
-//! `crate::shadow`'s held, and under it only the host device is called, to
-//! make a heap.
+//! A small stock of fresh slabs stands ready for each memory kind. Only
+//! unused heaps enter the stock, so a title copy always starts zeroed.
+//! Pressure drops the stock and invalidates any refill in the driver.
+//! Adapted from Xiaohu's copyheaps.rs (GPL-3.0-or-later).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
+
+use parking_lot::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 
@@ -88,142 +92,224 @@ struct Filling {
     cutter: Cutter,
 }
 
-static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
-/// The heap being filled of `CUSTOM` write-back `L0` memory the CPU maps
-/// ([`buffer_wb_l0`]).
-static FILLING_WB_L0: Mutex<Option<Filling>> = Mutex::new(None);
-/// The heap being filled of `GPU_UPLOAD` memory ([`buffer_gpu_upload`]).
-static FILLING_GPU_UPLOAD: Mutex<Option<Filling>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Kind {
+    Card,
+    WbL0,
+    GpuUpload,
+}
 
-/// Copies placed in heaps here, heaps made, and copies made committed for a
-/// place refused.
+impl Kind {
+    const ALL: [Self; 3] = [Self::Card, Self::WbL0, Self::GpuUpload];
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Card => 8,
+            Self::WbL0 | Self::GpuUpload => 2,
+        }
+    }
+
+    fn pool(self) -> &'static CopyPool {
+        &POOLS[self as usize]
+    }
+
+    fn make(self, host: &crate::host::Host) -> Option<ID3D12Heap> {
+        let (heap, name) = match self {
+            Self::Card => (host.buffer_heap(Pool::Copies, SLAB)?, "small host copies, a heap of them"),
+            Self::WbL0 => (host.buffer_wb_l0_heap(Pool::Copies, SLAB)?, "small WB L0 host copies, a heap of them"),
+            Self::GpuUpload => (host.buffer_gpu_upload_heap(Pool::Copies, SLAB)?, "small GPU_UPLOAD host copies, a heap of them"),
+        };
+        crate::host::name(&heap, || name.to_owned());
+        if HEAPS.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                slab = SLAB,
+                most = MOST,
+                "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
+                 (an AMD card with a budget under the pack line, or VICTORYX_PACK_COPIES=1)",
+                MOST >> 10,
+                SLAB >> 10
+            );
+        }
+        Some(heap)
+    }
+}
+
+/// A stock contains only heaps that have never had a resource placed in
+/// them. An epoch prevents an in-progress refill from undoing a trim.
+struct Standing<H> {
+    heaps: Vec<H>,
+    epoch: u64,
+}
+
+impl<H> Standing<H> {
+    const fn new() -> Self {
+        Self { heaps: Vec::new(), epoch: 0 }
+    }
+
+    fn refill_epoch(&self, limit: usize) -> Option<u64> {
+        (self.heaps.len() < limit).then_some(self.epoch)
+    }
+
+    fn insert(&mut self, heap: H, epoch: u64, limit: usize) -> Result<(), H> {
+        if self.refill_epoch(limit) == Some(epoch) {
+            self.heaps.push(heap);
+            Ok(())
+        } else {
+            Err(heap)
+        }
+    }
+
+    fn trim(&mut self) -> Vec<H> {
+        self.epoch = self.epoch.wrapping_add(1);
+        std::mem::take(&mut self.heaps)
+    }
+}
+
+struct CopyPool {
+    filling: Mutex<Option<Filling>>,
+    making: Mutex<()>,
+    standing: Mutex<Standing<ID3D12Heap>>,
+}
+
+impl CopyPool {
+    const fn new() -> Self {
+        Self { filling: Mutex::new(None), making: Mutex::new(()), standing: Mutex::new(Standing::new()) }
+    }
+
+    fn cut(&self, size: u64) -> Option<(ID3D12Heap, u64)> {
+        let mut filling = self.filling.lock();
+        let f = filling.as_mut()?;
+        let offset = f.cutter.cut(size)?;
+        Some((f.heap.clone(), offset))
+    }
+}
+
+static POOLS: [CopyPool; 3] = [const { CopyPool::new() }; 3];
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static REFILLS: AtomicU8 = AtomicU8::new(0);
 
-/// A place for a copy of `size` bytes: a heap and the offset in it. A new
-/// heap where the one being filled has no room.
-fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
-        && let Some(offset) = f.cutter.cut(size)
-    {
-        return Some((f.heap.clone(), offset));
+/// Take solely unplaced slabs. The current slab and slabs owned by live
+/// buffers remain on their normal ownership path. Drop outside each lock.
+pub(crate) fn trim_standing() {
+    for pool in &POOLS {
+        let released = pool.standing.lock().trim();
+        drop(released);
     }
-    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
-    crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
-    if HEAPS.fetch_add(1, Relaxed) == 0 {
-        tracing::info!(
-            slab = SLAB,
-            most = MOST,
-            "host copies: copies of up to {} KiB packed into heaps of {} KiB of the card's memory they share \
-             (an AMD card with a budget under the pack line, or VICTORYX_PACK_COPIES=1)",
-            MOST >> 10,
-            SLAB >> 10
-        );
+}
+
+fn refill(kind: Kind) {
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let pool = kind.pool();
+    let limit = kind.limit();
+    for _ in 0..limit {
+        if crate::cardmem::above_watermark() {
+            trim_standing();
+            return;
+        }
+        let Some(epoch) = pool.standing.lock().refill_epoch(limit) else { return };
+        let Some(heap) = kind.make(host) else { return };
+        if crate::cardmem::above_watermark() {
+            trim_standing();
+            return;
+        }
+        // Keep the result until the lock is let go, including on rejection.
+        let inserted = pool.standing.lock().insert(heap, epoch, limit);
+        if inserted.is_err() {
+            return;
+        }
     }
+}
+
+fn refill_soon(kind: Kind) {
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("vx-copy-heaps".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                let pending = REFILLS.swap(0, Relaxed);
+                for kind in Kind::ALL {
+                    if pending & (1 << kind as usize) != 0 {
+                        refill(kind);
+                    }
+                }
+            }
+        }).ok().map(|_| tx)
+    });
+    if let Some(worker) = worker {
+        REFILLS.fetch_or(1 << kind as usize, Relaxed);
+        let _ = worker.try_send(());
+    }
+}
+
+fn place(kind: Kind, size: u64) -> Option<(ID3D12Heap, u64)> {
+    let pool = kind.pool();
+    if let Some(cut) = pool.cut(size) {
+        return Some(cut);
+    }
+    // Serialize foreground makers without blocking cuts or pressure trims
+    // on WDDM. A small cut may still fit in the old slab during creation.
+    let making = pool.making.lock();
+    if let Some(cut) = pool.cut(size) {
+        return Some(cut);
+    }
+    let hold = crate::heaps::upload_heap_hold_enabled();
+    let pressure = hold && crate::cardmem::above_watermark();
+    if pressure {
+        trim_standing();
+    }
+    let standby = if hold && !pressure { pool.standing.lock().heaps.pop() } else { None };
+    let heap = standby.or_else(|| kind.make(crate::host::host()?))?;
     let mut cutter = Cutter::default();
     let offset = cutter.cut(size)?;
-    *filling = Some(Filling { heap: heap.clone(), cutter });
+    let old = pool.filling.lock().replace(Filling { heap: heap.clone(), cutter });
+    drop(making);
+    if hold && !pressure {
+        refill_soon(kind);
+    }
+    drop(old);
     Some((heap, offset))
 }
 
-/// The buffer of a copy of `size` bytes, placed by `make` in a heap shared
-/// with other copies at the offset given, where copies are packed
-/// (`crate::cardmem::pack_copies`) and it is small enough. `None` where it
-/// is not packed: the caller makes it committed.
+/// Place a small copy in a fresh range of card memory where copy packing
+/// is enabled. The caller falls back to a committed copy on failure.
 pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>) -> Option<ID3D12Resource> {
-    if !packed(size) || !crate::cardmem::pack_copies() {
-        return None;
-    }
-    let placed = place(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
-    match placed {
-        Some(_) => PLACED.fetch_add(1, Relaxed),
-        None => REFUSED.fetch_add(1, Relaxed),
-    };
-    placed
+    buffer_in(Kind::Card, size, make)
 }
 
-/// [`buffer`], in a heap shared with other copies of `CUSTOM` write-back
-/// `L0` memory (`crate::host::Host::buffer_wb_l0_heap`), for a UMA host's
-/// copies the CPU maps for good and diff-copies into (`crate::shadow`):
-/// four 64 KiB copies to a 256 KiB heap rather than an allocation each.
-/// Ported from neon-agi/tequila `3b383a4`.
+/// Place a small CPU-mapped copy in a fresh write-back L0 range.
+/// Mapped copy packing was ported from neon-agi/tequila 3b383a4.
 pub(crate) fn buffer_wb_l0(
     size: u64,
     make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
 ) -> Option<ID3D12Resource> {
-    buffer_in(
-        &FILLING_WB_L0,
-        size,
-        make,
-        |h, pool, bytes| h.buffer_wb_l0_heap(pool, bytes),
-        "small WB L0 host copies, a heap of them",
-    )
+    buffer_in(Kind::WbL0, size, make)
 }
 
-/// [`buffer`], in a heap shared with other copies of `GPU_UPLOAD` memory
-/// (`crate::host::Host::buffer_gpu_upload_heap`), for a UMA host's copies
-/// the CPU maps for good and only writes (`crate::shadow`).
-/// Ported from neon-agi/tequila `3b383a4`.
+/// Place a small CPU-mapped copy in a fresh GPU_UPLOAD range.
 pub(crate) fn buffer_gpu_upload(
     size: u64,
     make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
 ) -> Option<ID3D12Resource> {
-    buffer_in(
-        &FILLING_GPU_UPLOAD,
-        size,
-        make,
-        |h, pool, bytes| h.buffer_gpu_upload_heap(pool, bytes),
-        "small GPU_UPLOAD host copies, a heap of them",
-    )
+    buffer_in(Kind::GpuUpload, size, make)
 }
 
-/// [`buffer`] with the heap being filled `filling`, whose new heaps
-/// `heap` makes and are named `name`.
 fn buffer_in(
-    filling: &Mutex<Option<Filling>>,
+    kind: Kind,
     size: u64,
     make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
-    heap: impl FnOnce(&crate::host::Host, Pool, u64) -> Option<ID3D12Heap>,
-    name: &'static str,
 ) -> Option<ID3D12Resource> {
     if !packed(size) || !crate::cardmem::pack_copies() {
         return None;
     }
-    let placed = place_in(filling, size, heap, name)
-        .and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    let placed = place(kind, size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),
         None => REFUSED.fetch_add(1, Relaxed),
     };
     placed
-}
-
-/// [`place`] in the heap being filled `filling`, a new heap made by `heap`
-/// where it has no room.
-fn place_in(
-    filling: &Mutex<Option<Filling>>,
-    size: u64,
-    heap: impl FnOnce(&crate::host::Host, Pool, u64) -> Option<ID3D12Heap>,
-    name: &'static str,
-) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = filling.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
-        && let Some(offset) = f.cutter.cut(size)
-    {
-        return Some((f.heap.clone(), offset));
-    }
-    let heap = heap(crate::host::host()?, Pool::Copies, SLAB)?;
-    crate::host::name(&heap, || name.to_owned());
-    HEAPS.fetch_add(1, Relaxed);
-    let mut cutter = Cutter::default();
-    let offset = cutter.cut(size)?;
-    *filling = Some(Filling {
-        heap: heap.clone(),
-        cutter,
-    });
-    Some((heap, offset))
 }
 
 /// Copies placed, heaps made and places refused, since the start (for the
@@ -258,7 +344,7 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, MOST, SLAB, packed};
+    use super::{Cutter, MOST, SLAB, Standing, packed};
 
     const K64: u64 = 64 << 10;
 
@@ -312,4 +398,36 @@ mod tests {
             assert_eq!(c.cut(K64), Some(K64), "a refused size leaves the heap as it was");
         }
     }
+    #[test]
+    fn pressure_discards_ready_slabs_and_rejects_a_refill_in_flight() {
+        use parking_lot::Mutex;
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let stock = Mutex::new(Standing::new());
+        let old_epoch = stock.lock().refill_epoch(2).unwrap();
+        assert_eq!(stock.lock().insert(1, old_epoch, 2), Ok(()));
+        let (began, started) = mpsc::channel();
+        let (finish, complete) = mpsc::channel();
+        thread::scope(|s| {
+            let stock = &stock;
+            s.spawn(move || {
+                let epoch = stock.lock().refill_epoch(2).unwrap();
+                began.send(()).unwrap();
+                complete.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(stock.lock().insert(2, epoch, 2), Err(2));
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(stock.lock().trim(), [1]);
+            finish.send(()).unwrap();
+        });
+        let mut stock = stock.lock();
+        assert!(stock.heaps.is_empty());
+        let epoch = stock.refill_epoch(2).unwrap();
+        assert_eq!(stock.insert(3, epoch, 2), Ok(()));
+        assert_eq!(stock.insert(4, epoch, 2), Ok(()));
+        assert_eq!(stock.insert(5, epoch, 2), Err(5));
+        assert_eq!(stock.heaps.pop(), Some(4));
+        assert_eq!(stock.trim(), [3]);
+    }
+
 }

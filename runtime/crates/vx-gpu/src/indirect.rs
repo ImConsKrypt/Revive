@@ -543,6 +543,9 @@ enum OverKind {
     /// Eight groups per 16x16 pixels (the final gathers): 115,200 at
     /// 2560x1440 (two parts), 259,200 at 3840x2160 (four).
     Tile16x16x8,
+    /// Fixed 1D group count independent of render resolution (e.g.
+    /// `TrailMapBlitBlurCombineFade_indirect`: 65,536 -> 2 parts, not 4).
+    Fixed(u32),
     /// Not read from the screen's size (the scene, or no bound read): always
     /// every part.
     ByContent,
@@ -557,7 +560,7 @@ const OVER: &[(&str, OverKind)] = &[
     ("0ea6fac38d096770", OverKind::ByContent), // DenoiseShadowMaskLDSPacked: by content
     // The next two and 731a39171b568298 from skuza-oss/vodka 9eaebdc (#4224,
     // GPL-3.0-or-later).
-    ("0f303afc7d91c03a", OverKind::ByContent), // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
+    ("0f303afc7d91c03a", OverKind::Fixed(65_536)), // TrailMapBlitBlurCombineFade_indirect: 65,536 at every size
     ("1a90e86251be0059", OverKind::ByContent), // IndirectApplyDiffusionInScattering: about 130,000 at native 2160p
     ("1f1fbd86759b3da2", OverKind::Tile8x8), // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::Tile16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
@@ -600,41 +603,83 @@ pub(crate) fn split_bound() -> (bool, u32, u32) {
     (smart_split(), (v >> 32) as u32, v as u32)
 }
 
+/// Maximum 1D group count a record of `kind` can ask at `width` x `height`,
+/// or `None` when bounded only by content or unknown render dimensions.
+fn max_groups(kind: OverKind, width: u32, height: u32) -> Option<u64> {
+    if let OverKind::Fixed(n) = kind {
+        return Some(u64::from(n));
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
+    match kind {
+        OverKind::ByContent => None,
+        OverKind::Fixed(n) => Some(u64::from(n)),
+        OverKind::Tile8x8 => Some(tiles(8)),
+        OverKind::Tile16x16x4 => Some(tiles(16) * 4),
+        OverKind::Tile16x16x8 => Some(tiles(16) * 8),
+    }
+}
+
 /// The parts of [`PART`] groups a record of `kind` can need at a render size
 /// of `width` x `height`, from 1 to [`SPLIT`]; [`SPLIT`] when the size is
 /// not known.
 fn parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
-    if width == 0 || height == 0 {
+    let Some(most) = max_groups(kind, width, height) else {
         return SPLIT;
-    }
-    let tiles = |side: u32| u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side));
-    let most = match kind {
-        OverKind::ByContent => return SPLIT,
-        OverKind::Tile8x8 => tiles(8),
-        OverKind::Tile16x16x4 => tiles(16) * 4,
-        OverKind::Tile16x16x8 => tiles(16) * 8,
     };
     most.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
 }
 
-/// `VICTORYX_SMART_SPLIT=1` (default off): an [`OVER`] program's dispatch is
-/// cut into only as many parts as its record can need at the largest render
-/// size seen, and not clamped at all when one is enough. Off, every one is
-/// clamped into [`SPLIT`] parts. Exact while the bound holds (the parts left
-/// out would be empty); a pass at a size larger than any noted, which
-/// nothing read shows, would ask more than the host runs, so it waits for
-/// a capture compare. Mainly for cards that cannot run a large dispatch in
-/// x at once (`crate::byteviews::skip_indirect_split`). After
+/// Whether `OVER` program `hash` fits natively in a single 1D `ExecuteIndirect`
+/// on a host device reporting `D3D12_OPTIONS22::Max1DDispatchSize == max_1d`,
+/// eliminating the clamp compute dispatch, `Wait::ClampAfter` global barrier,
+/// and pipeline rebind.
+pub(crate) fn fits_native_1d(hash: &str, max_1d: u32) -> bool {
+    if max_1d >= 262_144 {
+        return true;
+    }
+    if max_1d <= PART || !smart_split() {
+        return false;
+    }
+    let Ok(i) = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)) else {
+        return false;
+    };
+    let v = LARGEST_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    fits_native_1d_for(OVER[i].1, ((v >> 32) as u32, v as u32), max_1d)
+}
+
+fn fits_native_1d_for(kind: OverKind, (width, height): (u32, u32), max_1d: u32) -> bool {
+    max_1d >= 262_144 || max_groups(kind, width, height).is_some_and(|g| g <= u64::from(max_1d))
+}
+
+/// `VICTORYX_SMART_SPLIT` (on by default; `0`, `off`, `false` or `no`
+/// disables): an [`OVER`] program's dispatch is cut into only as many parts
+/// as its record can need at the largest render size seen, and not clamped at
+/// all when one is enough. Off, every one is clamped into [`SPLIT`] parts.
+/// Mainly for cards that cannot run a large dispatch in x at once
+/// (`crate::byteviews::skip_indirect_split`). After
 /// larp-more-better/larp-more-better 2f3d9c9 (GPL-3.0-or-later).
 fn smart_split() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SMART_SPLIT_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_SMART_SPLIT");
-        if on {
-            tracing::info!("indirect: split dispatches cut to the parts the largest render size needs (VICTORYX_SMART_SPLIT=1)");
-        }
+        let on = vx_core::switch::on_unless_off("VICTORYX_SMART_SPLIT");
+        tracing::info!(
+            on,
+            "indirect: split dispatches cut to the parts the largest render size needs (VICTORYX_SMART_SPLIT=0 disables)"
+        );
         on
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SMART_SPLIT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// How many parts an indirect dispatch of [`OVER`] program `hash` is
@@ -1459,6 +1504,17 @@ mod clamp_shader_tests {
         assert_eq!(parts_for(OverKind::Tile16x16x8, 3840, 2160), 4);
         // 1920x1080: the final gather's 65,280 fit one part.
         assert_eq!(parts_needed(OverKind::Tile16x16x8, (1920, 1080)), None);
+        // TrailMap (65,536 fixed) needs 2 parts at every resolution, not 4.
+        assert_eq!(parts_for(OverKind::Fixed(65_536), 0, 0), 2);
+        assert_eq!(parts_for(OverKind::Fixed(65_536), 3840, 2160), 2);
+        // Per-shader native 1D fit across legacy (65,535), 131,072, and 262,144+ limits.
+        assert!(!super::fits_native_1d_for(OverKind::Tile8x8, (3840, 2160), 65_535));
+        assert!(super::fits_native_1d_for(OverKind::Tile8x8, (3840, 2160), 131_072));
+        assert!(super::fits_native_1d_for(OverKind::Tile16x16x4, (3840, 2160), 131_072));
+        assert!(super::fits_native_1d_for(OverKind::Fixed(65_536), (3840, 2160), 131_072));
+        assert!(!super::fits_native_1d_for(OverKind::Tile16x16x8, (3840, 2160), 131_072));
+        assert!(super::fits_native_1d_for(OverKind::Tile16x16x8, (3840, 2160), 262_144));
+        assert!(super::fits_native_1d_for(OverKind::ByContent, (3840, 2160), 262_144));
         // An unknown size, a pass by content, or one past every part keeps
         // every part.
         assert_eq!(parts_needed(OverKind::Tile8x8, (0, 0)), Some(SPLIT));
@@ -1484,14 +1540,19 @@ mod clamp_shader_tests {
         assert_eq!(side(), (20_000, 30_000));
     }
 
-    /// An [`OVER`] program keeps every part unless the switch is on; any
-    /// other program is not asked about.
+    /// `VICTORYX_SMART_SPLIT` is on by default (`on_unless_off`); turning it
+    /// off keeps every part for [`OVER`] programs, while non-[`OVER`] programs
+    /// are never trimmed by it.
     #[test]
     fn split_parts_defaults_to_every_part() {
-        use super::{SPLIT, split_parts};
-        if !vx_core::switch::on("VICTORYX_SMART_SPLIT") {
-            assert_eq!(split_parts("2dc364df5d3278b8"), Some(SPLIT));
+        use super::{SMART_SPLIT_TEST, SPLIT, smart_split, split_parts};
+        if vx_core::switch::on_unless_off("VICTORYX_SMART_SPLIT") {
+            assert!(smart_split());
         }
+        SMART_SPLIT_TEST.with(|c| c.set(Some(false)));
+        let off_val = split_parts("2dc364df5d3278b8");
+        SMART_SPLIT_TEST.with(|c| c.set(None));
+        assert_eq!(off_val, Some(SPLIT));
         assert_eq!(split_parts("0000000000000000"), Some(SPLIT));
     }
 }

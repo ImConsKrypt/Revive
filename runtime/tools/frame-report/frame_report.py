@@ -80,10 +80,13 @@ def windows(lines, start=None, end=None, *, details=False):
             if details:
                 # The first 95th percentile is for intervals, the second for absolute changes.
                 row["d95"] = number(line, r"change from one to the next: median [\d.]+ ms, 95th percentile ([\d.]+)")
+                row["p99"] = number(line, r"99th ([\d.]+)")
         elif details and row and "card memory, the system's count:" in line:
             row["local_mib"] = number(line, r"the card's own in use (\d+) MB")
         elif row and "dropped per frame:" in line and "ms" not in row:
             row.update({k: number(line, p) for k, p in HOST.items()})
+            if details:
+                row["headline_fps"] = number(line, r"([\d.]+) fps,")
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")
             if count == row["frames"]:

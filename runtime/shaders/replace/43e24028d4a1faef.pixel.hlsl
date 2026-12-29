@@ -183,20 +183,12 @@ PSOutput main(PSInput input)
         rainOcc = cmpTex.SampleCmpLevelZero(s0, cmpUV, cmpZ);
     }
 
-    // 5. Material constant buffer (tabC + 0).
+    // 5. Material constant buffer (tabC + 0): load only detail-stage constants before detail/noise stalls.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float  cbC0w  = asfloat(cbC.Load(min(cbCBase + 12u, RAW_MAX_OFFSET)));
-    float4 cbC16  = asfloat(cbC.Load4(min(cbCBase + 16u, RAW_MAX_OFFSET)));
-    float3 cbC32  = asfloat(cbC.Load3(min(cbCBase + 32u, RAW_MAX_OFFSET)));
     float  cbC96w = asfloat(cbC.Load(min(cbCBase + 108u, RAW_MAX_OFFSET)));
-    float  cbC128y = asfloat(cbC.Load(min(cbCBase + 132u, RAW_MAX_OFFSET)));
-    float2 cbC144zw = asfloat(cbC.Load2(min(cbCBase + 152u, RAW_MAX_OFFSET)));
-    float3 cbC160 = asfloat(cbC.Load3(min(cbCBase + 160u, RAW_MAX_OFFSET)));
     float4 cbC176 = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
     float4 cbC192 = asfloat(cbC.Load4(min(cbCBase + 192u, RAW_MAX_OFFSET)));
-    float3 cbC208 = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
-    float  cbC224w = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
 
     // 6. TBN frame (direct float32, zero f16 round-trips).
     float3 N  = input.tc1;
@@ -275,6 +267,20 @@ PSOutput main(PSInput input)
     float2 nScaled = (cbC96w != 1.0f) ? (nComb * cbC96w) : nComb;
     float3 worldN = normalize(nScaled.x * Tn + nScaled.y * Bn + nCombZ * Nn);
 
+    // Post-detail material constants (sunk past detail/noise texture stalls & coalesced).
+    float4 cbC12    = asfloat(cbC.Load4(min(cbCBase + 12u, RAW_MAX_OFFSET)));
+    float4 cbC28    = asfloat(cbC.Load4(min(cbCBase + 28u, RAW_MAX_OFFSET)));
+    float  cbC0w    = cbC12.x;
+    float4 cbC16    = float4(cbC12.yzw, cbC28.x);
+    float3 cbC32    = cbC28.yzw;
+    float  cbC128y  = asfloat(cbC.Load(min(cbCBase + 132u, RAW_MAX_OFFSET)));
+    float4 cbC152   = asfloat(cbC.Load4(min(cbCBase + 152u, RAW_MAX_OFFSET)));
+    float  cbC168   = asfloat(cbC.Load(min(cbCBase + 168u, RAW_MAX_OFFSET)));
+    float2 cbC144zw = cbC152.xy;
+    float3 cbC160   = float3(cbC152.zw, cbC168);
+    float3 cbC208   = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
+    float  cbC224w  = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
+
     // 9. Color modulation (vector sRGB->linear + vertex/mask smoothstep blends).
     float invA     = 1.0f - maskS.w;
     float emissive = saturate(cbC32.z + saturate(invA - cbC144zw.x));
@@ -308,8 +314,10 @@ PSOutput main(PSInput input)
     // 10. Frame / wetness / puddle / curvature parameters.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
-    float2 f304     = asfloat(frameBuf.Load2(raw_off(frameBase, 304u)));
-    float4 f312     = asfloat(frameBuf.Load4(raw_off(frameBase, 312u)));
+    float4 f304_316 = asfloat(frameBuf.Load4(raw_off(frameBase, 304u)));
+    float2 f320_324 = asfloat(frameBuf.Load2(raw_off(frameBase, 320u)));
+    float2 f304     = f304_316.xy;
+    float4 f312     = float4(f304_316.zw, f320_324);
     uint   frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
     float2 f1728    = asfloat(frameBuf.Load2(raw_off(frameBase, 1728u)));
 
@@ -318,9 +326,10 @@ PSOutput main(PSInput input)
 
     uint objBase;
     ByteAddressBuffer objBuf = open_raw(tabB, 32u, objBase);
-    float obj0  = asfloat(objBuf.Load(raw_off(objBase, 0u)));
-    uint  obj12 = objBuf.Load(raw_off(objBase, 12u));
-    uint  obj20 = objBuf.Load(raw_off(objBase, 20u));
+    uint4 obj0_12 = objBuf.Load4(raw_off(objBase, 0u));
+    float obj0    = asfloat(obj0_12.x);
+    uint  obj12   = obj0_12.w;
+    uint  obj20   = objBuf.Load(raw_off(objBase, 20u));
 
     Texture2D<float4> puddleTex = ResourceDescriptorHeap[min(table_word(tabA, 3136u), NULL_SLOT)];
     float2 puddleUV = mad(asfloat(r532.y), viewRay.xy - camPos.xy, 0.5f);

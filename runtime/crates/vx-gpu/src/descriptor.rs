@@ -592,6 +592,22 @@ impl RtvRecord {
         self.host_desc(TEXTURE_2D)
     }
 
+    /// Subresource range (`[first_mip, num_mips, first_slice, num_slices, first_plane, num_planes]`)
+    /// covered by this depth-stencil view, falling back to [`crate::barriers::WHOLE`] when
+    /// constructed without an explicit description or with an unknown/empty slice range.
+    pub(crate) fn dsv_subresource_range(&self) -> [u32; 6] {
+        if self.described == 0 {
+            return crate::barriers::WHOLE;
+        }
+        // SAFETY: `D3D12_DEPTH_STENCIL_VIEW_DESC` is 24 bytes (`[u32; 6]`).
+        let desc = unsafe {
+            (&raw const self.desc)
+                .cast::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>()
+                .read_unaligned()
+        };
+        dsv_desc_subresource_range(&desc)
+    }
+
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
     /// the title's format, which the host needs spelled out.
@@ -613,6 +629,45 @@ impl RtvRecord {
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
+    }
+}
+
+fn dsv_desc_subresource_range(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC,
+) -> [u32; 6] {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: union arm selected by `desc.ViewDimension`.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_DSV_DIMENSION_TEXTURE1D => [desc.Anonymous.Texture1D.MipSlice, 1, 0, 1, 0, 1],
+            D3D12_DSV_DIMENSION_TEXTURE1DARRAY => {
+                let a = desc.Anonymous.Texture1DArray;
+                if a.ArraySize == 0 {
+                    crate::barriers::WHOLE
+                } else {
+                    [a.MipSlice, 1, a.FirstArraySlice, a.ArraySize, 0, 1]
+                }
+            }
+            D3D12_DSV_DIMENSION_TEXTURE2D => [desc.Anonymous.Texture2D.MipSlice, 1, 0, 1, 0, 1],
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                let a = desc.Anonymous.Texture2DArray;
+                if a.ArraySize == 0 {
+                    crate::barriers::WHOLE
+                } else {
+                    [a.MipSlice, 1, a.FirstArraySlice, a.ArraySize, 0, 1]
+                }
+            }
+            D3D12_DSV_DIMENSION_TEXTURE2DMS => [0, 1, 0, 1, 0, 1],
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+                let a = desc.Anonymous.Texture2DMSArray;
+                if a.ArraySize == 0 {
+                    crate::barriers::WHOLE
+                } else {
+                    [0, 1, a.FirstArraySlice, a.ArraySize, 0, 1]
+                }
+            }
+            _ => crate::barriers::WHOLE,
+        }
     }
 }
 
@@ -1980,13 +2035,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// Whether a reader of a record that meets a write under way parks until
 /// the writer wakes it ([`park`]) instead of sleeping 1 ms after its spins
-/// (`VICTORYX_DESCRIPTOR_PARK=1`; default off, the sleep). The sleep holds
-/// a translator 1 ms even when the write ends a few microseconds later.
+/// (`VICTORYX_DESCRIPTOR_PARK`, default on; `=0` uses the 1 ms sleep). The
+/// sleep holds a translator 1 ms even when the write ends a few microseconds later.
 #[cfg(not(test))]
 fn park_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_DESCRIPTOR_PARK").is_ok_and(|v| v.trim() == "1");
+        let on = vx_core::switch::on_unless_off("VICTORYX_DESCRIPTOR_PARK");
         if on {
             tracing::info!(
                 "descriptors: record readers park until the writer wakes them \
@@ -2071,6 +2126,21 @@ pub(crate) const REMADE: usize = 4;
 #[cfg(feature = "diagnostics")]
 pub(crate) const REMADE_KEPT: usize = 5;
 
+/// Repeated records whose backing texture changed. Count the decision
+/// once, by caller and whether the slot had to wait. Kept apart from
+/// explicit remakes so rare cases survive per-frame rounding.
+#[cfg(feature = "diagnostics")]
+static REPLACEMENTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+const OBJECT_WRITE: usize = 4;
+
+#[cfg(feature = "diagnostics")]
+fn record_replacement(by: host::By, kept: bool) {
+    debug_assert_ne!(by, host::By::Draw);
+    let i = 2 * usize::from(by == host::By::Drain) + usize::from(kept);
+    REPLACEMENTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The report's line of [`RECORDS`] (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn records_line(frames: f64) {
@@ -2082,6 +2152,11 @@ pub(crate) fn records_line(frames: f64) {
          the null (the slot held, shown or made again since); {remade:.1} slots made again whatever their record, \
          {kept:.2} of them kept on what they showed"
     );
+    let [write, write_held, drain, drain_held, object_write] =
+        REPLACEMENTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if write | write_held | drain | drain_held | object_write != 0 {
+        tracing::debug!(write, write_held, drain, drain_held, object_write, "repeated texture records over {frames:.0} frames");
+    }
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
@@ -3087,5 +3162,119 @@ mod shape_number_tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), numbers.len());
+    }
+
+    #[test]
+    fn dsv_subresource_range_scopes_single_slices_and_falls_back_to_whole() {
+        use super::{DSV_TAG, RtvRecord};
+        use crate::barriers::WHOLE;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+
+        let undescribed = RtvRecord {
+            tag: DSV_TAG,
+            described: 0,
+            resource: std::ptr::null_mut(),
+            desc: [0; 6],
+        };
+        assert_eq!(undescribed.dsv_subresource_range(), WHOLE);
+
+        let make = |d: D3D12_DEPTH_STENCIL_VIEW_DESC| -> RtvRecord {
+            let words = unsafe { (&raw const d).cast::<[u32; 6]>().read_unaligned() };
+            RtvRecord {
+                tag: DSV_TAG,
+                described: 1,
+                resource: std::ptr::null_mut(),
+                desc: words,
+            }
+        };
+
+        // Texture2D mip 2 -> mip 2, slice 0..1.
+        let tex2d = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 2 },
+            },
+        });
+        assert_eq!(tex2d.dsv_subresource_range(), [2, 1, 0, 1, 0, 1]);
+
+        // Shadow array / cubemap slice 3 (1 slice at mip 0) -> [0, 1, 3, 1, 0, 1].
+        let slice3 = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                    MipSlice: 0,
+                    FirstArraySlice: 3,
+                    ArraySize: 1,
+                },
+            },
+        });
+        assert_eq!(slice3.dsv_subresource_range(), [0, 1, 3, 1, 0, 1]);
+
+        // Multi-slice array range (slices 1..3 at mip 1).
+        let multi = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                    MipSlice: 1,
+                    FirstArraySlice: 1,
+                    ArraySize: 2,
+                },
+            },
+        });
+        assert_eq!(multi.dsv_subresource_range(), [1, 1, 1, 2, 0, 1]);
+
+        // Texture1D, Texture1DArray, Texture2DMS, Texture2DMSArray.
+        let tex1d = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE1D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_DSV { MipSlice: 4 },
+            },
+        });
+        assert_eq!(tex1d.dsv_subresource_range(), [4, 1, 0, 1, 0, 1]);
+
+        let ms_arr = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_DSV {
+                    FirstArraySlice: 5,
+                    ArraySize: 1,
+                },
+            },
+        });
+        assert_eq!(ms_arr.dsv_subresource_range(), [0, 1, 5, 1, 0, 1]);
+
+        // Zero ArraySize or UNKNOWN dimension falls back conservatively to WHOLE.
+        let empty_arr = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                    MipSlice: 0,
+                    FirstArraySlice: 2,
+                    ArraySize: 0,
+                },
+            },
+        });
+        assert_eq!(empty_arr.dsv_subresource_range(), WHOLE);
+
+        let unknown = make(D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_UNKNOWN,
+            Flags: D3D12_DSV_FLAG_NONE,
+            ..Default::default()
+        });
+        assert_eq!(unknown.dsv_subresource_range(), WHOLE);
     }
 }

@@ -12,7 +12,8 @@
 //! have gone to the card meanwhile, and the bytes of the alias pool's
 //! zeroing done by a clear and by a copy.
 //!
-//! Every switch is read once. `VICTORYX_THIN_EMPTY_ELIDE`,
+//! Every switch is read once. `VICTORYX_BUDGET_ZERO_AT_CLOSE`,
+//! `VICTORYX_THIN_EMPTY_ELIDE`,
 //! `VICTORYX_MERGE_PRELUDES`, `VICTORYX_FOLD_PRELUDES`,
 //! `VICTORYX_GROUP_MARK_REUSE`, `VICTORYX_QUERY_CHUNK_POOL` and the card's
 //! clock without its own signal per title submission
@@ -51,17 +52,17 @@ fn read_once(cell: &OnceLock<bool>, var: &str, default: bool) -> bool {
     })
 }
 
-/// `VICTORYX_BUDGET_ZERO_AT_CLOSE=1`: the indirect budget a list's clamps
-/// charge is zeroed at the end of the list's run, ready for the next one,
-/// instead of in the middle of the list before its first clamp
-/// (`crate::host` `HostList::budget`). Off by default.
+/// `VICTORYX_BUDGET_ZERO_AT_CLOSE` (on by default; `0` disables): the indirect
+/// budget a list's clamps charge is zeroed at the end of the list's run,
+/// ready for the next one, instead of in the middle of the list before its
+/// first clamp (`crate::host` `HostList::budget`).
 pub(crate) fn budget_zero_at_close() -> bool {
     #[cfg(test)]
     if let Some(on) = tests::BUDGET_AT_CLOSE.with(std::cell::Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", false)
+    read_once(&ON, "VICTORYX_BUDGET_ZERO_AT_CLOSE", true)
 }
 
 /// `VICTORYX_CARD_CLOCK_OWN_FENCES`: with `1` the card's clock (the busy
@@ -234,11 +235,22 @@ pub(crate) fn zero_at_begin(at_close: bool, primed: bool) -> bool {
 }
 
 /// Counts of the last second, read by [`line`].
-static LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LISTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const SUBMISSIONS: usize = 0;
 const SENT: usize = 1;
 const PRELUDES: usize = 2;
 const BEHIND: usize = 3;
+const EXECUTIONS: usize = 4;
+const EXECUTED_LISTS: usize = 5;
+
+/// Actual non-empty ExecuteCommandLists calls on the submission path.
+/// Includes uploads prepended after planning and separate fence/check groups.
+/// Standalone copy, presentation and relay queues have their own accounting.
+pub(crate) fn executed(lists: usize) {
+    debug_assert_ne!(lists, 0);
+    LISTS[EXECUTIONS].fetch_add(1, Relaxed);
+    LISTS[EXECUTED_LISTS].fetch_add(lists as u64, Relaxed);
+}
 
 /// A title submission of ours went to a host queue: `sent` lists in all, of
 /// them `preludes` the sync and fill lists before title lists and `behind`
@@ -351,7 +363,7 @@ pub(crate) fn line(frames: f64) {
     let zeroed = ZEROED.each_ref().map(|c| c.swap(0, Relaxed));
     let fold = FOLD.each_ref().map(|c| c.swap(0, Relaxed));
     let prefix = PREFIX.each_ref().map(|c| c.swap(0, Relaxed));
-    if lists[SUBMISSIONS] == 0 && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
+    if lists.iter().all(|&n| n == 0) && thin.iter().all(|&n| n == 0) && zeroed.iter().all(|&n| n == 0) {
         return;
     }
     let per = |n: u64| n as f64 / frames.max(1.0);
@@ -362,7 +374,8 @@ pub(crate) fn line(frames: f64) {
          {:.2}; alias pool zeroed by clears {:.2} MB, by copies {:.2} MB; barrier-only title lists folded {:.1}, \
          prelude lists shared by runs {:.1}, fence values reused {:.2}; prefixes sent {:.2}, refused for a table \
          rewrite {:.2}, a busy queue {:.2}, held work {:.2}, a pipeline being made {:.2}; rewrites waiting for a \
-         prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms)",
+         prefix's submission {:.2} ({:.3} ms, the longest {:.3} ms); submission path ExecuteCommandLists/frame={:.2} \
+         executed_lists/frame={:.2}",
         per(lists[SUBMISSIONS]),
         per(lists[SENT]),
         lists[SENT] as f64 / (lists[SUBMISSIONS].max(1)) as f64,
@@ -384,6 +397,8 @@ pub(crate) fn line(frames: f64) {
         per(prefix[Prefix::GateWaits as usize]),
         per(prefix[Prefix::GateWaitUs as usize]) / 1e3,
         prefix[Prefix::GateWaitMaxUs as usize] as f64 / 1e3,
+        per(lists[EXECUTIONS]),
+        per(lists[EXECUTED_LISTS]),
     );
     // At info while a switch whose A/B reads it is on.
     if fold_preludes() || group_mark_reuse() || crate::list::thin_prefix_send() {
@@ -500,5 +515,14 @@ pub(crate) mod tests {
         assert!(zero_at_begin(false, true));
         assert!(zero_at_begin(true, false));
         assert!(!zero_at_begin(true, true));
+    }
+
+    #[test]
+    fn budget_zero_at_close_is_on_by_default() {
+        if !off_word(std::env::var("VICTORYX_BUDGET_ZERO_AT_CLOSE").ok().as_deref()) {
+            assert!(budget_zero_at_close());
+        }
+        assert!(!with_budget_zero_at_close(false, budget_zero_at_close));
+        assert!(with_budget_zero_at_close(true, budget_zero_at_close));
     }
 }

@@ -20,7 +20,7 @@ vx-loader.workspace = true
 vx-hle.workspace = true
 vx-shader = { workspace = true, features = ["host"] }
 vx-game.workspace = true
-# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+# Standalone D3D12 pipeline preparation and the diagnostics counting allocator.
 vx-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true

@@ -6,10 +6,10 @@
 //! VictoryX's 4-field `Op::Bin` IR and AMD strict-FP (`amd_strict_fp`) safety
 //! invariants.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::super::{
-    Attr, Bin, Block, Cast, Func, FxHashMap, Inst, Module, Op, Term, TypeDef, V, for_each_operand,
+    Attr, Bin, Block, Func, FxHashMap, Inst, Module, Op, Term, TypeDef, V, for_each_operand,
     pred, successors,
 };
 use super::{Effect, FxHashSet, Tree, effect, map_operands, nextgen_codegen};
@@ -319,6 +319,7 @@ impl Module {
                         .is_some_and(|code| matches!(code, 6..=29)),
                     "binary"
                     | "tertiary"
+                    | "quaternary"
                     | "unaryBits"
                     | "dot2"
                     | "dot3"
@@ -1567,6 +1568,12 @@ impl Module {
         drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
 
         let mut changed = false;
+        // One worklist and one table of marks for every select: `seen[u] == walk` when this
+        // select's walk has been at `u`. This runs each round of the fixpoint in `optimise`,
+        // and this loop adds no instructions.
+        let mut stack: Vec<(V, bool)> = Vec::new();
+        let mut seen = vec![0u32; self.insts.len()];
+        let mut walk = 0u32;
         let block_count = self.blocks.len();
         for b in (0..block_count).rev() {
             if !reached[b] {
@@ -1580,21 +1587,21 @@ impl Module {
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
-                let mut stack = vec![(t, true), (f, false)];
-                let mut seen = HashSet::new();
+                walk += 1;
+                stack.extend([(t, true), (f, false)]);
                 while let Some((val, want)) = stack.pop() {
                     let V::Inst(u) = val else {
                         continue;
                     };
-                    if uses[u as usize] != 1
-                        || !seen.insert(u)
-                        || !is_safe_passthrough(u, &self.insts, &self.funcs)
-                    {
+                    if uses[u as usize] != 1 || seen[u as usize] == walk {
+                        continue;
+                    }
+                    seen[u as usize] = walk;
+                    if !is_safe_passthrough(u, &self.insts, &self.funcs) {
                         continue;
                     }
                     let mut op = self.insts[u as usize].op.clone();
                     let mut local_changed = false;
-                    let mut next = Vec::new();
                     map_operands(&mut op, |v| {
                         if let V::Inst(s2) = v
                             && let Op::Select(c2, t2, f2) = self.insts[s2 as usize].op
@@ -1613,19 +1620,16 @@ impl Module {
                                 }
                                 drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
                                 local_changed = true;
-                                next.push(chosen);
+                                stack.push((chosen, want));
                                 return chosen;
                             }
                         }
-                        next.push(v);
+                        stack.push((v, want));
                         v
                     });
                     if local_changed {
                         self.insts[u as usize].op = op;
                         changed = true;
-                    }
-                    for nv in next {
-                        stack.push((nv, want));
                     }
                 }
             }
@@ -2123,50 +2127,55 @@ impl Module {
         any || mutated
     }
 
-    /// Exact local proof for legacy zero-guards on unpacked integer channels:
-    /// `(UiToFp|SiToFp)(n)` can only yield `+0.0` or a normal float, and scaling
-    /// `+0.0` by a positive normal constant already produces exact `+0.0`.
+    /// Exact late fold for `v_mul_legacy_f32` zero-guards exposed after
+    /// `contract_non_strict_fmad`, `simplify_nextgen_idioms`, and `retype_float_phis`:
+    /// re-applies [`Module::legacy_mul_guard`] to both full and half guards, and drops a
+    /// half guard `select(x == 0, +0.0, x * scale)` whenever `x` is never `-0.0` or
+    /// `±denormal` ([`Module::is_no_negzero_or_denorm_f32`]) and `scale` is finite
+    /// non-negative non-denormal (`+0.0 * scale == +0.0` in every denormal mode).
     pub(super) fn fold_scaled_integer_guards(&mut self) {
         let mut replacements = None;
-        for block in &self.blocks {
-            for &id in &block.body {
-                let Op::Select(V::Inst(test), zero, V::Inst(product)) = self.insts[id as usize].op
-                else {
+        for b in 0..self.blocks.len() {
+            for pos in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[pos];
+                let Op::Select(cond, zero, V::Inst(product)) = self.insts[id as usize].op else {
                     continue;
                 };
                 if self.float_k(zero).map(f32::to_bits) != Some(0) {
                     continue;
                 }
+                let Op::Bin(Bin::Mul, a, b_op, _) = self.insts[product as usize].op else {
+                    continue;
+                };
+                match self.legacy_mul_guard(cond, a, b_op) {
+                    super::LegacyGuard::Product => {
+                        let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
+                        repl[id as usize] = Some(V::Inst(product));
+                        continue;
+                    }
+                    super::LegacyGuard::Only(z) => {
+                        self.insts[id as usize].op = Op::Select(z, zero, V::Inst(product));
+                        continue;
+                    }
+                    super::LegacyGuard::Keep => {}
+                }
+                let V::Inst(test) = cond else { continue };
                 let Op::Cmp(pred::OEQ, lhs, rhs) = self.insts[test as usize].op else {
                     continue;
                 };
-                let x = if rhs == zero {
-                    lhs
-                } else if lhs == zero {
-                    rhs
-                } else {
-                    continue;
-                };
-                let V::Inst(convert) = x else { continue };
-                if !matches!(
-                    self.insts[convert as usize].op,
-                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _)
-                ) {
-                    continue;
-                }
-                let Op::Bin(Bin::Mul, a, b, _) = self.insts[product as usize].op else {
+                let Some(x) = self.zero_tested(lhs, rhs) else {
                     continue;
                 };
                 let scale = if a == x {
-                    b
-                } else if b == x {
+                    b_op
+                } else if b_op == x {
                     a
                 } else {
                     continue;
                 };
-                if self
-                    .float_k(scale)
-                    .is_some_and(|k| k > 0.0 && k.is_normal())
+                if self.is_no_negzero_or_denorm_f32(x)
+                    && self.is_provably_nonneg_f32(scale)
+                    && self.is_provably_finite_f32(scale)
                 {
                     let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
                     repl[id as usize] = Some(V::Inst(product));
@@ -2446,6 +2455,38 @@ mod tests {
             selects, 1,
             "all 4 nested and guarded selects collapse to 1: select(c1, x + 1, 2)"
         );
+    }
+
+    #[test]
+    fn narrow_guarded_selects_walks_a_shared_chain_again_for_each_select() {
+        let (mut m, entry, x, y) = make_base();
+        let i32t = m.int(32);
+        let void = m.void();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let c1 = m.cmp(entry, pred::NE, x, k0);
+        let c2 = m.cmp(entry, pred::NE, y, k0);
+        // `outer` is walked first and passes `sum` without folding anything: `dup` tests
+        // `c2`. The walk of `inner` must still go through `sum`, on both of its arms.
+        let dup = m.select(entry, c2, x, y);
+        let sum = m.bin(entry, Bin::Add, dup, k1);
+        let dup_f = m.select(entry, c2, x, y);
+        let diff = m.bin(entry, Bin::Sub, dup_f, k1);
+        let inner = m.select(entry, c2, sum, diff);
+        let outer = m.select(entry, c1, inner, y);
+
+        let wsig = m.func_ty(void, vec![i32t]);
+        m.ptr(wsig);
+        let sink = m.function("dx.op.storeOutput.i32", wsig, Some(Attr::NoUnwind), false);
+        m.call(entry, sink, vec![outer]);
+        m.terminate(entry, Term::Ret);
+
+        assert!(m.narrow_guarded_selects());
+        assert!(matches!(m.op_of(sum), Some(&Op::Bin(Bin::Add, a, b, _)) if a == x && b == k1));
+        assert!(matches!(m.op_of(diff), Some(&Op::Bin(Bin::Sub, a, b, _)) if a == y && b == k1));
+        assert!(matches!(m.op_of(inner), Some(&Op::Select(c, t, f)) if (c, t, f) == (c2, sum, diff)));
+        assert!(matches!(m.op_of(outer), Some(&Op::Select(c, t, f)) if (c, t, f) == (c1, inner, y)));
+        assert!(!m.narrow_guarded_selects(), "nothing is left to fold");
     }
 
     #[test]
@@ -2859,5 +2900,62 @@ mod tests {
         assert_eq!(t.m.discards_outside(abort), 0, "the watchdog's is the only discard");
         t.m.call(rest, discard, vec![op82, c]);
         assert_eq!(t.m.discards_outside(abort), 1);
+    }
+
+    #[test]
+    fn fold_scaled_integer_guards_accepts_dynamic_positive_normal_and_rejects_denormal_or_signed() {
+        use super::super::super::Cast;
+
+        let mut m = Module::default();
+        let (void, i32t, f32t) = (m.void(), m.int(32), m.float());
+        let main_sig = m.func_ty(void, vec![]);
+        m.function("main", main_sig, None, true);
+        let b = m.new_block();
+
+        let tid_sig = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_sig);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_sig, Some(Attr::ReadNone), false);
+        let un_sig = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(un_sig);
+        let un_fn = m.function("dx.op.unary.f32", un_sig, Some(Attr::ReadNone), false);
+        let w_sig = m.func_ty(void, vec![f32t]);
+        m.ptr(w_sig);
+        let sink = m.function("dx.op.storeOutput.f32", w_sig, Some(Attr::NoUnwind), false);
+
+        let (op93, op7, k0, k1) = (m.i32(93), m.i32(7), m.i32(0), m.i32(1));
+        let n = m.call(b, tid_fn, vec![op93, k0]);
+        let raw_bits = m.call(b, tid_fn, vec![op93, k1]);
+        let raw_f = m.cast(b, Cast::Bitcast, raw_bits, f32t);
+        let x = m.cast(b, Cast::SiToFp, n, f32t);
+        let f0 = m.f32(0.0f32.to_bits());
+        let f1 = m.f32(1.0f32.to_bits());
+        let sat = m.call(b, un_fn, vec![op7, raw_f]);
+        let dyn_pos_normal = m.bin(b, Bin::Add, f1, sat); // in [1.0, 2.0]
+
+        let cmp_zero = m.cmp(b, pred::OEQ, x, f0);
+        let prod_ok = m.bin(b, Bin::Mul, x, dyn_pos_normal);
+        let sel_ok = m.select(b, cmp_zero, f0, prod_ok);
+
+        let denorm = m.f32(1u32);
+        let prod_denorm = m.bin(b, Bin::Mul, x, denorm);
+        let sel_denorm = m.select(b, cmp_zero, f0, prod_denorm);
+
+        let neg = m.f32((-2.0f32).to_bits());
+        let prod_neg = m.bin(b, Bin::Mul, x, neg);
+        let sel_neg = m.select(b, cmp_zero, f0, prod_neg);
+
+        let V::Inst(s_ok) = m.call(b, sink, vec![sel_ok]) else { unreachable!() };
+        let V::Inst(s_den) = m.call(b, sink, vec![sel_denorm]) else { unreachable!() };
+        let V::Inst(s_neg) = m.call(b, sink, vec![sel_neg]) else { unreachable!() };
+        m.terminate(b, Term::Ret);
+
+        m.fold_scaled_integer_guards();
+        let arg0 = |id: u32| match &m.insts[id as usize].op {
+            Op::Call(_, args) => args[0],
+            _ => unreachable!(),
+        };
+        assert_eq!(arg0(s_ok), prod_ok, "dynamic positive normal factor folds zero guard");
+        assert_eq!(arg0(s_den), sel_denorm, "denormal factor stays guarded");
+        assert_eq!(arg0(s_neg), sel_neg, "negative factor stays guarded (+0 * -2 = -0)");
     }
 }

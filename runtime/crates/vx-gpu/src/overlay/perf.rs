@@ -94,12 +94,15 @@ pub fn toggle() {
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
+/// AMD's (one added to each), and whether Streamline or XeFG presents the generated frames (our
+/// presents then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+    }
+    if let Some(xefg) = xefg_generation(crate::xefg::generated_each()) {
+        return xefg;
     }
     match crate::dlssfg::running() {
         Some(g) => (
@@ -110,6 +113,12 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
         ),
         None => (0, "", false, false),
     }
+}
+
+/// [`generation`] while XeFG generated `generated` frames at the last present (none at 0). Its swap
+/// chain shows them within our one Present, and `dlssfg::running` does not know of it.
+fn xefg_generation(generated: u32) -> Option<(u32, &'static str, bool, bool)> {
+    (generated > 0).then(|| (generated + 1, "XeFG", false, true))
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -190,19 +199,27 @@ pub(super) fn seconds() -> (Option<f32>, Option<f32>, Option<f32>) {
 
 /// One of the title's frames reached the host's present (on either path).
 pub(crate) fn frame(proxy_chain: Option<&windows::Win32::Graphics::Dxgi::IDXGISwapChain3>) {
-    if let Some(chain) = proxy_chain {
-        // SAFETY: the presenter holds the live swap chain.
-        if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
-            PROXY_PRESENTS.store(PROXY_PRESENT_TAG | u64::from(count), Ordering::Relaxed);
-        } else {
-            PROXY_PRESENTS.store(0, Ordering::Relaxed);
-        }
-    } else if PROXY_PRESENTS.load(Ordering::Relaxed) != 0 {
-        PROXY_PRESENTS.store(0, Ordering::Relaxed);
-    }
+    // F9 first: the frame that shows the HUD also takes the count its first figures start from.
     poll_key();
-    if super::hud::shown() {
+    let shown = super::hud::shown();
+    note_proxy(
+        &PROXY_PRESENTS,
+        shown,
+        // SAFETY: the presenter holds the live swap chain.
+        proxy_chain.map(|chain| move || unsafe { chain.GetLastPresentCount() }.ok()),
+    );
+    if shown {
         super::hud::frame();
+    }
+}
+
+/// Keeps the proxy swap chain's present count in `to` (0: no proxy, or no answer). Only the HUD
+/// reads it, so while that is hidden the chain is not asked; what is left in `to` is replaced
+/// here before `super::hud::frame` starts the next showing's painting thread.
+fn note_proxy(to: &AtomicU64, shown: bool, count: Option<impl FnOnce() -> Option<u32>>) {
+    if shown {
+        let tagged = count.and_then(|read| read()).map_or(0, |n| PROXY_PRESENT_TAG | u64::from(n));
+        to.store(tagged, Ordering::Relaxed);
     }
 }
 
@@ -248,4 +265,39 @@ fn present_count_handles_wrap_and_source_switch() {
     assert_eq!(PresentCount::Proxy(5).since(PresentCount::Proxy(10)), None);
     assert_eq!(PresentCount::Proxy(5).since(PresentCount::Layer(5)), None);
     assert_eq!(PresentCount::Layer(5).since(PresentCount::Proxy(5)), None);
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_frames_are_reported_as_presented_outside_our_count() {
+    assert_eq!(xefg_generation(0), None);
+    assert_eq!(xefg_generation(1), Some((2, "XeFG", false, true)));
+    assert_eq!(xefg_generation(3), Some((4, "XeFG", false, true)));
+}
+
+#[cfg(test)]
+#[test]
+fn the_proxy_chain_is_asked_only_while_the_hud_shows() {
+    let kept = AtomicU64::new(0);
+    let asked = &std::cell::Cell::new(0);
+    let answer = |n: Option<u32>| {
+        move || {
+            asked.set(asked.get() + 1);
+            n
+        }
+    };
+    note_proxy(&kept, false, Some(answer(Some(7))));
+    assert_eq!((asked.get(), kept.load(Ordering::Relaxed)), (0, 0));
+    // Shown: a count of 0 is still told from no proxy.
+    for n in [0, 7, u32::MAX] {
+        note_proxy(&kept, true, Some(answer(Some(n))));
+        assert_eq!(kept.load(Ordering::Relaxed), PROXY_PRESENT_TAG | u64::from(n));
+    }
+    assert_eq!(asked.get(), 3);
+    // No answer, or the proxy gone: back to the layer's own count.
+    note_proxy(&kept, true, Some(answer(None)));
+    assert_eq!(kept.load(Ordering::Relaxed), 0);
+    note_proxy(&kept, true, Some(answer(Some(9))));
+    note_proxy(&kept, true, None::<fn() -> Option<u32>>);
+    assert_eq!(kept.load(Ordering::Relaxed), 0);
 }

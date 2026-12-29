@@ -22,8 +22,8 @@ Options:
   --cache-dir <folder>              with the commands above: this VICTORYX_CACHE_DIR instead of the saved one; not saved
   -h, --help                        this text
 
-Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's cache:
-%LOCALAPPDATA%\\VictoryX\\game\\{data,cache}";
+Settings: %LOCALAPPDATA%\\VictoryX\\launcher.toml; the game's data and the runtime's isolated cache:
+%LOCALAPPDATA%\\VictoryX\\game\\{data,revive-cache}";
 
 /// What the command line changes of the saved settings for one headless
 /// command (never saved).
@@ -149,7 +149,7 @@ pub fn print_profile(o: &Overrides) -> ExitCode {
     let user = o.apply(UserSettings::load());
     let mut state = State::load();
     let mut hashes = HashCache::default();
-    let d = session::derive(&hw, &user, &mut state, &mut hashes);
+    let d = crate::core::derive(&hw, &user, &mut state, &mut hashes);
 
     println!("== Hardware");
     for (k, v) in hw::summary(&hw) {
@@ -222,6 +222,24 @@ pub fn print_profile(o: &Overrides) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A fresh shortcut uses the same policy as Play. Never save a one-off
+/// command line override in the launcher settings.
+fn launch_plan(o: &Overrides, state: &mut State) -> Result<session::Derived, String> {
+    let hw = hw::detect();
+    let mut user = o.apply(UserSettings::load());
+    let mut hashes = HashCache::default();
+    let d = crate::core::derive(&hw, &user, state, &mut hashes);
+    if *o == Overrides::default() && session::launch_blockers(&d).is_empty()
+        && let Some(pick) = crate::core::first_tune(&hw, &user, state, &d)
+    {
+        let console = if pick.series_s { settings::ConsoleChoice::SeriesS } else { settings::ConsoleChoice::SeriesX };
+        crate::core::save_tune(&mut user, &d.facts.paths.data_dir, console, pick.fps, &pick.settings)?;
+        user.save().map_err(|e| e.to_string())?;
+        return Ok(crate::core::derive(&hw, &user, state, &mut hashes));
+    }
+    Ok(d)
+}
+
 pub fn play(o: &Overrides) -> ExitCode {
     let detached = hide_own_console();
     let fail = |msg: String, code: ExitCode| -> ExitCode {
@@ -232,11 +250,11 @@ pub fn play(o: &Overrides) -> ExitCode {
         }
         code
     };
-    let hw = hw::detect();
-    let user = o.apply(UserSettings::load());
     let mut state = State::load();
-    let mut hashes = HashCache::default();
-    let d = session::derive(&hw, &user, &mut state, &mut hashes);
+    let d = match launch_plan(o, &mut state) {
+        Ok(d) => d,
+        Err(e) => return fail(e, ExitCode::FAILURE),
+    };
     let blockers = session::launch_blockers(&d);
     if !blockers.is_empty() {
         return fail(
@@ -263,11 +281,11 @@ pub fn play(o: &Overrides) -> ExitCode {
 }
 
 pub fn launch(o: &Overrides) -> ExitCode {
-    let hw = hw::detect();
-    let user = o.apply(UserSettings::load());
     let mut state = State::load();
-    let mut hashes = HashCache::default();
-    let d = session::derive(&hw, &user, &mut state, &mut hashes);
+    let d = match launch_plan(o, &mut state) {
+        Ok(d) => d,
+        Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; },
+    };
     let blockers = session::launch_blockers(&d);
     if !blockers.is_empty() {
         eprintln!("cannot launch: {}", blockers.join(", "));

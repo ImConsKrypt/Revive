@@ -657,14 +657,13 @@ impl Wake {
     }
 }
 
-/// `VICTORYX_DSTORAGE_TARGETED_WAKE=1`: a submit wakes only as many file
-/// workers as it brought reads ([`Wake::after_submit`]); unset or `0`, every
-/// worker, as today. Read once.
+/// `VICTORYX_DSTORAGE_TARGETED_WAKE` (default on; `=0` wakes every worker):
+/// a submit wakes only as many file workers as it brought reads
+/// ([`Wake::after_submit`]). Read once.
 fn targeted_wake() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_DSTORAGE_TARGETED_WAKE")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let on = vx_core::switch::on_unless_off("VICTORYX_DSTORAGE_TARGETED_WAKE");
         if on {
             tracing::info!("VICTORYX_DSTORAGE_TARGETED_WAKE: a submit wakes as many file workers as it has reads");
         }
@@ -701,6 +700,31 @@ enum ScratchSlot {
     Packed,
 }
 
+/// The capacity a scratch buffer of `held` bytes grows to for a request of
+/// `size` bytes: doubled like `Vec`'s own growth, but never past
+/// [`SCRATCH_RETAIN_MAX`], or the grown buffer would be dropped after one use.
+/// `None` when the request itself is over the cap: such a buffer is not kept,
+/// so it is allocated beside the held one instead of using it up.
+fn grown_scratch(held: usize, size: usize) -> Option<usize> {
+    (size <= SCRATCH_RETAIN_MAX).then(|| held.saturating_mul(2).min(SCRATCH_RETAIN_MAX).max(size))
+}
+
+/// Takes a buffer of at least `size` initialized bytes, out of `held` where it
+/// fits. A new one is allocated zeroed rather than resized: the held bytes are
+/// a finished request's, not worth copying.
+fn take_scratch(held: &mut Vec<u8>, size: usize) -> Vec<u8> {
+    if held.len() >= size {
+        return std::mem::take(held);
+    }
+    match grown_scratch(held.capacity(), size) {
+        Some(capacity) => {
+            *held = Vec::new();
+            vec![0; capacity]
+        }
+        None => vec![0; size],
+    }
+}
+
 thread_local! {
     static READ_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static PACKED_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -717,16 +741,27 @@ struct ScratchBuf {
 
 impl ScratchBuf {
     fn take(size: usize) -> Self {
-        let mut buf = READ_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        if buf.len() < size {
-            buf.resize(size, 0);
-        }
+        let buf = READ_SCRATCH.with(|cell| take_scratch(&mut cell.borrow_mut(), size));
         Self { slot: ScratchSlot::Read, buf, len: size }
     }
 
-    fn take_packed() -> Self {
-        let mut buf = PACKED_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        buf.clear();
+    /// An empty buffer with room for `size` bytes, left uninitialized.
+    fn take_packed(size: usize) -> Self {
+        let buf = PACKED_SCRATCH.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if held.capacity() >= size {
+                let mut buf = std::mem::take(&mut *held);
+                buf.clear();
+                return buf;
+            }
+            match grown_scratch(held.capacity(), size) {
+                Some(capacity) => {
+                    *held = Vec::new();
+                    Vec::with_capacity(capacity)
+                }
+                None => Vec::with_capacity(size),
+            }
+        });
         Self { slot: ScratchSlot::Packed, buf, len: 0 }
     }
 }
@@ -1672,8 +1707,9 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = ScratchBuf::take_packed();
-        let n = inflate_into_vec(&source, &mut packed.buf, request.intermediate_size as usize)
+        let room = request.intermediate_size as usize;
+        let mut packed = ScratchBuf::take_packed(room);
+        let n = inflate_into_vec(&source, &mut packed.buf, room)
             .map_err(|hr| fail(request, hr, "zlib"))?;
         packed.len = n;
         drop(source);
@@ -2758,12 +2794,41 @@ mod queue_tests {
         }
         // Oversized packed buffer (> SCRATCH_RETAIN_MAX) is dropped instead of retained.
         {
-            let mut big = ScratchBuf::take_packed();
-            big.buf.reserve(SCRATCH_RETAIN_MAX + 4096);
+            let big = ScratchBuf::take_packed(SCRATCH_RETAIN_MAX + 4096);
+            assert!(big.buf.capacity() > SCRATCH_RETAIN_MAX);
         }
         PACKED_SCRATCH.with(|c| {
             assert!(c.borrow().capacity() <= SCRATCH_RETAIN_MAX);
         });
+    }
+
+    #[test]
+    fn scratch_survives_oversized_requests_and_growth_near_the_cap() {
+        const MIB: usize = 1 << 20;
+        let held = |slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>| {
+            slot.with(|c| (c.borrow().as_ptr(), c.borrow().capacity()))
+        };
+        for (slot, take) in [
+            (&READ_SCRATCH, ScratchBuf::take as fn(usize) -> ScratchBuf),
+            (&PACKED_SCRATCH, ScratchBuf::take_packed),
+        ] {
+            slot.with(|c| *c.borrow_mut() = Vec::new());
+            drop(take(5 * MIB));
+            let five = held(slot);
+            assert_eq!(five.1, 5 * MIB);
+            // Over the cap: served beside the held buffer, which stays.
+            drop(take(SCRATCH_RETAIN_MAX + 1));
+            assert_eq!(held(slot), five);
+            // Doubling 5 MiB would pass the cap and lose the grown buffer.
+            drop(take(6 * MIB));
+            let grown = held(slot);
+            assert_eq!(grown.1, SCRATCH_RETAIN_MAX);
+            // So every later request within the cap reuses it.
+            for size in [7 * MIB, 4096, SCRATCH_RETAIN_MAX] {
+                drop(take(size));
+                assert_eq!(held(slot), grown);
+            }
+        }
     }
 
     #[test]

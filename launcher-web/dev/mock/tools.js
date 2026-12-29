@@ -5,7 +5,7 @@ const FIXES = [
   { key: 'pipeline_wait', symptom: 'Short stutters while driving or turning', help: 'A draw whose pipeline is still being made waits for it at most this long a frame, instead of until it is made: the frame goes on, and what it draws shows a frame or two later.', env: 'VICTORYX_PIPELINE_WAIT_MS', options: [['', 'Wait until made'], ['8', '8 ms a frame'], ['4', '4 ms a frame']], expert: false },
   { key: 'cores', symptom: 'Stutter on an Intel CPU with E-cores', help: 'The game\'s threads are not bound to the fast cores: Windows places them. On a Ryzen with two core dies, "one die" keeps them on the first.', env: 'VICTORYX_CORES', options: [['', 'Fast cores'], ['free', 'Let Windows place'], ['ccd', 'One die (Ryzen)']], expert: false },
   { key: 'fg_hudless', symptom: 'Crashes with frame generation on', help: 'Frame generation gets the picture without the HUD from a second copy: steadier on some drivers, a little more memory.', env: 'VICTORYX_FG_HUDLESS', options: [['', 'Off'], ['1', 'On']], expert: false },
-  { key: 'dred', symptom: 'The game closes without a message', help: 'Records what the graphics card did last, so the log says where it stopped. A little slower.', env: 'VICTORYX_DRED', options: [['', 'Off'], ['1', 'On']], expert: false },
+  { key: 'dred', symptom: 'GPU device removed', help: 'Records what the graphics card did last, so the log says where it stopped. A little slower.', env: 'VICTORYX_D3D12_DRED', options: [['', 'Off'], ['1', 'On']], expert: false },
   { key: 'shader_opt', symptom: 'Broken shaders after a driver update', help: 'Shaders are translated without the optimiser: slower to build, safer on new drivers.', env: 'VICTORYX_SHADER_OPT', options: [['', 'Optimised'], ['0', 'Plain']], expert: true, rebuild: true },
   { key: 'upload_ring', symptom: 'Texture pop-in on slow disks', help: 'A larger upload ring for streamed textures (more video memory).', env: 'VICTORYX_UPLOAD_RING_MB', options: [['', 'Default'], ['256', '256 MB'], ['512', '512 MB']], expert: true },
 ];
@@ -41,7 +41,7 @@ function makeLog(n, crash) {
     else if (i % 389 === 77) out.push(`${t} ERROR hle: XMemAlloc failed for 64 MB, retrying`);
     else out.push(`${t}  INFO ${words[i % words.length]} #${i}`);
   }
-  if (crash) out.push('ERROR: the game panicked at vx-gpu/src/queue.rs:812: device removed (DXGI_ERROR_DEVICE_HUNG)', 'exit code: -1073741819 (0xC0000005)');
+  if (crash) out.push('ReVIve: host GPU failure: device removed: Hung (0x887A0006)', 'exit code: Some(-2005270523)');
   else out.push('exit code: 0');
   return out;
 }
@@ -68,17 +68,23 @@ function extraView() {
 
 function advanced() {
   const p = st.paths;
+  const legacySharedCache = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache';
+  const autoCache = 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\revive-cache';
+  const effectiveCache = p.game_cache_dir || autoCache;
+  const cacheCheck = effectiveCache === legacySharedCache
+    ? { kind: 'warn', text: "shared with other forks — click auto to isolate ReVIve's cache" }
+    : { kind: 'ok', text: 'folder exists' };
   const paths = [
     { id: 'game_exe', label: 'Game exe (your own dump)', value: p.game_exe, auto: 'D:\\Games\\MyGame\\game.exe', folder: false, check: { kind: 'ok', text: 'game.exe found' } },
     { id: 'runtime_exe', label: 'Runtime revive-runtime.exe', value: p.runtime_exe, auto: 'C:\\ReVIve\\revive-runtime.exe', folder: false, check: { kind: 'ok', text: 'revive-runtime 0.1.0 (2026.12.09-r9)' }, found: ['C:\\ReVIve\\revive-runtime.exe', 'D:\\old\\ReVIve\\revive-runtime.exe'], hash: 'blake3 4f1c09ab72de55c1' },
     { id: 'fidelityfx_dir', label: 'FidelityFX folder (VICTORYX_FSR_PATH)', value: p.fidelityfx_dir, auto: 'C:\\ReVIve\\fidelityfx', folder: true, check: { kind: 'warn', text: 'FSR 3.1 found; FSR 4 needs an RDNA 4 card' } },
     { id: 'dlss_dir', label: 'DLSS folder (VICTORYX_DLSS_PATH)', value: p.dlss_dir, auto: null, folder: true, check: { kind: 'bad', text: 'no nvngx_dlss.dll found' }, note: 'NVIDIA\'s nvngx_dlss.dll (and nvngx_dlssg.dll for its frame generation) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA\'s.' },
     { id: 'game_data_dir', label: 'Data folder: saves and settings (VICTORYX_DATA_DIR)', value: p.game_data_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', folder: true, check: { kind: 'ok', text: 'folder exists' } },
-    { id: 'game_cache_dir', label: 'Cache folder (VICTORYX_CACHE_DIR)', value: p.game_cache_dir, auto: 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache', folder: true, check: { kind: 'ok', text: 'folder exists' } },
+    { id: 'game_cache_dir', label: 'Cache folder (VICTORYX_CACHE_DIR)', value: p.game_cache_dir, auto: autoCache, folder: true, check: cacheCheck, note: 'Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve\'s pipeline or shader caches, while saves remain shared in VictoryX\\game\\data.' },
   ];
   const ex = extraView();
   const rows = [
-    ['paths', 'VICTORYX_CACHE_DIR', p.game_cache_dir || 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\cache', 'your cache folder'],
+    ['paths', 'VICTORYX_CACHE_DIR', effectiveCache, p.game_cache_dir ? 'your cache folder' : 'the default isolated ReVIve cache folder'],
     ['paths', 'VICTORYX_DATA_DIR', 'C:\\Users\\u\\AppData\\Local\\VictoryX\\game\\data', 'the default data folder'],
     ['paths', 'VICTORYX_FSR_PATH', 'C:\\ReVIve\\fidelityfx', 'found beside the runtime'],
     ['launch', 'VICTORYX_WARM_FROM_BLOBS', '1', 'always: warms all pipelines at the menu'],
@@ -108,15 +114,84 @@ function advanced() {
   };
 }
 
+function optimizations() {
+  return {
+    gpu_name: 'AMD Radeon RX 9070 XT',
+    arch_tier: 'AMD RDNA 4',
+    driver: '32.0.21025.1024',
+    vram: '15.9 GB',
+    vram_budget: 'Series X · 6,236 MB stream budget',
+    vram_tone: 'ok',
+    upscaler: {
+      active: 'FSR 4.1.2 · Native',
+      dll: 'FSR 4.1.2 (RDNA 4 ML upscaler)',
+      fg: 'FSR Frame Generation ready',
+      tone: 'ok',
+    },
+    cache: {
+      status: 'Warm',
+      tone: 'ok',
+      compiled_blobs: 4127,
+      manifest_entries: 4127,
+      drawn_pipelines: 1850,
+      detail: '4,127 compiled blobs cached · 1,850 drawn',
+    },
+    nv_profile: {
+      applicable: false,
+      configured: null,
+      mb: null,
+      recommended_mb: null,
+      can_fix: false,
+      shader_cache_disabled: false,
+      shader_cache_warning: null,
+      tone: 'ok',
+      label: 'Not needed (AMD)',
+      detail: 'Driver shader-heap override applies to NVIDIA GPUs only',
+      command: null,
+    },
+    power: {
+      throttled: false,
+      kind: 'ok',
+      effective_mode: 2,
+      on_battery: false,
+      tone: 'ok',
+      label: 'Balanced (AC)',
+      detail: 'No Windows Energy Saver or power-plan CPU throttling detected',
+    },
+    vram_usage: {
+      available: true,
+      tone: 'ok',
+      used_mb: 1420,
+      total_mb: 16281,
+      background_mb: 180,
+      label: '1.4 of 15.9 GB in use',
+      detail: 'Background GPU apps: steamwebhelper.exe (180 MB)',
+      apps: [{ name: 'steamwebhelper.exe', mb: 180, processes: 2 }],
+    },
+  };
+}
+
 function view(tab) {
   const fixesOn = Object.keys(st.fixes).length;
   const v = { crashed: RUNS[0].end === 'crash' && !shellState.running, fixes_on: fixesOn, running: shellState.running };
   const row = (f) => ({ key: f.key, symptom: f.symptom, help: f.help, env: f.env, options: f.options.map(([val, label]) => ({ v: val, label })), value: st.fixes[f.key] || '', rebuild: !!f.rebuild });
   const all = !tab;
-  if (all || tab === 'fix') v.fix = { common: FIXES.filter((f) => !f.expert).map(row), expert: FIXES.filter((f) => f.expert).map(row), expert_on: FIXES.filter((f) => f.expert && st.fixes[f.key]).length };
+  const seeds = {
+    run_file: RUNS[0].file,
+    ago: RUNS[0].ago,
+    new_pipelines: 6,
+    waited_pipelines: 2,
+    longest_wait_ms: 84,
+    catalogue_pipelines: 4127,
+    samples: [
+      { pso: '9a4c1e02f8b13d77c0412e88a9b35f10', ms: 84 },
+      { pso: '3f18b20c7d91e4a56012c9f481b70d2e', ms: 39 },
+    ],
+  };
+  if (all || tab === 'fix') v.fix = { common: FIXES.filter((f) => !f.expert).map(row), expert: FIXES.filter((f) => f.expert).map(row), expert_on: FIXES.filter((f) => f.expert && st.fixes[f.key]).length, seeds, optimizations: optimizations() };
   if (all || tab === 'logs') {
     v.logs = {
-      crash: v.crashed ? { ago: '25 min ago', duration: '1 h 12 min', end: 'Crashed (code 0xC0000005)', fix: { key: 'fg_hudless', symptom: 'Crashes with frame generation on', on: !!st.fixes.fg_hudless } } : null,
+      crash: v.crashed ? { ago: '25 min ago', duration: '1 h 12 min', end: 'Host GPU failure · exit 0x887A0005 · device hung 0x887A0006', guidance: 'Record GPU diagnostics for one run.', fix: { key: 'dred', symptom: 'GPU device removed', on: !!st.fixes.dred } } : null,
       runs: RUNS,
       launch_info: advanced().preview,
     };
@@ -152,6 +227,7 @@ function view(tab) {
       shortcut_why: '',
       notes: ['Series X: the card has 16 GB of video memory.', 'Stream budget: auto (the full budget for this card).', 'FSR 4 is available on this card.', 'Game threads kept on the fast cores (one CCD with 3D V-Cache).'],
       warnings: ["Windows' page file is small: memory plus page file is 36 GB; at least 48 GB is advised."],
+      optimizations: optimizations(),
     };
   }
   if (all || tab === 'advanced') v.advanced = advanced();
@@ -170,8 +246,11 @@ export default {
     return null;
   },
   tools_fixes_off: (_, m) => { st.fixes = {}; m.toast('Every fix is off again.'); return null; },
-  tools_crash_fix_on: (_, m) => { st.fixes.fg_hudless = '1'; m.toast('Fix on: Crashes with frame generation on. It applies at the next start.'); return null; },
-  tools_zip_report: (_, m) => { m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\VictoryX\\reports\\revive-report-20261213T104000Z.zip'); return null; },
+  tools_crash_fix_on: (_, m) => { st.fixes.dred = '1'; m.toast('GPU diagnostics enabled.'); return null; },
+  tools_zip_report: (_, m) => {
+    m.toast('Report zip written: C:\\Users\\u\\AppData\\Local\\VictoryX\\logs\\revive-report-20261213T104000Z.zip (includes 6 new pipelines, 2 stalls > 25 ms)');
+    return null;
+  },
   tools_log: ({ path }) => {
     const r = RUNS.find((x) => x.path === path);
     if (!r) throw new Error('That run\'s log is gone.');

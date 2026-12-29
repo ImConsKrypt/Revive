@@ -25,7 +25,7 @@ const SPIN_TAIL: Duration = Duration::from_micros(1_200);
 
 /// Thread-local high-resolution waitable timer handle (`CreateWaitableTimerExW`
 /// with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+). Falls back
-/// to `None` on environments that refuse it so `sleep_precise` degrades cleanly
+/// to `None` on environments that refuse it so `sleep_until` degrades cleanly
 /// to `std::thread::sleep`.
 struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
 
@@ -80,23 +80,30 @@ thread_local! {
     static WAIT_TIMER: RefCell<Option<Option<HighResTimer>>> = const { RefCell::new(None) };
 }
 
-/// Sleeps for `dur` with sub-50 us precision on Windows 10 1803+ using a
-/// cached thread-local high-resolution waitable timer plus a short spin tail.
-/// Returns immediately without yielding on `Duration::ZERO` (zero-timeout
-/// origin polls and already-late frames).
-fn sleep_precise(dur: Duration) {
+/// Sleeps until `deadline` with sub-50 us precision on Windows 10 1803+ using
+/// a cached thread-local high-resolution waitable timer plus a short spin tail.
+/// Returns immediately without yielding on a deadline that has passed
+/// (zero-timeout origin polls and already-late frames).
+///
+/// An instant and not a duration: time lost between reading the clock and
+/// sleeping (the thread preempted there) comes off the sleep, where a duration
+/// taken before it would wake that much after the tick.
+fn sleep_until(deadline: Instant) {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let dur = left();
     if dur.is_zero() {
         return;
     }
-    let deadline = Instant::now() + dur;
     if dur > SPIN_TAIL {
-        let coarse = dur - SPIN_TAIL;
         let waited = WAIT_TIMER.with(|cell| {
             let mut slot = cell.borrow_mut();
             let timer = slot.get_or_insert_with(HighResTimer::open);
-            timer.as_ref().is_some_and(|t| t.wait(coarse))
+            // What is left now: a thread's first sleep opened the timer.
+            timer.as_ref().is_some_and(|t| t.wait(left().saturating_sub(SPIN_TAIL)))
         });
         if !waited {
+            let dur = left();
+            let coarse = dur.saturating_sub(SPIN_TAIL);
             // Fallback for environments without high-resolution waitable timers:
             // coarse `std::thread::sleep` only when there is enough slack to avoid
             // overshooting the spin tail on a 1 ms tick.
@@ -135,12 +142,73 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    generation: u64,
+    /// Origin, vblank, and flip (including later event kinds).
+    last: [u64; 3],
+    /// When the last frame began, for even pacing.
+    begun: Option<Instant>,
+}
+
+/// A wait releases the clock lock before sleeping. Its tick belongs to
+/// the schedule it read, even if the cap changes and changes back.
+struct Tick {
+    generation: u64,
+    event: usize,
+    number: u64,
+    due: Instant,
+    even: bool,
+}
+
+impl Clock {
+    fn new(start: Instant, interval: Duration, first: u64) -> Self {
+        Self { start, interval, first, generation: 0, last: [first; 3], begun: None }
+    }
+
+    /// The next tick after `now` and after `last`, and when it is.
+    fn next(&self, last: u64, now: Instant) -> (u64, Instant) {
+        let interval_ns = self.interval.as_nanos().max(1);
+        let passed = (now.saturating_duration_since(self.start).as_nanos() / interval_ns) as u64;
+        let tick = (self.first + passed + 1).max(last + 1);
+        let at = u128::from(tick - self.first) * interval_ns;
+        (tick, self.start + Duration::from_nanos(at as u64))
+    }
+
+    fn plan(&self, kind: u32, now: Instant, limit: Duration, even_origin: bool) -> Tick {
+        let event = (kind as usize).min(self.last.len() - 1);
+        let last = self.last[event];
+        let (mut number, mut due) = self.next(last, now);
+        let even = even_origin && limit >= self.interval;
+        if even {
+            // Never catch up with a short frame after a late one.
+            due = self.begun.map_or(now, |b| b + self.interval);
+        } else if limit >= due.saturating_duration_since(now) && number > last + 1 {
+            // A tick on this schedule already passed. A blocking wait can
+            // use it at once, but a poll keeps its original deadline.
+            number -= 1;
+            due = now;
+        }
+        Tick { generation: self.generation, event, number, due, even }
+    }
+
+    fn finish(&mut self, tick: &Tick, now: Instant) {
+        if tick.generation != self.generation {
+            return;
+        }
+        self.last[tick.event] = self.last[tick.event].max(tick.number);
+        if tick.even {
+            // Keep tiny wake-up delays from accumulating. Reset when late.
+            let target = self.begun.map_or(now, |b| b + self.interval);
+            self.begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) {
+                target
+            } else {
+                now
+            });
+        }
+    }
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `VICTORYX_EVEN_PACING=1`: frames begin at least one interval apart, never
 /// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-VICTORYX 6426a77.)
@@ -175,8 +243,8 @@ pub(crate) extern "system" fn set_interval(
     };
     REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
     let selected = selected_interval(interval);
-    tracing::info!(?interval, ?selected, "frame interval: requested and selected");
-    start_clock(selected);
+    let restarted = start_clock(selected);
+    tracing::info!(?interval, ?selected, restarted, "frame interval: requested and selected");
     S_OK
 }
 
@@ -205,10 +273,34 @@ fn selected_interval(interval: Duration) -> Duration {
         .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
 }
 
-/// The clock runs at `interval` from now, after the last tick handed out.
-fn start_clock(interval: Duration) {
-    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-    *clock() = Some(Clock { start: Instant::now(), interval, first });
+/// The clock runs at `interval` from now, after the last tick handed out;
+/// one that runs at it already is left alone ([`run_at`]). Whether it was
+/// started.
+fn start_clock(interval: Duration) -> bool {
+    let mut clock = clock();
+    run_at(&mut clock, interval, Instant::now())
+}
+
+/// Starts `clock` at `now` unless it runs at `interval` already. The title
+/// makes its interval anew at every apply of its settings, whether or not the
+/// cap changed: starting again when it asks for the same one moved the ticks
+/// to the time of the call, and the next present waited up to an interval
+/// more (so did the one after a wait under way, whose tick then counted as
+/// the new clock's first).
+fn run_at(clock: &mut Option<Clock>, interval: Duration, now: Instant) -> bool {
+    if clock.as_ref().is_some_and(|c| c.interval == interval) {
+        return false;
+    }
+    // Every event starts at the same tick. A different event getting
+    // farther on the old clock does not mean a new tick was missed.
+    let first = clock.as_ref().and_then(|c| c.last.iter().max()).copied().unwrap_or(0);
+    let mut next = Clock::new(now, interval, first);
+    if let Some(old) = clock {
+        next.generation = old.generation.wrapping_add(1);
+        next.begun = old.begun;
+    }
+    *clock = Some(next);
+    true
 }
 
 /// The title's settings applied a frame-rate cap of `rate` frames a second
@@ -225,15 +317,9 @@ pub fn setting_rate(rate: u32) {
     }
     let interval = Duration::from_micros(requested);
     let selected = selected_interval(interval);
-    if clock_interval() != selected {
+    if start_clock(selected) {
         tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
-        start_clock(selected);
     }
-}
-
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -252,36 +338,15 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// Per event kind (origin, vblank, flip and later kinds): the last tick a
-/// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-fn last(kind: u32) -> &'static AtomicU64 {
-    &LAST[(kind as usize).min(LAST.len() - 1)]
-}
-
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// Read the deadline and the event's history under the same lock.
+fn next_tick(kind: u32, limit: Duration) -> (Tick, Instant, Duration) {
+    let even_origin = kind == ORIGIN && even_pacing();
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
-    });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+    let now = Instant::now();
+    let c = clock.get_or_insert_with(|| Clock::new(now, SIXTIETH, 0));
+    (c.plan(kind, now, limit, even_origin), now, c.interval)
 }
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -297,48 +362,23 @@ pub(crate) extern "system" fn wait(
     vx_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let (tick, now, interval) = next_tick(kind, limit);
+    let wait = tick.due.saturating_duration_since(now);
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= interval;
-    if even {
-        // Even pacing (`VICTORYX_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
-    } else if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        sleep_precise(limit);
+        sleep_until(now + limit);
         TIMEOUT
     } else {
-        sleep_precise(wait);
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        if even {
-            // The begin kept on the even schedule when on time (the sleep's few hundred
-            // microseconds over do not add up), moved to now when late.
-            let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + interval);
-            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        sleep_until(tick.due);
+        if let Some(c) = clock().as_mut() {
+            c.finish(&tick, Instant::now());
         }
         S_OK
     };
@@ -355,6 +395,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         vx_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::finer_textures::tick();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -368,7 +409,7 @@ pub(crate) extern "system" fn wait(
         timeout_ms,
         flags,
         hr,
-        tick,
+        tick = tick.number,
         wait_us = wait.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
@@ -394,6 +435,93 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sleep_precise(dur: Duration) {
+        sleep_until(Instant::now() + dur);
+    }
+
+    #[test]
+    fn the_interval_asked_for_again_leaves_the_ticks_where_they_are() {
+        let start = Instant::now();
+        let mut clock = Some(Clock::new(start, SIXTIETH, 100));
+        // Tick 101 was waited for; the settings are applied 10 ms after it.
+        clock.as_mut().unwrap().last[2] = 101;
+        let again = start + SIXTIETH + Duration::from_millis(10);
+        assert!(!run_at(&mut clock, SIXTIETH, again));
+        let tick = clock.as_ref().unwrap().plan(2, again, SIXTIETH, false);
+        assert_eq!((tick.number, tick.due), (102, start + SIXTIETH * 2));
+        // Applied while the wait for tick 102 sleeps, which then ends: the
+        // one after it is one interval on, not two after the call.
+        assert!(!run_at(&mut clock, SIXTIETH, again));
+        let c = clock.as_mut().unwrap();
+        c.finish(&tick, tick.due);
+        let next = c.plan(2, tick.due, SIXTIETH, false);
+        assert_eq!((next.number, next.due), (103, start + SIXTIETH * 3));
+    }
+
+    #[test]
+    fn another_interval_starts_the_clock_after_the_last_tick() {
+        let start = Instant::now();
+        let mut clock = None;
+        assert!(run_at(&mut clock, SIXTIETH, start));
+        clock.as_mut().unwrap().last[2] = 6;
+        let changed = start + Duration::from_millis(100);
+        let faster = Duration::from_secs(1) / 120;
+        assert!(run_at(&mut clock, faster, changed));
+        assert_eq!(clock.as_ref().unwrap().next(6, changed), (7, changed + faster));
+    }
+
+    #[test]
+    fn a_lagging_event_has_not_missed_a_tick_on_the_new_clock() {
+        let start = Instant::now();
+        let mut old = Clock::new(start, SIXTIETH, 0);
+        old.last = [0, 3, 6];
+        let mut clock = Some(old);
+        let changed = start + SIXTIETH * 6;
+        let interval = Duration::from_millis(10);
+        assert!(run_at(&mut clock, interval, changed));
+        let c = clock.as_ref().unwrap();
+        for kind in [ORIGIN, 1, 2] {
+            let tick = c.plan(kind, changed, interval, false);
+            assert_eq!((tick.number, tick.due), (7, changed + interval));
+        }
+        // A genuine missed tick still lets a blocking wait return at once.
+        let late = changed + interval + Duration::from_millis(1);
+        let tick = c.plan(1, late, interval, false);
+        assert_eq!((tick.number, tick.due), (7, late));
+        assert!(c.plan(1, late, Duration::ZERO, false).due > late);
+    }
+
+    #[test]
+    fn a_wait_from_an_old_clock_cannot_advance_a_replacement_at_the_same_rate() {
+        let start = Instant::now();
+        let mut old = Clock::new(start, SIXTIETH, 10);
+        old.begun = Some(start);
+        let sleeping = old.plan(ORIGIN, start, SIXTIETH, true);
+        let mut clock = Some(old);
+        let changed = start + Duration::from_millis(2);
+        assert!(run_at(&mut clock, Duration::from_millis(10), changed));
+        assert!(run_at(&mut clock, SIXTIETH, changed));
+        let c = clock.as_mut().unwrap();
+        c.finish(&sleeping, sleeping.due);
+        assert_eq!(c.begun, Some(start));
+        let next = c.plan(ORIGIN, sleeping.due, SIXTIETH, false);
+        assert_eq!((next.number, next.due), (11, changed + SIXTIETH));
+        c.finish(&next, next.due);
+        assert_eq!(c.last[0], 11);
+    }
+
+    #[test]
+    fn a_tick_is_due_at_the_same_instant_whenever_in_its_interval_it_is_asked() {
+        let start = Instant::now();
+        let clock = Clock::new(start, SIXTIETH, 5);
+        for us in [0, 1, 4_000, 16_666] {
+            assert_eq!(clock.next(5, start + Duration::from_micros(us)), (6, start + SIXTIETH));
+        }
+        // On the tick, and after two missed: the next on the same grid.
+        assert_eq!(clock.next(6, start + SIXTIETH), (7, start + SIXTIETH * 2));
+        assert_eq!(clock.next(6, start + SIXTIETH * 3), (9, start + SIXTIETH * 4));
+    }
 
     #[test]
     fn sleep_precise_zero_returns_immediately() {

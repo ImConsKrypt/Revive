@@ -394,9 +394,45 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
+    // SAFETY: as this function's contract.
+    unsafe { place_stub(target, old, stub, SLOT, CALL_REL32) }
+}
+
+/// The longest stub [`call_stub_sized`] takes.
+const MAX_SIZED_STUB: usize = 256;
+
+/// As [`call_stub`], for a stub of up to 256 bytes (it may end in data of
+/// its own, and stands on a 16-byte boundary) that the title reaches by a
+/// `call` (`is_jump` false) or by a `jmp` (`is_jump` true: nothing is
+/// pushed, and the stub goes on by jumps of its own).
+///
+/// # Safety
+/// As [`call_stub`]; with `is_jump` the stub does not end in a `ret` of its
+/// own: it jumps to instructions of the same function that may follow
+/// `old`, with the registers and the stack they expect.
+pub unsafe fn call_stub_sized(target: usize, old: &[u8], stub: &[u8], is_jump: bool) -> Result<(), DetourError> {
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > MAX_SIZED_STUB {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // A slot at least, in steps of 16: the slots behind it stay aligned.
+    let room = stub.len().max(SLOT).next_multiple_of(16);
+    // SAFETY: as this function's contract.
+    unsafe { place_stub(target, old, stub, room, if is_jump { JMP_REL32 } else { CALL_REL32 }) }
+}
+
+/// Puts `stub` in `room` bytes of a page of ours near `target` and writes
+/// `opcode` (a `call` or a `jmp`) with its displacement over `old`, no-ops
+/// behind it.
+///
+/// # Safety
+/// As [`call_stub`] or [`call_stub_sized`], whose lengths were checked.
+unsafe fn place_stub(target: usize, old: &[u8], stub: &[u8], room: usize, opcode: u8) -> Result<(), DetourError> {
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -416,12 +452,12 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
-        pages[index].1 = used + SLOT;
+        pages[index].1 = used + room;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
-    new[0] = 0xE8;
+    new[0] = opcode;
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
@@ -520,6 +556,139 @@ mod water_branch_tests {
 
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod sized_stub_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+
+    /// `mov eax, 1` (the instruction a stub stands in for), then `ret`.
+    const ONE: [u8; 5] = [0xB8, 0x01, 0x00, 0x00, 0x00];
+
+    /// A fresh read-write-execute page with [`ONE`] and a `ret` at each of
+    /// `sites`, `int3` elsewhere; freed when dropped.
+    struct Code(*mut core::ffi::c_void);
+
+    impl Code {
+        fn with_sites(sites: &[usize]) -> Code {
+            // SAFETY: a fresh private allocation, written before it is run.
+            unsafe {
+                let mem = VirtualAlloc(
+                    std::ptr::null(),
+                    PAGE,
+                    MEM_COMMIT | MEM_RESERVE,
+                    windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+                );
+                assert!(!mem.is_null());
+                std::ptr::write_bytes(mem.cast::<u8>(), 0xCC, PAGE);
+                for &site in sites {
+                    std::ptr::copy_nonoverlapping(ONE.as_ptr(), mem.cast::<u8>().add(site), ONE.len());
+                    mem.cast::<u8>().add(site + ONE.len()).write(0xC3);
+                }
+                FlushInstructionCache(GetCurrentProcess(), mem, PAGE);
+                Code(mem)
+            }
+        }
+
+        fn at(&self, site: usize) -> usize {
+            self.0 as usize + site
+        }
+
+        fn run(&self, site: usize) -> u32 {
+            // SAFETY: whole instructions of ours that end in `ret`.
+            unsafe { std::mem::transmute::<usize, extern "system" fn() -> u32>(self.at(site))() }
+        }
+
+        fn bytes(&self, site: usize) -> [u8; 6] {
+            // SAFETY: inside the page.
+            unsafe { (self.at(site) as *const [u8; 6]).read() }
+        }
+
+        /// Where the branch now at `site` goes.
+        fn goes_to(&self, site: usize) -> usize {
+            let bytes = self.bytes(site);
+            let by = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            (self.at(site) + 5).wrapping_add_signed(by as isize)
+        }
+    }
+
+    impl Drop for Code {
+        fn drop(&mut self) {
+            // SAFETY: taken in `with_sites`; the test is through with it.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// `mov eax, [its own data at +40h]`, `ret`, and that data: 68 bytes,
+    /// more than a slot.
+    fn stub_with_data(data: u32) -> Vec<u8> {
+        let mut stub = vec![0x8B, 0x05, 0x3A, 0x00, 0x00, 0x00, 0xC3];
+        stub.resize(0x40, 0xCC);
+        stub.extend(data.to_le_bytes());
+        stub
+    }
+
+    #[test]
+    fn a_long_stub_is_called_with_its_data_and_keeps_the_next_slot_whole() {
+        let code = Code::with_sites(&[0x00, 0x10]);
+        assert_eq!((code.run(0x00), code.run(0x10)), (1, 1));
+        let long = stub_with_data(0x1234_5678);
+        assert!(long.len() > SLOT);
+        // SAFETY: whole instructions of ours, run by nobody now; each stub
+        // does what they did.
+        unsafe {
+            call_stub_sized(code.at(0x00), &ONE, &long, false).expect("the long stub is placed");
+            call_stub(code.at(0x10), &ONE, &[0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3]).expect("a slot's stub is placed");
+        }
+        assert_eq!(code.bytes(0x00)[0], 0xE8, "reached by a call");
+        assert_eq!(code.bytes(0x00)[5], 0xC3, "what follows the site is as it was");
+        assert_eq!((code.run(0x00), code.run(0x10)), (0x1234_5678, 2));
+        let (long_at, short_at) = (code.goes_to(0x00), code.goes_to(0x10));
+        assert_eq!(long_at % 16, 0, "data in a stub may be read aligned");
+        let room = long.len().next_multiple_of(16);
+        assert!(short_at >= long_at + room || short_at + SLOT <= long_at, "{long_at:#x} and {short_at:#x} overlap");
+    }
+
+    #[test]
+    fn a_stub_reached_by_a_jump_goes_on_in_the_function() {
+        let code = Code::with_sites(&[0x00]);
+        // mov eax, 7; jmp to the `ret` behind the site
+        let mut stub = vec![0xB8, 0x07, 0x00, 0x00, 0x00];
+        stub.extend(JUMP);
+        stub.extend(((code.at(0x00) + ONE.len()) as u64).to_le_bytes());
+        // SAFETY: as above; the stub ends in the function's own `ret`.
+        unsafe { call_stub_sized(code.at(0x00), &ONE, &stub, true) }.expect("placed");
+        assert_eq!(code.bytes(0x00)[0], 0xE9, "reached by a jump: nothing is pushed");
+        assert_eq!(code.run(0x00), 7);
+    }
+
+    #[test]
+    fn a_stub_too_long_or_other_code_changes_nothing() {
+        let code = Code::with_sites(&[0x00]);
+        let before = code.bytes(0x00);
+        let target = code.at(0x00);
+        // SAFETY: each call is refused, and the code at the site is not
+        // written.
+        unsafe {
+            for is_jump in [false, true] {
+                let e = call_stub_sized(target, &ONE, &[0xC3; MAX_SIZED_STUB + 1], is_jump).expect_err("too long");
+                assert!(matches!(e, DetourError::Length(n) if n == MAX_SIZED_STUB + 1), "{e:?}");
+                let e = call_stub_sized(target, &ONE, &[], is_jump).expect_err("no stub");
+                assert!(matches!(e, DetourError::Length(0)), "{e:?}");
+                let e = call_stub_sized(target, &ONE[..4], &[0xC3], is_jump).expect_err("less than a branch");
+                assert!(matches!(e, DetourError::Length(4)), "{e:?}");
+                let other = [0xB8, 0x02, 0x00, 0x00, 0x00];
+                let e = call_stub_sized(target, &other, &stub_with_data(9), is_jump).expect_err("other code");
+                assert!(matches!(e, DetourError::OtherCode(at) if at == target), "{e:?}");
+            }
+            // A slot's stub is no longer than a slot, as before.
+            let e = call_stub(target, &ONE, &[0xC3; SLOT + 1]).expect_err("longer than a slot");
+            assert!(matches!(e, DetourError::Length(n) if n == SLOT + 1), "{e:?}");
+        }
+        assert_eq!(code.bytes(0x00), before);
+        assert_eq!(code.run(0x00), 1);
     }
 }
 

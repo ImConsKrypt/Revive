@@ -142,6 +142,7 @@ static CATEGORIES: [Category; 8] = [
             S("ds_triggers"),
             S("ds_trigger_strength"),
             S("ds_haptics"),
+            S("ds_speaker_volume"),
         ],
         more: &[S("ds_lightbar"), S("haptics_gain")],
     },
@@ -377,10 +378,13 @@ fn start_row(c: &Core, k: &str) -> Option<Value> {
     let o = start_option(k)?;
     let gp = &c.game_page;
     let shown = gp.start_now(o);
+    let speaker = o.key == "ds_speaker_volume";
     let use_slider = o.key == "see";
     let total: usize = o.values.iter().map(|(_, n)| n.len()).sum();
     let use_pills = !use_slider && o.values.len() <= 4 && total <= 34;
-    let control = if use_slider {
+    let control = if speaker {
+        speaker_control(o, &shown)
+    } else if use_slider {
         json!({"type": "slider", "options": o.values.iter().map(|(v, n)| opt(*v, *n)).collect::<Vec<_>>(), "value": shown})
     } else if use_pills {
         json!({"type": "seg", "options": o.values.iter().map(|(v, n)| opt(*v, pretty_choice(n))).collect::<Vec<_>>(), "value": shown})
@@ -403,8 +407,16 @@ fn start_row(c: &Core, k: &str) -> Option<Value> {
         "tip": o.help,
         "marks": {"changed": shown != o.default, "unsaved": gp.pending_start.contains_key(o.key), "restart": !matches!(o.key, "style" | "see" | "text")},
         "control": control,
-        "rec": null,
+        "rec": if speaker && shown != "auto" { json!({"label": "Auto", "value": "auto"}) } else { Value::Null },
     }))
+}
+
+/// Auto depends on the connection. A menu keeps it separate from every
+/// percentage and prevents a slider step past Mute from restoring sound.
+fn speaker_control(o: &gamesettings::StartOption, shown: &str) -> Value {
+    let value = if o.values.iter().any(|(v, _)| *v == shown) { shown } else { o.default };
+    let options = o.values.iter().map(|(v, n)| opt(*v, *n)).collect::<Vec<_>>();
+    json!({"type": "select", "options": options, "value": value})
 }
 
 fn pick_word(p: Pick) -> &'static str {
@@ -436,18 +448,19 @@ fn prompts_name(p: PromptsChoice) -> &'static str {
 }
 
 /// A launcher option's row, as `own_row` decides it.
-fn own_row(c: &Core, o: Own) -> Value {
+fn own_row(c: &Core, o: Own, tuning: &crate::recommend::AutoTune) -> Value {
+    let console = if tuning.series_s { ConsoleChoice::SeriesS } else { ConsoleChoice::SeriesX };
     let u = &c.user;
     let d = UserSettings::default();
     let picks = || vec![opt("game", "Game menu"), opt("on", "On"), opt("off", "Off")];
     let (control, rec) = match o {
         Own::Console => (
             json!({"type": "seg", "options": [opt("auto", "Auto"), opt("series-x", "Series X"), opt("series-s", "Series S")], "value": super::play::console_word(u.console)}),
-            (u.console != d.console).then(|| json!({"label": "Auto", "value": "auto"})),
+            (u.console != console).then(|| json!({"label": if tuning.series_s { "Series S" } else { "Series X" }, "value": super::play::console_word(console)})),
         ),
         Own::FrameRate => (
-            json!({"type": "select", "options": crate::settings::FRAME_RATES.iter().map(|&r| opt(r.to_string(), match r { 0 => "Game menu (F10)".to_owned(), 60 => "60 fps (recommended)".to_owned(), n => format!("{n} fps") })).collect::<Vec<_>>(), "value": u.frame_rate.to_string()}),
-            (u.frame_rate != 60).then(|| json!({"label": "60 fps", "value": "60"})),
+            json!({"type": "select", "options": crate::settings::FRAME_RATES.iter().map(|&r| opt(r.to_string(), match r { 0 => "Game menu (F10)".to_owned(), n if n == tuning.fps => format!("{n} fps (recommended)"), n => format!("{n} fps") })).collect::<Vec<_>>(), "value": u.frame_rate.to_string()}),
+            (u.frame_rate != tuning.fps).then(|| json!({"label": format!("{} fps", tuning.fps), "value": tuning.fps.to_string()})),
         ),
         Own::Window => (
             json!({"type": "select", "options": DisplayChoice::ALL.iter().map(|&w| opt(super::play::display_word(w), super::play::display_name(w))).collect::<Vec<_>>(), "value": super::play::display_word(u.display_mode)}),
@@ -483,14 +496,14 @@ fn own_row(c: &Core, o: Own) -> Value {
     })
 }
 
-fn row(c: &Core, item: Item, rec: &[(&'static str, &'static str)]) -> Option<Value> {
+fn row(c: &Core, item: Item, rec: &crate::recommend::AutoTune) -> Option<Value> {
     if !item_shown(c, item) {
         return None;
     }
     match item {
-        G(k) => game_row(c, k, rec.iter().find(|(x, _)| *x == k).map(|(_, v)| *v)),
+        G(k) => game_row(c, k, rec.settings.iter().find(|(x, _)| *x == k).map(|(_, v)| *v)),
         S(k) => start_row(c, k),
-        L(o) => Some(own_row(c, o)),
+        L(o) => Some(own_row(c, o, rec)),
     }
 }
 
@@ -587,11 +600,192 @@ fn hud(c: &Core) -> Value {
     })
 }
 
+// An imported pick can remain in the menu even when the vendor or the
+// installed DLLs make it unusable. The title's fallback renders at 2/3.
+fn native_provider_ready(c: &Core) -> bool {
+    let up = c.game_page.value("upscaler");
+    let env = &c.d.plan.env;
+    let facts = &c.d.facts;
+    let path = |key| env.get(key).map(std::path::Path::new);
+    if !c.game_page.offered("upscaler", &up) {
+        return false;
+    }
+    match up.as_str() {
+        "fsr" => path("VICTORYX_FSR_PATH").map_or(facts.fsr_loader && facts.fsr_upscaler, |p| {
+            p.join(crate::settings::FSR_LOADER_DLL).is_file() && p.join(crate::settings::FSR_UPSCALER_DLL).is_file()
+        }),
+        "dlss" => c.game_page.vendor == crate::hw::VENDOR_NVIDIA
+            && path("VICTORYX_DLSS_PATH").map_or(facts.dlss, |p| p.join(crate::settings::DLSS_DLL).is_file()),
+        "xess" => path("VICTORYX_XESS_PATH").map_or(facts.xess, |p| p.join(crate::settings::XESS_DLL).is_file()),
+        "dittosr" => path("VICTORYX_DITTOSR_PATH")
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| Some(facts.paths.runtime_exe.as_ref()?.parent()?.join("dittosr")))
+            .is_some_and(|p| p.join("amd_fidelityfx_dx12.dll").is_file()),
+        _ => false,
+    }
+}
+
+fn native_controls_available(c: &Core) -> bool {
+    ["resolution", "upscaler", "upscaler_mode", "frame_generation"]
+        .into_iter()
+        .all(|k| item_shown(c, G(k)))
+}
+
+/// Titles of the tuned settings that have a different unsaved value: the user's edit wins.
+fn tune_conflicts(
+    pending: &std::collections::BTreeMap<&'static str, String>,
+    tuned: &[(&'static str, &'static str)],
+) -> Vec<String> {
+    tuned
+        .iter()
+        .filter(|(k, v)| {
+            pending.get(k).is_some_and(|p| {
+                setting(k).map_or(!p.eq_ignore_ascii_case(v), |s| parse_value(s, p) != parse_value(s, v))
+            })
+        })
+        .map(|(k, _)| item_title(G(*k)))
+        .collect()
+}
+
+/// "Tune for this PC", checked against what is set now. Nothing is changed here.
+struct Tune {
+    /// The game settings to propose, only those this card shows.
+    game: Vec<(&'static str, &'static str)>,
+    console: ConsoleChoice,
+    fps: u32,
+    reasons: Vec<String>,
+    /// Why it cannot be applied now.
+    blocked: Option<String>,
+}
+
+fn tune(c: &Core) -> Tune {
+    let auto = crate::recommend::auto_tune(&c.hw, &c.d.facts);
+    let fixed = crate::gamepage::Fixed {
+        env: &c.d.plan.env,
+        args: &c.d.plan.args,
+    };
+    let overridden: Vec<String> = auto
+        .settings
+        .iter()
+        .filter(|(k, _)| GamePage::game_overridden(k, &fixed))
+        .map(|(k, _)| item_title(G(*k)))
+        .chain(
+            c.user
+                .extra_env
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("VICTORYX_FRAME_RATE"))
+                .then(|| Own::FrameRate.title().to_owned()),
+        )
+        .collect();
+    let game: Vec<_> = auto
+        .settings
+        .into_iter()
+        .filter(|(k, _)| setting(k).is_none() || c.game_page.game_visible(k))
+        .collect();
+    let invalid = !crate::settings::FRAME_RATES.contains(&auto.fps)
+        || game
+            .iter()
+            .any(|(k, v)| setting(k).and_then(|s| parse_value(s, v)).is_none() || !c.game_page.offered(k, v));
+    let conflicts = tune_conflicts(&c.game_page.pending, &game);
+    let blocked = if c.running() {
+        Some("Close the game first.".to_owned())
+    } else if c.copying() {
+        Some("Wait for the copy to finish.".to_owned())
+    } else if c.preparing() {
+        Some("Wait until preparing the game has finished.".to_owned())
+    } else if c.hw.gpu().is_none() {
+        Some("No supported graphics card was found.".to_owned())
+    } else if !overridden.is_empty() {
+        Some(format!("A launch override controls: {}. Remove it first.", overridden.join(", ")))
+    } else if invalid {
+        Some("The suggested settings are not available on this PC.".to_owned())
+    } else if !conflicts.is_empty() {
+        Some(format!("Save or revert your unsaved changes first: {}.", conflicts.join(", ")))
+    } else {
+        None
+    };
+    Tune {
+        game,
+        console: if auto.series_s { ConsoleChoice::SeriesS } else { ConsoleChoice::SeriesX },
+        fps: auto.fps,
+        reasons: auto.reasons,
+        blocked,
+    }
+}
+
+fn tune_view(c: &Core) -> Value {
+    let t = tune(c);
+    let console = |v| match v {
+        ConsoleChoice::Auto => "Auto",
+        ConsoleChoice::SeriesX => "Series X",
+        ConsoleChoice::SeriesS => "Series S",
+    };
+    let fps = |n: u32| if n == 0 { "Game menu (F10)".to_owned() } else { format!("{n} fps") };
+    let mut changes = Vec::new();
+    if c.user.console != t.console {
+        changes.push(json!({"key": "o:console", "title": Own::Console.title(), "instant": true,
+            "from": console(c.user.console), "to": console(t.console)}));
+    }
+    if c.user.frame_rate != t.fps {
+        changes.push(json!({"key": "o:frame_rate", "title": Own::FrameRate.title(), "instant": true,
+            "from": fps(c.user.frame_rate), "to": fps(t.fps)}));
+    }
+    for (k, v) in &t.game {
+        let Some(s) = setting(k) else { continue };
+        let now = c.game_page.value(k);
+        if parse_value(s, &now) == parse_value(s, v) {
+            continue;
+        }
+        let label = |v: &str| match parse_value(s, v) {
+            Some(None) => auto_label(s),
+            Some(Some(i)) => pretty_choice(s.choices[i].text),
+            None => v.to_owned(),
+        };
+        changes.push(json!({"key": format!("g:{k}"), "title": item_title(G(*k)), "instant": false,
+            "from": label(&now), "to": label(v)}));
+    }
+    let value = |key| t.game.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let lower_output = value("resolution")
+        .and_then(|v| v.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .zip(c.hw.monitor.as_ref())
+        .is_some_and(|((w, h), m)| w.max(h) < m.width.max(m.height) || w.min(h) < m.width.min(m.height));
+    json!({
+        "gpu": c.hw.gpu().map(|g| g.name.as_str()),
+        "blocked": t.blocked,
+        "changes": changes,
+        "reasons": t.reasons,
+        // With the upscaler off the title's own draws at two thirds.
+        "lower_scale": value("upscaler") == Some("off") || value("upscaler_mode").is_some_and(|v| v != "native"),
+        "lower_output": lower_output,
+    })
+}
+
+/// Checks again from the files on disk, then applies everything or nothing.
+pub(crate) fn apply_tune(c: &mut Core) -> Result<(), String> {
+    c.rederive();
+    let data = c.data_dir();
+    c.game_page.refresh(&data);
+    let t = tune(c);
+    if let Some(why) = t.blocked {
+        return Err(why);
+    }
+    let saved = crate::core::save_tune(&mut c.user, &data, t.console, t.fps, &t.game)
+        .map_err(|why| format!("Could not save tuned settings. {why}"))?;
+    c.game_page.settings = saved.settings;
+    for (key, _) in t.game {
+        c.game_page.pending.remove(key);
+    }
+    c.persist();
+    c.say("Saved the settings for this PC. Recorded pipelines can now be prepared in Warm-up.", "ok");
+    Ok(())
+}
+
 pub fn view(c: &mut Core) -> Value {
     let data = c.data_dir();
     c.game_page.refresh(&data);
     let rec_p = c.recommended_profile();
-    let rec = c.profile_values(rec_p);
+    let rec = crate::recommend::auto_tune(&c.hw, &c.d.facts);
     let differ = |c: &mut Core, p: Profile| {
         c.profile_values(p)
             .into_iter()
@@ -630,8 +824,11 @@ pub fn view(c: &mut Core) -> Value {
     json!({
         "dirty": c.game_page.dirty(),
         "running": c.running(),
+        "native_controls": native_controls_available(c),
+        "provider_ready": native_provider_ready(c),
+        "tune": tune_view(c),
         "profiles": {
-            "recommended": rec_p.name(),
+            "recommended": null,
             "matching": matching.map(Profile::name),
             "base": base.name(),
             "differ": if base == Profile::Quality { dq } else { dp },
@@ -790,9 +987,35 @@ pub fn set_setting(app: State<App>, h: AppHandle, key: String, value: String) ->
 #[tauri::command(async)]
 pub fn apply_profile(app: State<App>, h: AppHandle, name: String) -> Result<Value, String> {
     with(&app, &h, |c| {
+        if matches!(name.as_str(), "native-1440p" | "native-2160p") {
+            if c.running() {
+                return Err("Close the game before changing resolution.".into());
+            }
+            let data = c.data_dir();
+            c.game_page.refresh(&data);
+            // The title's own AA renders at two thirds. Require an explicit
+            // provider and preserve it, the frame cap and all unrelated edits.
+            if !native_controls_available(c) {
+                return Err("A launch override controls resolution, upscaling or frame generation.".into());
+            }
+            if !native_provider_ready(c) {
+                return Err("Choose an installed upscaler supported by your GPU first.".into());
+            }
+            let size = if name == "native-1440p" { "2560x1440" } else { "3840x2160" };
+            c.game_page.set_pending("resolution", size);
+            c.game_page.set_pending("upscaler_mode", "native");
+            c.game_page.set_pending("frame_generation", "off");
+            return Ok(view(c));
+        }
+        if name == "auto-tune" {
+            apply_tune(c)?;
+            return Ok(view(c));
+        }
         let p = Profile::parse(&name).ok_or("unknown profile")?;
+        if c.running() {
+            return Err("Close the game first.".into());
+        }
         c.apply_profile(p);
-        c.persist();
         Ok(view(c))
     })
 }
@@ -813,6 +1036,7 @@ pub fn reset_all_settings(app: State<App>, h: AppHandle) -> Value {
         c.game_page.reset_to_defaults();
         let d = UserSettings::default();
         crate::bundle::Choices::of(&d).apply(&mut c.user);
+        c.user.skip_first_tune = true;
         c.say("Every setting is back to its default. Press Save to write the game settings.", "ok");
         c.persist();
         view(c)
@@ -856,6 +1080,7 @@ pub fn import_settings(app: State<App>, h: AppHandle) -> Value {
             match crate::bundle::Bundle::read(&path) {
                 Ok(b) => {
                     b.launcher.apply(&mut c.user);
+                    c.user.skip_first_tune = true;
                     let data = c.data_dir();
                     let n = c.game_page.import(&data, &b.game_settings, &b.menu_style);
                     c.say(
@@ -897,6 +1122,37 @@ mod tests {
         for o in OWNS {
             assert!(keys.contains(&item_key(L(o))), "{o:?} in no category");
         }
+    }
+
+    #[test]
+    fn speaker_auto_is_distinct_from_mute_and_every_manual_level() {
+        let o = start_option("ds_speaker_volume").unwrap();
+        let auto = speaker_control(o, "auto");
+        assert_eq!(auto["type"], "select");
+        assert_eq!(auto["options"].as_array().unwrap().len(), 12);
+        assert_eq!(auto["options"][0], opt("auto", "Auto"));
+        assert_eq!(auto["options"][1], opt("0", "Mute"));
+        assert_eq!(auto["options"][6], opt("50", "50%"));
+        for &(value, _) in o.values {
+            let control = speaker_control(o, value);
+            assert_eq!(control["value"], value);
+            assert_eq!(control["options"], auto["options"]);
+        }
+        for invalid in ["55", "loud"] {
+            assert_eq!(speaker_control(o, invalid), auto);
+        }
+    }
+
+    #[test]
+    fn tuning_conflicts_only_with_a_different_unsaved_value_of_the_same_setting() {
+        let tuned = [("upscaler_mode", "balanced"), ("frame_generation", "off")];
+        let pending = |k, v: &str| std::collections::BTreeMap::from([(k, v.to_owned())]);
+        assert!(tune_conflicts(&pending("upscaler_mode", "Balanced"), &tuned).is_empty());
+        assert!(tune_conflicts(&pending("texture_detail", "full"), &tuned).is_empty());
+        assert_eq!(
+            tune_conflicts(&pending("upscaler_mode", "native"), &tuned),
+            [item_title(G("upscaler_mode"))]
+        );
     }
 
     #[test]

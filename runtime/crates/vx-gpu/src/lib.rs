@@ -31,6 +31,7 @@ mod amdgen;
 mod askwhy;
 mod cullfirst;
 mod texheap;
+mod twin_overwrite;
 mod barriers;
 /// Per-frame present times for the benchmark harness (`VICTORYX_BENCH`).
 pub mod bench_frames;
@@ -42,6 +43,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod moved_out;
 mod poolheap;
 mod ownedslab;
 mod copyheaps;
@@ -67,8 +69,12 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod finer_textures;
 mod mip_bias;
+mod mochi;
 pub mod rr;
+/// `VICTORYX_NATIVE_DENOISER`: the experimental native denoiser bridge (off by default).
+pub mod native_denoiser;
 pub mod xess;
 mod xefg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
@@ -93,6 +99,7 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+mod d3dbg;
 pub mod descriptor;
 mod detile_gpu;
 pub mod device;
@@ -112,6 +119,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+mod loading_rest;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -129,6 +137,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub use rt::ray_scene_unused;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

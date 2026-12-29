@@ -171,6 +171,10 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn connected_now() -> bool {
+    CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -904,7 +908,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1051,7 +1055,38 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{bluetooth_audio, hid_paths, pads_into, rumble, stop_rumble};
+
+/// One report in flight. The pad reader remains the only HID writer for
+/// this connection, even during disconnect and trigger release.
+#[cfg(windows)]
+pub(super) struct AudioPacket {
+    pub(super) bytes: [u8; 547],
+    pub(super) queued: std::time::Instant,
+    pub(super) done: std::sync::mpsc::SyncSender<bool>,
+}
+
+#[cfg(windows)]
+fn supports_audio(pad: Sony, bluetooth: bool, output: usize) -> bool {
+    pad == Sony::DualSense && bluetooth && output == 547
+}
+
+/// Whether the player is to be told now that this connection can carry
+/// audio: once, at its first report with a state.
+#[cfg(windows)]
+fn first_audio_state(waits: &mut bool, state: bool) -> bool {
+    state && std::mem::take(waits)
+}
+
+/// Keep adaptive triggers and lights writable without switching an active
+/// audio stream back to compatible rumble.
+#[cfg(windows)]
+fn preserve_audio(report: &mut [u8]) {
+    debug_assert_eq!(report[0], 0x31);
+    report[3] &= !0x03;
+    let crc = crc32(&[&[0xA2], &report[..74]]);
+    report[74..78].copy_from_slice(&crc.to_le_bytes());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1180,6 +1215,8 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use super::AudioPacket;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -1244,6 +1281,7 @@ mod host {
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
+        audio: Option<SyncSender<AudioPacket>>,
         /// Set by the reader once it leaves the read loop to send its final
         /// exit release report, so a retry cancel cannot abort that write.
         releasing: bool,
@@ -1251,6 +1289,10 @@ mod host {
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+
+    pub(in super::super) fn bluetooth_audio() -> Option<SyncSender<AudioPacket>> {
+        lock().iter().filter(|p| !p.releasing && p.state.is_some()).find_map(|p| p.audio.clone())
+    }
     /// Notified whenever a pad reader finishes releasing and leaves [`PADS`].
     static RELEASED: Condvar = Condvar::new();
 
@@ -1379,6 +1421,7 @@ mod host {
             state: None,
             touch_pulse: None,
             rumble: (0x8000, 0x4000),
+            audio: None,
             releasing,
         });
         CONNECTED_NOW.store(true, Ordering::Release);
@@ -1400,6 +1443,7 @@ mod host {
             state,
             touch_pulse,
             rumble: (0, 0),
+            audio: None,
             releasing: false,
         };
         let t0 = Instant::now();
@@ -1526,9 +1570,15 @@ mod host {
             .flatten()
     }
 
+    /// Whether the device took the whole report: part of one carries no
+    /// valid checksum, and must not count as an audio path that works.
+    pub(super) fn whole(put: u32, report: &[u8]) -> bool {
+        !report.is_empty() && usize::try_from(put) == Ok(report.len())
+    }
+
     /// Writes one output report, waiting at most [`WRITE_MS`] for it;
-    /// `false` when it did not go out (the reader then notices a pad that
-    /// went away on its own).
+    /// `false` when it did not go out whole (the reader then notices a pad
+    /// that went away on its own).
     fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1551,7 +1601,7 @@ mod host {
         }
         // SAFETY: the write started above.
         if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
+            return whole(put, report);
         }
         // SAFETY: cancel the write and wait for it to end, so nothing reads
         // the report once we return.
@@ -1622,6 +1672,12 @@ mod host {
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
+            let (audio, audio_rx) = if super::supports_audio(pad, bluetooth, reports.output) {
+                let (tx, rx) = mpsc::sync_channel(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             let id = {
                 let mut pads = lock();
                 if RELEASING.load(Ordering::Acquire) {
@@ -1634,6 +1690,7 @@ mod host {
                             id,
                             handle: raw,
                             path: path.clone(),
+                            audio,
                             mac,
                             state: None,
                             touch_pulse: None,
@@ -1669,7 +1726,7 @@ mod host {
             }
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
-                .spawn(move || read(raw as HANDLE, id, link, reports))
+                .spawn(move || read(raw as HANDLE, id, link, reports, audio_rx))
             {
                 on_pad_disconnected(id);
                 // SAFETY: just opened, and no reader has it.
@@ -1699,7 +1756,13 @@ mod host {
     /// reports it sends the pad the motor speeds the title asked for, when
     /// they changed: here rather than on the title's thread, which a write
     /// to a pad that went quiet would hold up.
-    fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
+    fn read(
+        handle: HANDLE,
+        id: u64,
+        link: Link,
+        mut reports: Reports,
+        audio: Option<Receiver<AudioPacket>>,
+    ) {
         let Link {
             pad: kind,
             dongle,
@@ -1736,6 +1799,9 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut last_audio = None::<Instant>;
+        // `bluetooth_audio` offers this pad only once it has a state.
+        let mut audio_waits = audio.is_some();
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1747,10 +1813,28 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
+            if let Some(rx) = &audio
+                && let Ok(packet) = rx.try_recv()
+            {
+                let ok = !wrote.is_null()
+                    && packet.queued.elapsed() < Duration::from_millis(60)
+                    && write(handle, wrote, &packet.bytes);
+                if ok {
+                    last_audio = Some(Instant::now());
+                }
+                let _ = packet.done.try_send(ok);
+            }
+            // Resume the title's current motor levels even if they did not
+            // change while audio was streaming.
+            let restore = last_audio.is_some_and(|t| t.elapsed() > Duration::from_millis(100));
+            if restore {
+                last_audio = None;
+            }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if (restore || (last_audio.is_none() && wanted != sent)
+                || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1758,7 +1842,7 @@ mod host {
                 sent = wanted;
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let mut report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1767,6 +1851,9 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
+                if last_audio.is_some() {
+                    super::preserve_audio(&mut report);
+                }
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
                     write_failed = true;
@@ -1891,6 +1978,10 @@ mod host {
                 && let Some(asked) = set(state, pulse_update)
             {
                 wanted = asked;
+                // The pads' lock is free again: the player asks for this pad under it.
+                if super::first_audio_state(&mut audio_waits, state.is_some()) {
+                    super::super::haptics::on_bluetooth_ready();
+                }
             }
         };
         if RELEASING.load(Ordering::Acquire) {
@@ -2155,6 +2246,43 @@ mod tests {
         assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
         assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
         assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_player_is_told_once_when_a_connection_can_carry_audio() {
+        let mut waits = true;
+        let told = [false, true, true, false, true].map(|state| first_audio_state(&mut waits, state));
+        assert_eq!(told, [false, true, false, false, false]);
+        // A pad without Bluetooth audio never does.
+        assert!(!first_audio_state(&mut false, true));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_short_write_is_no_sent_report() {
+        let report = [0u8; 547];
+        assert!(host::whole(547, &report));
+        for put in [0, 78, 142, 546, 548] {
+            assert!(!host::whole(put, &report), "{put} bytes");
+        }
+        assert!(!host::whole(0, &[]));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn bluetooth_audio_requires_a_full_dualsense_and_preserves_trigger_bytes() {
+        assert!(supports_audio(Sony::DualSense, true, 547));
+        assert!(!supports_audio(Sony::DualSense, false, 547));
+        assert!(!supports_audio(Sony::DualShock4, true, 547));
+        assert!(!supports_audio(Sony::DualSense, true, 78));
+        let mut out = release_report(Sony::DualSense, true, 547, true);
+        let original = out.clone();
+        preserve_audio(&mut out);
+        assert_eq!(out[3], original[3] & !3);
+        assert_eq!(out[4..74], original[4..74]);
+        assert_eq!(out[74..78], crc32(&[&[0xa2], &out[..74]]).to_le_bytes());
+        assert_eq!(out[78..], original[78..]);
     }
 
     #[test]

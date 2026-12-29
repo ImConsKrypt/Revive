@@ -17,8 +17,21 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::{Bindings, Shader, Translated};
 use crate::host::host;
+
+mod links;
+mod meshtrim;
+
+pub(super) fn mesh_trim_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| vx_core::switch::on_unless_off("VICTORYX_MESH_TRIM"));
+    *ON
+}
+
+/// Packed hits, link attempts, and results shared within this process.
+pub(super) fn link_counts() -> (u64, u64, u64) {
+    links::counts()
+}
 
 #[cfg(test)]
 #[path = "host/tests.rs"]
@@ -894,10 +907,10 @@ impl HostPipeline {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, lean)
+        Self::build(shaders, g, quad, lean, mesh_trim_enabled())
     }
 
-    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, lean: bool) -> Option<HostPipeline> {
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, lean: bool, trim: bool) -> Option<HostPipeline> {
         let _zone = vx_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -966,39 +979,36 @@ impl HostPipeline {
             .zip(&bound)
             .map(|(&(s, _, quad), b)| translation(s, quad, b.lists, b.lean))
             .collect::<Option<_>>()?;
-        let mut stage_dxils: Vec<std::borrow::Cow<'_, [u8]>> = picked
-            .iter()
-            .map(|t| std::borrow::Cow::Borrowed(&t.host.dxil[..]))
-            .collect();
+        // Keep shared link results alive through the host creation call.
+        let (linked_mesh, linked_pixel);
+        let mut stage_dxils: Vec<&[u8]> = picked.iter().map(|t| t.host.dxil.as_slice()).collect();
         if let Some(ms) = mesh.filter(|_| stage_dxils.len() == 2) {
             let original = picked[0];
-            let stage_lean = bound[0].lean || bound[0].lists;
             if !original.replaced && !ms.container.is_empty() {
+                let (ps, _, masked) = stages[1];
+                let pixel = picked[1];
+                let relink_pixel = !pixel.replaced && !ps.container.is_empty();
                 let linked = super::split::time(super::split::Step::Link, || {
-                    vx_shader::emit::link_mesh(&ms.container, &stage_dxils[0], &stage_dxils[1], stage_lean)
+                    links::mesh(ms, stage_dxils[0], stage_dxils[1], original.bindings, relink_pixel)
                 });
                 match linked {
                     Ok(None) => {}
-                    Ok(Some(mut linked)) => {
-                        let bytes = std::mem::take(&mut linked.dxil);
+                    Ok(Some(linked)) => {
                         if !same_binding_abi(&linked, &original.host) {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
-                        stage_dxils[0] = std::borrow::Cow::Owned(bytes);
-                        let (ps, _, masked) = stages[1];
-                        let pixel = picked[1];
-                        let ps_lean = bound[1].lean || bound[1].lists;
-                        if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = super::split::time(super::split::Step::Link, || {
-                                vx_shader::emit::link_pixel(&ps.container, masked, ps_lean)
+                        linked_mesh = linked;
+                        stage_dxils[0] = &linked_mesh.dxil;
+                        if relink_pixel {
+                            linked_pixel = super::split::time(super::split::Step::Link, || {
+                                links::pixel(ps, masked, pixel.bindings)
                             })
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
                                 .ok()?;
-                            let bytes = std::mem::take(&mut compact.dxil);
-                            if !same_binding_abi(&compact, &pixel.host) {
+                            if !same_binding_abi(&linked_pixel, &pixel.host) {
                                 return refuse("linked pixel binding ABI changed", shaders);
                             }
-                            stage_dxils[1] = std::borrow::Cow::Owned(bytes);
+                            stage_dxils[1] = &linked_pixel.dxil;
                         }
                     }
                     Err(error) => {
@@ -1046,7 +1056,7 @@ impl HostPipeline {
                     "host root signature: stages pass 64 DWORDs with promoted bindings, retrying without promotions (said once)"
                 );
             }
-            return Self::build(shaders, g, quad, true);
+            return Self::build(shaders, g, quad, true, trim);
         }
         if dwords > vx_shader::emit::ROOT_SIGNATURE_DWORDS {
             let direct = bound.iter().map(|s| s.plan.direct.len()).sum::<usize>();
@@ -1069,7 +1079,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, quad, "host root signature: retrying invalid layout without promotions");
-                return Self::build(shaders, g, quad, true);
+                return Self::build(shaders, g, quad, true, trim);
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, dwords, quad, lean, "host root signature: refused");
@@ -1087,7 +1097,25 @@ impl HostPipeline {
             root_blob_owned = v;
             &root_blob_owned
         };
-        let dxil = |i: usize| stage_dxils.get(i).map_or(&[][..], |b| &b[..]);
+        // Only a direct translated VS/MS -> PS edge. In particular a synthetic
+        // quad mask does not turn a depth-only draw into a candidate, and a
+        // rectangle GS can consume outputs the PS never sees. Use the actual
+        // post-link pair for both blob naming and the driver call.
+        let trimmed = if trim && stage_dxils.len() == 2 && quad_stage.is_none()
+            && picked.iter().all(|t| !t.replaced)
+            && (mesh.is_some() || g.is_some_and(|g| g.topology.0 != RECTANGLES))
+        {
+            super::split::time(super::split::Step::Link, || {
+                meshtrim::cached(stage_dxils[0], stage_dxils[1])
+            })
+        } else {
+            None
+        };
+        if let Some(pair) = &trimmed {
+            stage_dxils[0] = &pair[0];
+            stage_dxils[1] = &pair[1];
+        }
+        let dxil = |i: usize| stage_dxils.get(i).copied().unwrap_or_default();
         let code = |i: usize| {
             let bytes = dxil(i);
             if bytes.is_empty() {
@@ -1125,7 +1153,7 @@ impl HostPipeline {
                 Err(e) if retry_lean(can_reduce, &e) => {
                     host.log_messages();
                     tracing::warn!(error = %e, ?shaders, dwords, "host compute pipeline: retrying without promotions");
-                    return Self::build(shaders, g, quad, true);
+                    return Self::build(shaders, g, quad, true, trim);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1191,10 +1219,14 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
+                Err(e) if trimmed.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "retrying mesh pipeline with original linked signatures");
+                    return Self::build(shaders, Some(g), quad, lean, false);
+                }
                 Err(e) if retry_lean(can_reduce, &e) => {
                     host.log_messages();
                     tracing::warn!(error = %e, ?shaders, dwords, quad, "host mesh pipeline: retrying without promotions");
-                    return Self::build(shaders, Some(g), quad, true);
+                    return Self::build(shaders, Some(g), quad, true, trim);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
@@ -1322,10 +1354,14 @@ impl HostPipeline {
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
+            Fallback::Refused(e) if trimmed.is_some() => {
+                tracing::warn!(error = %e, ?shaders, "retrying graphics pipeline with original signatures");
+                return Self::build(shaders, Some(g), quad, lean, false);
+            }
             Fallback::Refused(e) if retry_lean(can_reduce, &e) => {
                 host.log_messages();
                 tracing::warn!(error = %e, ?shaders, dwords, quad, "host graphics pipeline: retrying without promotions");
-                return Self::build(shaders, Some(g), quad, true);
+                return Self::build(shaders, Some(g), quad, true, trim);
             }
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1641,14 +1677,11 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
 /// A stage's translation: its unpromoted fallback, its quad mask variant,
 /// the one that reads every table constant view through the lists, or its own.
 fn translation(s: &Shader, quad: bool, lists: bool, lean: bool) -> Option<&Translated> {
-    if lean {
-        s.unpromoted_translated(quad)
-    } else if quad {
-        s.quad_translated()
-    } else if lists {
-        s.lists_translated()
-    } else {
-        s.translated()
+    match Bindings::for_stage(quad, lists, lean) {
+        Bindings::Lean => s.unpromoted_translated(quad),
+        Bindings::Lists => s.lists_translated(),
+        Bindings::Normal if quad => s.quad_translated(),
+        Bindings::Normal => s.translated(),
     }
 }
 
@@ -2245,6 +2278,7 @@ mod cache_tests {
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
+                overwrite: OnceLock::new(),
             })
         };
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
@@ -2541,6 +2575,7 @@ mod direct_tests {
         host.root_srvs = vec![SLOT_TABLES, SLOT_DIRECT_BASE];
         host.direct_constants = vec![d];
         let t = Translated {
+            bindings: Bindings::Normal,
             host,
             used: vec![
                 used(1, 0, ResourceType::Srv),
@@ -2570,9 +2605,10 @@ mod direct_tests {
 
     #[test]
     fn stages_past_64_dwords_read_their_constant_views_through_the_lists() {
-        let translated = |host| {
+        let translated = |host, bindings| {
             let cell = std::sync::OnceLock::new();
             let _ = cell.set(Some(Translated {
+                bindings,
                 host,
                 used: Vec::new(),
                 stores: false,
@@ -2591,9 +2627,10 @@ mod direct_tests {
                 full_hash: [0; 32],
                 cull: false,
                 container: Arc::from([]),
-                translated: translated(host),
+                translated: translated(host, Bindings::Normal),
                 quad: std::sync::OnceLock::new(),
-                lists: translated(lists),
+                lists: translated(lists, Bindings::Lists),
+                overwrite: std::sync::OnceLock::new(),
             })
         };
         let user_data = |dwords: u32| {
@@ -2625,6 +2662,16 @@ mod direct_tests {
         assert_eq!(root_dwords(&params), 40 + 1);
         assert_eq!(bound.iter().map(|s| s.lists).collect::<Vec<_>>(), [false, true]);
         assert!(bound[1].plan.direct.is_empty() && bound[1].translated().host.root_srvs == [SLOT_TABLES]);
+
+        // An unpromoted retry can still exceed the limit due to direct constants.
+        let (params, _ranges, bound) = bindings(
+            &[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)],
+            false,
+            true,
+        )
+        .expect("list fallback on a lean retry");
+        assert_eq!(root_dwords(&params), 41);
+        assert_eq!(bound[1].translated().bindings, Bindings::Lists);
 
         let vs = shader("vertex", user_data(32), vx_shader::emit::host::stub_ps());
         let (params, _ranges, bound) = bindings(

@@ -947,7 +947,7 @@ static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 /// addresses an earlier one had is another placement, with other pages
 /// under them.
 pub(crate) fn pool_placements() -> u64 {
-    POOL_PLACEMENTS.load(Relaxed)
+    POOL_PLACEMENTS.load(Acquire)
 }
 
 /// The alias pool's reservation that holds `address`.
@@ -1176,15 +1176,19 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
 /// a part of a reservation the title placed itself), cut out of the pool's
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
-fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
-    if title_placed && (kind, flags, protect) != POOL {
-        return;
+/// Returns `true` when this reservation is a replacement alias pool (a `POOL`
+/// reservation after at least one earlier alias pool), signalling
+/// [`crate::host::replaced_pools_go_first`] to tear down retiring pool heaps
+/// before the next pool is allocated.
+fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) -> bool {
+    let pool = (kind, flags, protect) == POOL;
+    if title_placed && !pool {
+        return false;
     }
     let mut owned = OWNED.write();
     let end = base.saturating_add(len);
     let mut changed = false;
-    if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
+    if pool {
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             // One pool at a time: the title releases the whole pool before
@@ -1232,6 +1236,14 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
     }
+    // Published after `OWNED`: any reader observing the incremented placement
+    // count is guaranteed to observe the updated alias-pool ranges too.
+    let before = if pool || changed {
+        POOL_PLACEMENTS.fetch_add(1, Release)
+    } else {
+        0
+    };
+    pool && before != 0
 }
 
 /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
@@ -1296,25 +1308,30 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         return;
     }
     RESERVED.fetch_add(1, Relaxed);
-    own(base, len, kind, flags, protect, title_placed);
+    let pool_again = own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
-    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        (r.kind, r.flags, r.protect) = (kind, flags, protect);
-    } else {
-        regions.push(Region {
-            base,
-            len,
-            kind,
-            flags,
-            protect,
-            counts: [const { AtomicU64::new(0) }; COUNTS],
-        });
+    {
+        let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+            (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        } else {
+            regions.push(Region {
+                base,
+                len,
+                kind,
+                flags,
+                protect,
+                counts: [const { AtomicU64::new(0) }; COUNTS],
+            });
+        }
+        publish_exec_read(&EXEC_READ_FAST, &regions);
+        publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
     }
-    publish_exec_read(&EXEC_READ_FAST, &regions);
-    publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    if pool_again {
+        crate::host::replaced_pools_go_first();
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1897,11 +1914,12 @@ mod tests {
         let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
         let (kind, flags, protect) = POOL;
         let before = pool_placements();
-        own(base, len, kind, flags, protect, false);
+        let _ = own(base, len, kind, flags, protect, false);
         let first = pool_placements();
-        own(base, len, kind, flags, protect, false);
+        let again = own(base, len, kind, flags, protect, false);
         let second = pool_placements();
         assert!(before < first && first < second, "{before} {first} {second}");
+        assert!(again, "second pool reservation must signal pool replacement");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
     }
 

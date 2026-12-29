@@ -32,7 +32,7 @@ use vx_game::hooks::SettingsManager;
 use vx_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PAUSE_ENTRY, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
 #[cfg(test)]
@@ -167,7 +167,10 @@ pub(super) fn menu_open() -> bool {
 }
 
 pub(super) fn set_menu_open(open: bool) {
-    MENU_OPEN.store(open, Ordering::Relaxed);
+    if MENU_OPEN.swap(open, Ordering::Relaxed) != open {
+        #[cfg(windows)]
+        crate::modules::gameinput::mouse::menu_cursor_changed();
+    }
 }
 
 #[cfg(test)]
@@ -342,7 +345,7 @@ fn ours(target: Target, value: Option<f64>) {
             vx_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => vx_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => vx_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => vx_gpu::dlss::ask_scale(value.unwrap_or(2.0 / 3.0)),
         Target::Sharpening => vx_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => vx_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => vx_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -596,6 +599,10 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    // Apply the saved speaker setting before the first pad connects. Auto
+    // leaves connection defaults and the launcher's optional BT level intact.
+    let speaker = menu_value(&path, "ds_speaker_volume");
+    crate::modules::gameinput::set_dualsense_speaker_volume(speaker.as_deref().and_then(extra::speaker_choice));
     // ReVIve: the performance panel painted in the settings menu's look.
     vx_gpu::overlay::set_corner_skin(look::paint_panel);
     let text = match read_text(&path) {

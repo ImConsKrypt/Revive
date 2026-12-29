@@ -126,6 +126,44 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+/// The shadows of wires in the sun's maps (`MSNC_VS_Cable_Cascade`, `7eefb872d56bb1d8`),
+/// turned to the sun and at least a point wide on near cascades (< 50 m): see the file.
+/// Ported from Xiaohu `3.10.1` (`fce8959`, GPL-3.0-or-later).
+const WIRE_SHADOWS: &[Code] = include!("by_hash/wire_shadows.rs");
+
+/// Whether [`WIRE_SHADOWS`] is applied: on by default unless `VICTORYX_WIRE_SHADOWS`
+/// is an off word (`0`, `off`, `false`, `no`, or empty). No other program depends on it.
+fn wire_shadows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("VICTORYX_WIRE_SHADOWS"))
+}
+
+fn on_unless_off(name: &str) -> bool {
+    on_unless_off_value(std::env::var_os(name).as_deref())
+}
+
+fn on_unless_off_value(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn wire_shadow_rules(
+    len: usize,
+    fnv: u64,
+    enabled: impl Fn() -> bool,
+) -> impl Iterator<Item = &'static Code> {
+    WIRE_SHADOWS.iter().filter(move |r| {
+        r.len == len
+            && r.fnv == fnv
+            && enabled()
+            && (r.every_host || super::host_uses_wave32())
+    })
+}
+
 /// Shared memory required by replacement code on every host, keyed by the same
 /// `(length, FNV-1a)` as [`CODE`]. The last field is the allocation in bytes.
 /// Ported from `skuza-oss/vodka` / `LarpCity #5225` (GPL-3.0-or-later).
@@ -147,14 +185,17 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] for a program's GFX10 code as
-/// stored, on this host, in table order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`], and [`WIRE_SHADOWS`] for a
+/// program's GFX10 code as stored, on this host, in table order: a program may have several,
+/// each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_for(code.len(), code_key(code))
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(len, fnv, sun_tile_pack).chain(water_tap_rules(len, fnv, water_taps_enabled))
+    code_rules_with(len, fnv, sun_tile_pack)
+        .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(wire_shadow_rules(len, fnv, wire_shadows))
 }
 
 fn code_rules_with(
@@ -472,6 +513,31 @@ const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 struct EnvProfiles {
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
+}
+
+impl EnvProfiles {
+    fn digest(&self) -> [u8; 32] {
+        let mut f = Feed(blake3::Hasher::new());
+        // An explicit Auto can override a built-in pin, even as a wildcard.
+        f.bool(self.wildcard.is_some());
+        if let Some(profile) = self.wildcard {
+            f.u64(profile.tag());
+        }
+        let mut entries: Vec<_> = self.map.iter().map(|(&h, &p)| (h, p.tag())).collect();
+        entries.sort_unstable();
+        f.list(&entries, |f, &(h, tag)| {
+            f.u64(h);
+            f.u64(tag);
+        });
+        *f.0.finalize().as_bytes()
+    }
+}
+
+/// All parsed overrides for whole-pipeline manifests. Use the translator's
+/// snapshot so an `@file` edit is seen without reading the file a second time.
+/// Individual translations already include their profile in `static_rules_for`.
+pub fn profile_overrides_digest() -> [u8; 32] {
+    env_profiles().digest()
 }
 
 fn parse_profile_spec(spec: &str) -> EnvProfiles {
@@ -833,10 +899,10 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
     any
 }
 
-/// Digest of the [`CODE`], [`SUN_TILE_PACK`], and [`WATER_TAPS`] rules matching a program's
-/// GFX10 code `(len, fnv)` on this host; [`NO_RULES`] when none applies. Runs in nanoseconds
-/// without decompressing the container, allowing the shader cache to validate `CODE` rules on
-/// hit against cached `(len, fnv)` metadata.
+/// Digest of the [`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`], and [`WIRE_SHADOWS`] rules
+/// matching a program's GFX10 code `(len, fnv)` on this host; [`NO_RULES`] when none applies.
+/// Runs in nanoseconds without decompressing the container, allowing the shader cache to
+/// validate `CODE` rules on hit against cached `(len, fnv)` metadata.
 pub fn code_rules_digest(len: usize, fnv: u64) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     if feed_code(&mut f, len, fnv) {
@@ -964,8 +1030,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let mut f = Feed(blake3::Hasher::new());
-    // [`CODE`] / [`SUN_TILE_PACK`] / [`WATER_TAPS`], by the code of the program `translate`
-    // builds from (`NativeProgram::patched_code`), on this host.
+    // [`CODE`] / [`SUN_TILE_PACK`] / [`WATER_TAPS`] / [`WIRE_SHADOWS`], by the code of the
+    // program `translate` builds from (`NativeProgram::patched_code`), on this host.
     let mut any = super::translated_program(&c)
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     any |= feed_static_rules(&c, &mut f);
@@ -1134,6 +1200,20 @@ mod tests {
     }
 
     #[test]
+    fn profile_digest_tracks_effective_overrides() {
+        let digest = |text| parse_profile_spec(text).digest();
+        assert_eq!(
+            digest("a=agg, b=std, a=nohoistwide"),
+            digest("0xB=standard\nA=nohoistwide # same overrides")
+        );
+        assert_ne!(digest("a=std"), digest("a=agg"));
+        assert_ne!(digest("a=std"), digest("b=std"));
+        assert_ne!(digest(""), digest("*=auto"));
+        assert_ne!(digest(""), digest("a=auto"));
+        assert_ne!(digest("*=standard"), digest("*=standard,a=auto"));
+    }
+
+    #[test]
     fn parses_profile_specs() {
         let spec = "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
         let parsed = parse_profile_spec(spec);
@@ -1199,5 +1279,132 @@ mod tests {
         assert!(CODE.iter().filter(|r| r.len == 2112 && r.fnv == 0x377a_8d97_4fb8_631f).count() == 2);
         assert!(crate::SWITCHES.contains(&"VICTORYX_SUN_TILE_PACK"));
         assert!(crate::SWITCHES.contains(&"VICTORYX_WATER_TAPS"));
+    }
+
+    /// `VICTORYX_WIRE_SHADOWS` (default on) adds one rule to `MSNC_VS_Cable_Cascade`
+    /// (`7eefb872d56bb1d8`) and nothing to any other program. What it leaves for the code
+    /// after `0x4e8`: the cascade VP matrix in `s[4:19]`, and the moved position in `v3`,
+    /// `v2` and `v1`, with `0x4c4..0x4e8` padded with `s_nop`.
+    #[test]
+    fn wire_shadows_turns_cable_ribbon_to_sun_and_matches_only_its_program() {
+        use std::ffi::OsStr;
+
+        // Default-on switch parsing matches `vx_core::switch::on_unless_off`.
+        assert!(on_unless_off_value(None));
+        for off in ["", " ", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO"] {
+            assert!(!on_unless_off_value(Some(OsStr::new(off))), "{off:?} should disable");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES", "2"] {
+            assert!(on_unless_off_value(Some(OsStr::new(on))), "{on:?} should enable");
+        }
+        assert!(
+            crate::SWITCHES.contains(&"VICTORYX_WIRE_SHADOWS"),
+            "VICTORYX_WIRE_SHADOWS must be in SWITCHES so cache keys stay isolated"
+        );
+
+        let [rule] = WIRE_SHADOWS else {
+            panic!("WIRE_SHADOWS must contain the single MSNC_VS_Cable_Cascade stretch");
+        };
+        assert_eq!(rule.len, 1856);
+        assert_eq!(rule.fnv, 0xb123_78ff_e9f0_4728);
+        assert_eq!((rule.from, rule.to), (0x418, 0x4e8));
+        assert!(rule.every_host && rule.to <= rule.len);
+        assert_eq!(rule.words.len(), 43);
+        assert!(rule.words.len() * 4 <= rule.to - rule.from);
+
+        // Every patched instruction decodes cleanly in Wave64 (and Wave32).
+        let code_bytes: Vec<u8> = rule
+            .words
+            .iter()
+            .chain(&[0xBF81_0000])
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let text: Vec<String> = crate::gfx10::decode(&code_bytes)
+            .unwrap()
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        assert_eq!(text.len(), 31, "{text:#?}");
+        assert!(
+            text[0].starts_with("s_buffer_load_dwordx16 s[4:19], s[4:7]"),
+            "{}",
+            text[0]
+        );
+        // Key constants: 2 cm radius cap, 1e-20 cross-length guard, 1.01/640 half-texel,
+        // 0.1 m (~50 m cascade) cutoff, 1.2x natural width floor.
+        for lit in [
+            0x3CA3_D70Au32,
+            0x1E3C_E508,
+            0x3ACE_D917,
+            0.1f32.to_bits(),
+            1.2f32.to_bits(),
+        ] {
+            assert!(rule.words.contains(&lit), "missing literal {lit:#010x}");
+        }
+        assert!((f32::from_bits(0x3ACE_D917) * 640.0 - 1.01).abs() < 1e-3);
+        assert_eq!(
+            text[27..],
+            [
+                "v_fmac_f32 v3, v6, v4",
+                "v_fmac_f32 v2, v7, v4",
+                "v_fmac_f32 v1, v8, v4",
+                "s_endpgm",
+            ]
+        );
+
+        // Applying the rule patches only 0x418..0x4e8 (words + S_NOP tail) and leaves
+        // every surrounding byte untouched.
+        let orig = vec![0xA5u8; rule.len];
+        let mut patched = orig.clone();
+        apply_code_rules(&mut patched, wire_shadow_rules(rule.len, rule.fnv, || false));
+        assert_eq!(patched, orig);
+        apply_code_rules(&mut patched, wire_shadow_rules(rule.len, rule.fnv, || true));
+        assert_eq!(&patched[..rule.from], &orig[..rule.from]);
+        assert_eq!(&patched[rule.to..], &orig[rule.to..]);
+        let words_end = rule.from + rule.words.len() * 4;
+        for (i, &w) in rule.words.iter().enumerate() {
+            let at = rule.from + i * 4;
+            assert_eq!(&patched[at..at + 4], &w.to_le_bytes());
+        }
+        for at in (words_end..rule.to).step_by(4) {
+            assert_eq!(&patched[at..at + 4], &S_NOP.to_le_bytes());
+        }
+
+        // Exact (len, fnv) matching and digest isolation: no other rule or length-1856
+        // candidate can ever match.
+        for (on, count) in [(true, 1), (false, 0)] {
+            assert_eq!(wire_shadow_rules(rule.len, rule.fnv, || on).count(), count);
+            assert_eq!(wire_shadow_rules(rule.len, rule.fnv ^ 1, || on).count(), 0);
+            assert_eq!(wire_shadow_rules(rule.len + 4, rule.fnv, || on).count(), 0);
+            assert_eq!(wire_shadow_rules(rule.len - 4, rule.fnv, || on).count(), 0);
+        }
+        let others = CODE
+            .iter()
+            .chain(SUN_TILE_PACK)
+            .chain(WATER_TAPS)
+            .map(|r| (r.len, r.fnv))
+            .chain(LDS_BYTES.iter().map(|&(l, f, _)| (l, f)));
+        let synthetic = (0..20_000u32).map(|i| (rule.len, code_key(&i.to_le_bytes())));
+        for (len, fnv) in others.chain(synthetic) {
+            assert_eq!(
+                wire_shadow_rules(len, fnv, || true).count(),
+                0,
+                "unexpected match: {len} {fnv:#x}"
+            );
+        }
+
+        let mut f_on = Feed(blake3::Hasher::new());
+        assert!(feed_replacements(
+            &mut f_on,
+            wire_shadow_rules(rule.len, rule.fnv, || true)
+        ));
+        let mut f_off = Feed(blake3::Hasher::new());
+        assert!(!feed_replacements(
+            &mut f_off,
+            wire_shadow_rules(rule.len, rule.fnv, || false)
+        ));
+        if std::env::var_os("VICTORYX_WIRE_SHADOWS").is_none() {
+            assert_ne!(code_rules_digest(rule.len, rule.fnv), NO_RULES);
+        }
     }
 }

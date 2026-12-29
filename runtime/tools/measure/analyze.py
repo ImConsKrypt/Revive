@@ -49,16 +49,29 @@ CRASH_MARKERS = (
     "title main thread panicked",
     "panicked",
 )
-DEVICE_REMOVED_MARKERS = (
-    "device removed",
-    "dxgi_error_device_removed",
-    "0x887a0005",
-    "0x887a0006",
-    "-2005270523",
-    "-2005270524",
+
+
+def _windows_codes(*codes: int) -> frozenset[int]:
+    """Keep both numeric forms of Windows failures so reports retain the original value."""
+    return frozenset(value for code in codes for value in (code, code - (1 << 32)))
+
+
+CRASH_EXIT_CODES = _windows_codes(0xC0000409, 0xC0000005, 0x80000003, 0xC0000374)
+# 0x887A0004 means unsupported and can appear when fetching DRED breadcrumbs.
+DEVICE_REMOVED_EXIT_CODES = _windows_codes(0x887A0005, 0x887A0006, 0x887A0007, 0x887A0020)
+_EXIT_NUMBER = r"(?:-?[0-9]{1,10}|0x[0-9a-f]{8})"
+_EXIT_LINE = re.compile(
+    r"^[ \t]*(?:(?:\S+[ \t]+)?(?:info|error)[ \t]+)?"
+    rf"(?:title exited with(?: code)?[ \t]+({_EXIT_NUMBER})|exit code: some\(({_EXIT_NUMBER})\))[ \t]*\r?$",
+    re.MULTILINE,
 )
-CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+_GPU_FAILURE = re.compile(
+    r"^(?:(?:\S+[ \t]+)?error[ \t]+)?(?:vx_gpu::host:|(?:revive|victoryx?): host gpu failure:)[ \t]*"
+)
+_DEVICE_REASON = re.compile(
+    r"\b(?:dxgi_error_(?:device_(?:removed|hung|reset)|driver_internal_error)|0x887a00(?:05|06|07|20))\b"
+)
+_CONTINUED_REASON = re.compile(r"^[^:;\r\n]*\((0x887a00(?:04|05|06|07|20))\)\s*(?:;|$)")
 STALE_SECONDS = 24 * 60 * 60
 
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
@@ -338,15 +351,63 @@ def parse_csv_text(text: str):
     return None, intervals, times
 
 
+def _exit_code(value) -> int | None:
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if not re.fullmatch(_EXIT_NUMBER, value):
+            return None
+        value = int(value, 16 if value.startswith("0x") else 10)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    # bool is an int subclass, but a JSON boolean is never an exit code.
+    return value if type(value) is int and -(1 << 31) <= value < (1 << 32) else None
+
+
+def _device_markers(text: str) -> list[str]:
+    # Only use a failure record or its driver field. Paths, debug messages
+    # and later diagnostics in the same line can contain unrelated HRESULTs.
+    fallback = []
+    lines = text.splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if prefix := _GPU_FAILURE.match(line):
+            line = line[prefix.end():]
+        line = line.partition("debug layer:")[0]
+        removed = line.startswith("host gpu device removed")
+        before, sep, reason = line.rpartition("device removed:")
+        if sep and (before in ("", "host gpu ") or ((prefix or removed) and before.rstrip().endswith(";"))):
+            field, closed, _ = reason.partition(";")
+            # Localized driver messages can wrap once, before the HRESULT.
+            if not closed and "0x" not in field and i + 1 < len(lines):
+                following = lines[i + 1].strip()[:4096]
+                if not _LEVEL_RE.match(following) and (match := _CONTINUED_REASON.match(following)):
+                    field += " " + match[1]
+            if match := _DEVICE_REASON.search(field):
+                return [match[0]]
+            if "0x887a0004" in field:
+                continue
+            if prefix:
+                fallback = ["device removed"]
+        if removed:
+            fallback = ["host gpu device removed"]
+        if match := _DEVICE_REASON.fullmatch(line):
+            return [match[0]]
+    return fallback
+
+
 def parse_log_text(text: str) -> dict:
     lower = text.lower()
     recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
-    device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
+    device = _device_markers(lower)
     exit_code = None
-    match = re.search(r"title exited with(?: code)?\s+(-?\d+)", lower)
-    if match:
-        exit_code = int(match.group(1))
+    for match in _EXIT_LINE.finditer(lower):
+        parsed = _exit_code(match[1] or match[2])
+        if parsed is None:
+            continue
+        # A quiet launch may emit only the launcher's validated exit record.
+        recognized = True
+        exit_code = parsed
         if exit_code in CRASH_EXIT_CODES:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
@@ -457,7 +518,7 @@ def decide(
         evidence.append("the log predates the PresentMon capture by more than a day and is considered stale")
         return "inconclusive", flags, evidence
 
-    title_exit = _finite_int(summary.get("title_exit_code"))
+    title_exit = _exit_code(summary.get("title_exit_code"))
     if title_exit in DEVICE_REMOVED_EXIT_CODES:
         flags.append("device_removed")
         evidence.append(f"the title exited with the device-removal code {title_exit}")
@@ -571,8 +632,9 @@ def build_report(
     csv_seconds: float | None = None,
 ) -> dict:
     tag = summary.get("tag") if isinstance(summary.get("tag"), str) else summary_path.name.replace(".summary.json", "")
-    vx_value = summary.get("victory")
-    vx_path = Path(vx_value) if isinstance(vx_value, str) and vx_value else None
+    names = (summary.get("ReVIve"), summary.get("victory"))
+    vx_value = next((name.strip() for name in names if isinstance(name, str) and name.strip()), None)
+    vx_path = Path(vx_value) if vx_value else None
     env_value = summary.get("env")
     env: dict = {}
     if isinstance(env_value, dict):
@@ -598,7 +660,7 @@ def build_report(
     seconds, _ = _effective_seconds(summary, csv_seconds)
 
     title_exit_code = log_signals.get("title_exit_code")
-    summary_exit = _finite_int(summary.get("title_exit_code"))
+    summary_exit = _exit_code(summary.get("title_exit_code"))
     if summary_exit in CRASH_EXIT_CODES or summary_exit in DEVICE_REMOVED_EXIT_CODES:
         title_exit_code = summary_exit
     elif title_exit_code is None:

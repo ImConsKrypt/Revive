@@ -57,8 +57,8 @@ export function mount(el, api) {
   const steps = () => {
     const s = [
       { done: v.game_found, title: 'Find your game', text: 'Point ReVIve at your own copy of the game (Play, step 1).', go: 'play' },
-      { done: v.detected, title: 'Set up for this PC', text: 'Press Detect settings: settings for this PC, with reasons.', go: 'play' },
-      { done: v.played, title: 'Play', text: 'Press PLAY (or F5). The first start builds its pipelines once: 5-15 minutes.', go: 'warmup' },
+      { done: v.detected, title: 'Set up for this PC', text: 'Select Detect and save, or review the suggestions in Quick setup.', go: 'play' },
+      { done: v.played, title: 'Play', text: 'Press PLAY (or F5). Warm-up prepares recorded pipelines before later runs.', go: 'warmup' },
     ];
     const next = s.findIndex((x) => !x.done);
     const rows = s.map((x, i) => `<div class="hp-step${x.done ? ' done' : ''}${i === next ? ' next' : ''}" data-key="hstep-${i}">

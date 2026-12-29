@@ -22,7 +22,8 @@ pub(crate) enum Step {
     Read,
     /// The driver's creation call.
     Driver,
-    /// The driver's blob of it, asked for after a compile.
+    /// The driver's blob of it, asked for after a compile: nothing where the
+    /// pipeline was published before that (`super::blobs::Unkept`).
     Blob,
 }
 

@@ -26,11 +26,16 @@ extern "system" fn create_device(
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    // The steps below wait for other threads (the input's, the recording's,
+    // the log's reader): the process ends with the same code when they have
+    // not come to their end in time (`VICTORYX_CRASH_EXIT_S`).
+    let _ = vx_loader::crash_exit::arm(DXGI_ERROR_DEVICE_REMOVED);
     super::gameinput::shutdown();
     vx_loader::log_crash(&format!("ReVIve: host GPU failure: {what}"));
+    vx_gpu::framerec::save_failure_tail();
     // The message reaches the launcher's run log before the process ends.
     vx_core::stdio::finish();
-    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
     unreachable!("the process has ended")

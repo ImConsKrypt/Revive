@@ -524,6 +524,78 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
 
+/// What a compile leaves for later runs is done after the pipeline is
+/// published, in order and once; at once where nothing publishes it.
+#[test]
+fn a_blob_is_kept_only_once_its_pipeline_is_published() {
+    let done = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let note = |what: &'static str| {
+        let done = done.clone();
+        move || done.borrow_mut().push(what)
+    };
+    once_published(note("nobody publishes"));
+    assert_eq!(done.take(), ["nobody publishes"]);
+
+    let unkept = Unkept::begin();
+    once_published(note("first"));
+    once_published(note("second"));
+    note("published")();
+    drop(unkept);
+    assert_eq!(done.take(), ["published", "first", "second"]);
+
+    // One that may be released has its blob kept before that.
+    let unkept = Unkept::begin();
+    once_published(note("blob"));
+    unkept.keep();
+    note("released")();
+    once_published(note("made again"));
+    drop(unkept);
+    assert_eq!(done.take(), ["blob", "released", "made again"]);
+
+    once_published(note("at once again"));
+    assert_eq!(done.take(), ["at once again"]);
+}
+
+#[test]
+fn a_making_that_unwinds_keeps_what_it_had_compiled() {
+    let done = std::rc::Rc::new(RefCell::new(0));
+    let kept = done.clone();
+    let making = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _unkept = Unkept::begin();
+        once_published(move || *kept.borrow_mut() += 1);
+        std::panic::resume_unwind(Box::new(()));
+    }));
+    assert!(making.is_err());
+    assert_eq!(*done.borrow(), 1);
+    assert!(UNKEPT.with_borrow(Option::is_none), "nothing is put off any more");
+}
+
+/// The same through a store: absent while a draw could have the pipeline
+/// already, there right after.
+#[test]
+fn a_store_has_a_put_off_blob_after_the_pipeline_is_published() {
+    let scratch = Scratch::new();
+    let store: &'static Store = Box::leak(Box::new(disk(&scratch.0, A)));
+    let unkept = Unkept::begin();
+    let made = pipeline_with(Some(store), PSO, "graphics", |_| Ok(BLOB_A), |store, blob: &&[u8], replace| {
+        let blob: Arc<[u8]> = Arc::from(*blob);
+        once_published(move || keep(store, PSO, blob, replace));
+    });
+    assert_eq!(made.unwrap(), BLOB_A);
+    assert!(!store.on_disk(PSO), "returned before its blob is kept");
+    drop(unkept);
+    assert!(store.on_disk(PSO));
+    await_persistence(store, BLOB_A);
+}
+
+#[test]
+fn a_pipelines_code_is_known_from_its_name() {
+    name("graphics", b"root", &[&[0; 300], &[0; 200]], "state");
+    assert_eq!(CODE_BYTES.get(), 500);
+    name("compute", b"root", &[&[0; 40]], "");
+    assert_eq!(CODE_BYTES.get(), 40);
+}
+
 fn synthetic_pipeline_blob(len: usize) -> Vec<u8> {
     // Mimics compiled shader/PSO binary structure: structured tables, zero
     // padding, repeated instruction patterns, and moderate-entropy constants.

@@ -101,6 +101,16 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("VICTORYX_DS_HAPTICS"),
     },
     Start {
+        key: "ds_speaker_volume",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"), ("0", "menu.choice.mute"), ("10", "10%"), ("20", "20%"),
+            ("30", "30%"), ("40", "40%"), ("50", "50%"), ("60", "60%"),
+            ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"),
+        ],
+        first: None,
+    },
+    Start {
         key: "haptics_gain",
         store: Store::Menu,
         values: &[
@@ -499,6 +509,21 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+pub(super) fn speaker_row() -> usize {
+    start("ds_speaker_volume").expect("controller speaker row")
+}
+
+pub(super) fn speaker_choice(value: &str) -> Option<u8> {
+    let row = &STARTS[speaker_row()];
+    row.values[value_index(row, value)?].0.parse().ok()
+}
+
+/// First adjustment from Auto starts at the active level. Never wrap from mute to full volume.
+pub(super) fn speaker_step(at: usize, down: bool, volume: u8) -> usize {
+    let current = if at == 0 { 1 + usize::from(volume.min(100) + 5) / 10 } else { at };
+    if down { current.saturating_sub(1).max(1) } else { (current + 1).min(STARTS[speaker_row()].values.len() - 1) }
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -552,6 +577,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
         );
+        return;
+    }
+    if o.key == "ds_speaker_volume" {
+        crate::modules::gameinput::set_dualsense_speaker_volume(speaker_choice(value));
         return;
     }
     if o.key == "haptics_gain" {
@@ -685,10 +714,7 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    // The new run writes to whoever reads ours, not to our output relay,
-    // which ends with this process.
-    vx_core::stdio::give_originals(&mut cmd);
-    match cmd.spawn() {
+    match crate::modules::lifecycle::spawn_replacement(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
@@ -932,6 +958,22 @@ mod tests {
         assert_eq!(value_index(theme, " VictoryX "), Some(revive));
         assert_eq!(value_index(theme, "graphite"), theme.values.iter().position(|v| v.0 == "graphite"));
         assert_eq!(value_index(theme, "neon"), None);
+    }
+
+    #[test]
+    fn speaker_control_distinguishes_auto_mute_and_volume_boundaries() {
+        let row = &STARTS[speaker_row()];
+        assert_eq!(speaker_choice("auto"), None);
+        assert_eq!(speaker_choice("0"), Some(0));
+        assert_eq!(speaker_choice("100"), Some(100));
+        assert_eq!(speaker_choice("101"), None);
+        assert_eq!(row.values[speaker_step(0, true, 80)].0, "70");
+        assert_eq!(row.values[speaker_step(0, false, 80)].0, "90");
+        // From Auto over USB, which plays at full volume: never quieter on Right.
+        assert_eq!(row.values[speaker_step(0, false, 100)].0, "100");
+        assert_eq!(row.values[speaker_step(0, true, 100)].0, "90");
+        assert_eq!(row.values[speaker_step(1, true, 0)].0, "0");
+        assert_eq!(row.values[speaker_step(11, false, 100)].0, "100");
     }
 
     #[test]

@@ -9,6 +9,12 @@ which licence. Nothing listed here is presented as ReVIve's own.
 - The runtime's own credits, as larp's README stated them, are in the table
   "Projects larp builds on" below.
 
+## ReVIve 130 community patches
+
+**ReVIve Integration** contributed the ReVIve 130 patch series under
+GPL-3.0-or-later. The [integration notes](docs/performance-preview.md#revive-130-integration)
+identify the controller, renderer and launcher work adapted here.
+
 ## The runtime: larp
 
 - **Project:** larp, community fork, maintained as **LarpCity** at
@@ -154,6 +160,23 @@ which licence. Nothing listed here is presented as ReVIve's own.
     jaxe's take on victory-bogdy V2.4's boost of the threads the title waits for.
   - Windows' dynamic priority boost kept though the title turns it off (c3a9cd2), as a switch
     (`VICTORYX_PRIORITY_BOOST=keep`, now the default).
+
+## Mesh outputs written once, from Xiaohu
+
+- **Project:** Xiaohu, a related runtime, https://github.com/larpxiaohu/xiaohu-launcher;
+  release 4.1.0, commit 3e0a7d7.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (the port says so in its module notes): the pass that leaves a mesh
+  program with one write of each of its outputs, with its tests
+  (`crates/xiaohu-shader/src/emit/bitcode/mesh_once.rs`; here
+  `runtime/crates/vx-shader/src/emit/bitcode/mesh_once.rs`), as a switch
+  (`VICTORYX_MESH_OUTPUTS_ONCE`). Changed here: a lane writes at the end exactly the outputs
+  it wrote before, with no value made up for an output nothing wrote and no use of the
+  counts, and the pass runs behind the clean-up.
+- **Whose work it is**, as Xiaohu credits it (GPL-3.0-or-later):
+  - **cokko22** (Heatwave): that a mesh program which writes each output once needs far less
+    group memory on a Radeon.
+  - **gamingwithhomie** (larp pull request 1447): the pass that does it, with its tests.
 
 ## Fixes from VODKA
 
@@ -423,6 +446,34 @@ which licence. Nothing listed here is presented as ReVIve's own.
     places, registers and hash, as a switch (`VICTORYX_FENCE_POLL_SLEEP`) (`fence_polls.rs`,
     `d3d12x/fence.rs`).
 
+## Title guards and the crash exit from Xiaohu
+
+- **Project:** Xiaohu, a related runtime, https://github.com/larpxiaohu/xiaohu-launcher;
+  release 4.1.0, commit 3e0a7d7.
+- **Licence:** GPL-3.0-or-later.
+- **What was taken** (each port says so in a comment; every place was read again in the retail
+  build and compared byte for byte before it was written down here):
+  - More room in the title's pool of the things of the world that are there in full, 3,000
+    for 1,500, as `VICTORYX_OBJECT_ROOM` (`apps/xiaohu/src/object_room.rs`; here
+    `runtime/apps/victory/src/object_room.rs`).
+  - Its table of guards for places where the title ends or stands still, and six of the
+    guards, as `VICTORYX_TITLE_ENDS`: `lookup`, `model`, `interior`, `requests`, `uploads`
+    and `saves` (`apps/xiaohu/src/title_ends.rs` with `late_lists.rs`, `lost_entity.rs` and
+    `missing_parts.rs`; here `runtime/apps/victory/src/title_ends.rs` and its folder).
+  - The limit for a crashed process whose own handler does not come back, as
+    `VICTORYX_CRASH_EXIT_S` (`crates/xiaohu-loader/src/crash_exit.rs`; here
+    `runtime/crates/vx-loader/src/crash_exit.rs`), and the longer stub two of the guards
+    are placed with (`call_stub_sized`, `crates/xiaohu-loader/src/detour.rs`).
+- **Whose finds they are**, as Xiaohu credits them (all GPL-3.0-or-later):
+  - **Darner**, https://github.com/tyr0nsur/Darner: that the pool of the things of the world
+    that are there in full can run empty, and which one it is; that a request can be emptied
+    while the game works on it; and that a list of loading work goes on behind its end.
+  - **Larp More Better** (larp-more-better): that a save's patience is counted in frames.
+  - **PengVIn**: that a search for a thing that is gone never ends.
+  - **Kelvaroq-Resurrectum**: that the game asks whether no model is loaded.
+  - **mythical-larp** and **VIne-xmem**, by way of PengVIn and **Suspect** (DKSus17/Suspect):
+    that the game reads the bounds of interiors that are not made yet.
+
 ## Projects larp builds on (as larp credits them)
 
 | Project | Licence | What |
@@ -449,6 +500,23 @@ which licence. Nothing listed here is presented as ReVIve's own.
   (`runtime/crates/vx-gpu/d3d12ma/D3D12MemAlloc.cpp`) and the optional priority
   switches of the list translators (`runtime/crates/vx-gpu/src/list/thin.rs`).
 
+## Ports from Xiaohu
+
+The following were adapted from Xiaohu (GPL-3.0-or-later) for this runtime.
+
+- **Darner** (TrustNo1/Darner, tyr0nsur/Darner; GPL-3.0-or-later), by way of Xiaohu: that AMD's frame
+  generation wants each place's depth as the camera before saw it, and the shadow under a car the car's
+  motion, or it draws both once more on the road. The way to tell and the limits in
+  `runtime/crates/vx-gpu/src/fsrfg/earlier.hlsl` are Darner's (`VICTORYX_FSR_FG_CAR_GHOSTS`, off by
+  default until it was seen in the game).
+- **Mandy** (GPL-3.0-or-later), by way of Xiaohu: the find, made with AMD's own library, that its frame
+  generation makes a worse frame from a picture in a texture that shaders may write (`plain_picture` in
+  `runtime/crates/vx-gpu/src/fsrfg.rs`, `VICTORYX_FSR_FG_PLAIN_PICTURE`, on by default).
+- Xiaohu's rest for pictures without a world (`XIAOHU_NO_WORLD_FPS`) as `VICTORYX_LOADING_REST` in
+  `runtime/crates/vx-gpu/src/loading_rest.rs`, with its timing and tests adapted. Not taken: its watch of
+  the title's loading-screen byte, which this runtime has no counterpart of. Here a benchmark always runs
+  at full speed.
+
 ## Ports from VIctory Bogdy V2.7.0
 
 - **Project:** VIctory Bogdy, https://github.com/ByBogdy/victory-bogdy, by **ByBogdy**;
@@ -469,6 +537,14 @@ which licence. Nothing listed here is presented as ReVIve's own.
     which this runtime has no counterpart of; its 10 s recent window is used for the order only.
   - Not taken: `BOGDY_COPY_SLAB_REUSE` (tied to an unexplained GPU hang there) and the changes
     that alter the picture (anisotropy, night shadow levels).
+
+## Upload and streamed-buffer allocation ideas from Xiaohu (GPL-3.0-or-later)
+
+- **Xiaohu** and **Clancy** for the upload and small-copy heap standby work.
+- **Beddie**, **vodka** and **vodka-continued** for waking upload heap waiters
+  when a released range fits.
+- **VCRR** (sh4rron/vcrr) for memoizing the longest free-unit run in streamed
+  buffers.
 
 ## Graphics test build, 2026-12-22
 

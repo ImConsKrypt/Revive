@@ -189,6 +189,17 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
     return max(0.0f, acc);
 }
 
+// The k-th of the four reservoir slots; k == 4 is the one probe that stands in for them.
+int pick_probe(uint k, int4 topIdx, int selectedProbe)
+{
+    return select(k == 0u, topIdx.x, select(k == 1u, topIdx.y, select(k == 2u, topIdx.z, select(k == 3u, topIdx.w, selectedProbe))));
+}
+
+float pick_weight(uint k, float4 topWeight)
+{
+    return select(k == 0u, topWeight.x, select(k == 1u, topWeight.y, select(k == 2u, topWeight.z, topWeight.w)));
+}
+
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
@@ -276,9 +287,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float invLinearZ = 1.0f / linearZ;
     float3 posRel    = rayDir * linearZ;
 
-    float3 camNegPos = asfloat(cbCam_d[12].xyz);
-    float3 worldPos  = posRel - camNegPos;
-
     float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
     float3 N = decode_oct24(normRough.xyz);
     float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
@@ -293,35 +301,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 bnXY = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
     uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
 
-    // Load GI grid & environment heightfield parameters.
+    // Load GI grid parameters (defer worldPos & heightfield tint until after SH loop to free 6 VGPRs).
     const uint giBias  = srv_bias(1u);
     const uint envBias = srv_bias(2u);
-
-    float  hfMinZ = asfloat(envBuf.Load(envBias + 1744u));
-    float3 hfP0   = asfloat(envBuf.Load3(envBias + 1756u)); // maxZ, scaleX, scaleY
-    float2 hfBias = asfloat(envBuf.Load2(envBias + 1772u));
 
     uint3  gridMeta = giBuf.Load3(giBias + 1796u); // gridW, gridH, cellSize
     const uint  gridW = gridMeta.x;
     const uint  gridH = gridMeta.y;
     const float cellSizeF = (float)gridMeta.z;
-
-    float4 gi1944 = asfloat(giBuf.Load4(giBias + 1944u)); // fogSlope, fogBias, hfFadeRange, hfStrength
-    float4 gi1960 = asfloat(giBuf.Load4(giBias + 1960u)); // tintA.rgb, tintB.r
-    float4 gi1976 = asfloat(giBuf.Load4(giBias + 1976u)); // tintB.g, tintB.b, unused, hfHeightBias
-
-    float2 hfUV = mad(hfP0.yz, worldPos.xy, hfBias);
-    float hfTex0 = hfTexA.SampleLevel(s0, hfUV, 0.0f).x;
-    float hfTex1 = hfTexB.SampleLevel(s0, hfUV, 0.0f).x;
-
-    float invHfRange = 1.0f / gi1944.z;
-    invHfRange = select(isinf(invHfRange), abs(invHfRange), invHfRange);
-    float hfDelta = mad(-(hfP0.x - hfMinZ), hfTex0, worldPos.z - hfMinZ) - gi1976.w;
-    float tHeight = saturate(mad(-gi1944.z, hfTex1, hfDelta) * invHfRange);
-    float tDist   = max(0.0f, (1.0f - foliageMask) - saturate(mad(linearZ, gi1944.x, gi1944.y)));
-    float3 tintC  = lerp(gi1960.xyz, float3(gi1960.w, gi1976.xy), tDist);
-    float  tMask  = saturate(hfTex1 * gi1944.w);
-    float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
     // Jittered probe-grid coordinate with surface-plane attenuation.
     float  jitterScale = asfloat(cbMain_d[6].z); // +96 .z
@@ -361,6 +348,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float  invSafeZ   = 1.0f / max(9.99999975e-06f, linearZ);
         const int    layerCap   = min(maxLayers, 4096);
 
+        const float3 camDx = float3(cam8.z,  cam24.y, cam40.x);
+        const float3 camDy = float3(cam8.w,  cam24.z, cam40.y);
+        const float3 camO  = float3(cam24.x, cam24.w, cam40.z);
+        const float  nDotDx = dot(camDx, N);
+        const float  nDotDy = dot(camDy, N);
+        const float  nDotO  = dot(camO,  N);
+        const float3 planeRayN = float3(2.0f * nDotDx, -2.0f * nDotDy, nDotO - nDotDx + nDotDy);
+
         const int2   baseCell = int2(gridPos - 0.5f);
         const int2   curCell  = int2(gridPos);
         const float2 cellDiff = (0.5f - gridPos) + floor(gridPos);
@@ -390,20 +385,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     break;
                 }
 
-                uint pWord0 = pRaw.x;
-                float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
-                float3 pN   = decode_norm8x3(pRaw.z);
-
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                uint   pWord0 = pRaw.x;
+                float3 pN     = decode_norm8x3(pRaw.z);
+                float  ndot   = max(0.0f, dot(pN, N));
+                float  absDz  = abs(pZ - linearZ);
+                float  wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
 
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
                 if (fbScore > bestFallbackScore)
@@ -412,26 +398,38 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     bestFallbackIdx   = (int)probeIdx;
                 }
 
-                if (w > 0.0f)
+                // Both are factors of w: with either at zero w is zero (or NaN), never above it.
+                [branch]
+                if ((ndot > 0.0f) & (wDepth > 0.0f))
                 {
-                    risWeightSum += w;
-                    float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
-                    {
-                        risIdx = (int)probeIdx;
-                    }
+                    float2 pUV     = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
+                    float2 dGrid   = mad(gridSizeF, pUV, -gridPos);
+                    float  pPlaneD = mad(pZ, mad(planeRayN.x, pUV.x, mad(planeRayN.y, pUV.y, planeRayN.z)), negPlaneD) * invLinearZ;
+                    float  wSpatialPlane = exp2(mad(-500000.0f, pPlaneD * pPlaneD, -2.88539004f * dot(dGrid, dGrid)));
+                    float  w       = ((ndot * ndot) * wSpatialPlane) * wDepth;
 
-                    uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
-
-                    float key = exp2(log2(u) / w);
-                    if (key > minW)
+                    [branch]
+                    if (w > 0.0f)
                     {
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        risWeightSum += w;
+                        float u = hash24_to_unit(probeIdx + bnZBits);
+                        if (u * risWeightSum < w)
+                        {
+                            risIdx = (int)probeIdx;
+                        }
+
+                        uint  minSlot = 0u;
+                        float minW    = topWeight.x;
+                        if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
+                        if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
+                        if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+
+                        float key = exp2(log2(u) / w);
+                        if (key > minW)
+                        {
+                            topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
+                            topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        }
                     }
                 }
 
@@ -487,46 +485,43 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float c2 = coneCos * coneCos;
     float oneMinusC2 = 1.0f - c2;
-    float z1 = 0.488602519f * mad(-c2, coneCos, 1.0f);
-    float z2 = mad(3.0f, mad(-c2, c2, 1.0f), -2.0f * oneMinusC2);
+    float z1s = (2.09439516f * 0.488602519f) * mad(-c2, coneCos, 1.0f);
+    float z2  = mad(3.0f, mad(-c2, c2, 1.0f), -2.0f * oneMinusC2);
+    float z2s = 0.858085513f * z2;
 
     SHBasis shB;
     shB.b0 = 0.886227012f * oneMinusC2;
-    shB.b1 = (2.09439516f * shDir.x) * z1;
-    shB.b2 = (2.09439516f * shDir.y) * z1;
-    shB.b3 = (2.09439516f * shDir.z) * z1;
-    shB.b4 = (0.858085513f * shDir.x * shDir.z) * z2;
-    shB.b5 = (0.858085513f * shDir.y * shDir.z) * z2;
-    shB.b6 = (0.858085513f * shDir.x * shDir.y) * z2;
-    shB.b7 = (0.429042757f * (shDir.x * shDir.x - shDir.y * shDir.y)) * z2;
+    shB.b1 = shDir.x * z1s;
+    shB.b2 = shDir.y * z1s;
+    shB.b3 = shDir.z * z1s;
+    shB.b4 = (shDir.x * shDir.z) * z2s;
+    shB.b5 = (shDir.y * shDir.z) * z2s;
+    shB.b6 = (shDir.x * shDir.y) * z2s;
+    shB.b7 = (0.5f * (shDir.x * shDir.x - shDir.y * shDir.y)) * z2s;
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
-    // 6. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
+    // 6. Unified L2 SH evaluation across top-4 probes, or of the selected probe when they weigh nothing.
     const uint shBase = tsrv_bias(1u);
 
-    float3 shAcc      = 0.0f;
-    float  shWSum     = 0.0f;
-    float3 fallbackSh = 0.0f;
+    float3 shAcc  = 0.0f;
+    float  shWSum = 0.0f;
 
     [loop]
     for (uint k = 0u; k < 5u; ++k)
     {
-        bool isFallback = (k == 4u);
-        int pid = select(k == 0u, topIdx.x,
-                  select(k == 1u, topIdx.y,
-                  select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
-        float pw = select(k == 0u, topWeight.x,
-                   select(k == 1u, topWeight.y,
-                   select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
-        if (active)
+        const bool single = (k == 4u); // the selected probe alone, when none of the four had a weight
+        if (single & (shWSum > 0.0f))
+        {
+            break;
+        }
+        int   pid = pick_probe(k, topIdx, selectedProbe);
+        float pw  = pick_weight(k, topWeight);
+        if (single | ((pw > 0.0f) & (pid != -1)))
         {
             float3 rgb = eval_probe_sh(shBase, pid, shB);
-            if (isFallback)
+            if (single)
             {
-                fallbackSh = rgb;
+                shAcc = rgb;
             }
             else
             {
@@ -539,19 +534,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float2 expCur = asfloat(expBuf.Load2(srv_bias(3u)));
 
-    float3 diffIrr;
+    [branch]
     if (shWSum > 0.0f)
     {
         float3 avg = shAcc / shWSum;
-        float3 expanded = select(avg > 1.0f, avg * avg, avg);
-        diffIrr = (expanded * INV_PI) * expCur.x;
+        shAcc = select(avg > 1.0f, avg * avg, avg);
     }
-    else
-    {
-        diffIrr = (fallbackSh * INV_PI) * expCur.x;
-    }
+    float3 diffIrr = (shAcc * INV_PI) * expCur.x;
 
-    // 7. Distant ambient tint and sky fallback.
+    // 7. Distant ambient tint, sky fallback, and deferred heightfield tint.
+    float3 worldPos = posRel - asfloat(cbCam_d[12].xyz);
+
     float4 cbMain416  = asfloat(cbMain_d[26]);
     float  cbMain464z = asfloat(cbMain_d[29].z); // +464 .z
     float  distFade   = lerp(
@@ -562,25 +555,32 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 ambientTint = asfloat(giBuf.Load3(giBias + 2016u));
     diffIrr = mad(ambientTint, distFade * foliageMask, diffIrr);
 
-    float skyWeight = asfloat(giBuf.Load(giBias + 1860u));
+    float3 giSky     = asfloat(giBuf.Load3(giBias + 1860u)); // .x weight, .z exponent (+1868)
+    float  skyWeight = giSky.x;
     if (skyWeight > 0.0f)
     {
         float2 cbMain432  = asfloat(cbMain_d[27].xy);
-        float  skyExp     = asfloat(giBuf.Load(giBias + 1868u));
+        float  skyExp     = giSky.z;
         float  skyLodMax  = asfloat(cbTile_d[138].w); // +2208 .w
         float4 skyUVXform = asfloat(cbTile_d[139]);
         float3 envSkyTint = asfloat(envBuf.Load3(envBias + 1276u));
 
         float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
-        float skyLod = skyLodMax * saturate(1.0f - hTerm);
-        float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
+        float skyGain = skyWeight * (distFade * aoFinal);
 
-        float3 skySample = skyMapTex.SampleLevel(s1, skyUV, skyLod).xyz;
+        // skyGain is the sample's only use: nearer than the distance fade there is nothing to fetch.
+        float3 skySample = 0.0f;
+        [branch]
+        if (skyGain != 0.0f)
+        {
+            float skyLod = skyLodMax * saturate(1.0f - hTerm);
+            float2 skyUV = mad(skyUVXform.zw, worldPos.xy, skyUVXform.xy);
+            skySample = skyMapTex.SampleLevel(s1, skyUV, skyLod).xyz;
+        }
 
         float4 skyCircle = asfloat(cbTile_d[141]);
         float3 skyAdd    = asfloat(cbTile_d[180].yzw); // +2880 .yzw
 
-        float skyGain  = skyWeight * (distFade * aoFinal);
         float nzBias   = 0.100000001f - N.z;
         float nzWeight = mad(saturate(1.0f - nzBias), hTerm, saturate(nzBias));
         float3 skyContrib = (mad(skySample, skyGain, skyAdd) * envSkyTint) * nzWeight;
@@ -594,6 +594,26 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         diffIrr = mad(skyContrib, radialFade, diffIrr);
     }
+
+    float  hfMinZ = asfloat(envBuf.Load(envBias + 1744u));
+    float3 hfP0   = asfloat(envBuf.Load3(envBias + 1756u));
+    float2 hfBias = asfloat(envBuf.Load2(envBias + 1772u));
+    float4 gi1944 = asfloat(giBuf.Load4(giBias + 1944u));
+    float4 gi1960 = asfloat(giBuf.Load4(giBias + 1960u));
+    float4 gi1976 = asfloat(giBuf.Load4(giBias + 1976u));
+
+    float2 hfUV = mad(hfP0.yz, worldPos.xy, hfBias);
+    float hfTex0 = hfTexA.SampleLevel(s0, hfUV, 0.0f).x;
+    float hfTex1 = hfTexB.SampleLevel(s0, hfUV, 0.0f).x;
+
+    float invHfRange = 1.0f / gi1944.z;
+    invHfRange = select(isinf(invHfRange), abs(invHfRange), invHfRange);
+    float hfDelta = mad(-(hfP0.x - hfMinZ), hfTex0, worldPos.z - hfMinZ) - gi1976.w;
+    float tHeight = saturate(mad(-gi1944.z, hfTex1, hfDelta) * invHfRange);
+    float tDist   = max(0.0f, (1.0f - foliageMask) - saturate(mad(linearZ, gi1944.x, gi1944.y)));
+    float3 tintC  = lerp(gi1960.xyz, float3(gi1960.w, gi1976.xy), tDist);
+    float  tMask  = saturate(hfTex1 * gi1944.w);
+    float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
     float3 diffFinal = (diffIrr * hfTint) * expCur.y;
     if (packFlag != 0u)
@@ -696,21 +716,26 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = min(3.0f, mip0 + 1.0f);
             float mipFrac = frac(mipF);
 
-            float res0 = (float)(8u >> ((uint)mip0 & 31u));
-            float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
+            uint   m0 = (uint)mip0 & 31u;
+            float  res0 = (float)(8u >> m0);
+            float2 uv0 = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), (float)(1u << m0), tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
-            float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
-
-            float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            // Smooth lobes end at mip 0 and rough ones at the clamp to 2.0: the second mip then weighs zero.
+            float3 specRGB = s0rgb;
+            [branch]
+            if (mipFrac != 0.0f)
+            {
+                uint   m1 = (uint)mip1 & 31u;
+                float  res1 = (float)(8u >> m1);
+                float2 uv1 = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), (float)(1u << m1), tileXY) * invAtlasSize;
+                float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
+                specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            }
             if (sp == 0u)
             {
                 float x     = min(10.0f, 0.0199999996f * linearZ);
-                float exP   = exp2(1.44269502f * x);
-                float exN   = exp2(-1.44269502f * x);
-                float th    = saturate((exP - exN) / (exP + exN));
+                float th    = saturate(1.0f - 2.0f / (exp2(2.88539004f * x) + 1.0f));
                 float aoExp = max(cbMain224.z, cbMain224.w * (th * th));
                 float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);

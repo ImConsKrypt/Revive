@@ -8,17 +8,19 @@
 //! Set `VICTORYX_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<&crate::nvprofile::HeapRead>, own: Option<&str>) {
     if std::env::var("VICTORYX_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    if let Some(heap_mb) = heap {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
+    if let Some(heap) = heap.filter(|read| read.mb.is_none_or(|mb| mb < 1024)) {
+        if let Some(mb) = heap.mb.filter(|&mb| mb != 512) {
+            eprintln!("[advisor] NVIDIA shader heap is {mb} MiB (below 1024 MiB).");
+        } else {
             eprintln!("{}", vx_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", vx_core::i18n::text("advisor.nv_heap_fix"));
         }
+        eprintln!("{}", heap_fix(own, &heap.target));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
@@ -27,8 +29,33 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+#[cfg(windows)]
+fn heap_fix(own: Option<&str>, target: &crate::nvprofile::HeapTarget) -> String {
+    use crate::nvprofile::HeapTarget;
+
+    if *target == HeapTarget::ByPath {
+        return "[advisor] The executable path resolves differently from its basename. Check the path in NVIDIA Profile Inspector.".to_owned();
+    }
+
+    let exe = own.unwrap_or(r".\revive-runtime.exe");
+    let exe = if exe.chars().all(|c| c.is_ascii_alphanumeric() || r"\:/._-".contains(c)) {
+        exe.to_owned()
+    } else {
+        format!(
+            "& '{}'",
+            exe.replace('\'', "''").replace('\u{2018}', "\u{2018}\u{2018}").replace('\u{2019}', "\u{2019}\u{2019}")
+        )
+    };
+    let command = format!("{exe} nv-profile --mb 2048 --isolate-dxcache");
+    match target {
+        HeapTarget::Ours => format!("[advisor] Run from an Administrator PowerShell: {command}"),
+        HeapTarget::Existing(name) => format!(
+            "[advisor] This executable belongs to NVIDIA profile {name:?}. Reassign it in NVIDIA Profile Inspector, \
+             or update the shared profile from an Administrator PowerShell using {command} --allow-existing-profile"
+        ),
+        HeapTarget::ByPath => unreachable!("handled above"),
+    }
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -170,4 +197,18 @@ mod tests {
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn heap_advice_matches_the_driver_lookup() {
+    use crate::nvprofile::HeapTarget;
+
+    let path = Some(r"C:\My Games\O'Neil\revive-runtime.exe");
+    let ours = heap_fix(path, &HeapTarget::Ours);
+    assert!(ours.ends_with(r"& 'C:\My Games\O''Neil\revive-runtime.exe' nv-profile --mb 2048 --isolate-dxcache"));
+    let existing = heap_fix(path, &HeapTarget::Existing("Other Game".to_owned()));
+    assert!(existing.contains("Other Game"));
+    assert!(existing.ends_with("--allow-existing-profile"));
+    assert!(!heap_fix(path, &HeapTarget::ByPath).contains("nv-profile"));
 }

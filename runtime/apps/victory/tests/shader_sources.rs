@@ -2,6 +2,36 @@
 mod shader_sources;
 
 #[test]
+fn replacement_reuse_requires_the_same_known_compiler_and_validator() {
+    let flags = shader_sources::recipe_id("-O3 -Gis");
+    assert_eq!(flags, shader_sources::recipe_id("-O3 -Gis"));
+    assert_ne!(flags, shader_sources::recipe_id("-O3"));
+    let stamp = std::env::temp_dir().join(format!(
+        "revive-dxc-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let release = "release/dxc.exe\ncompiler 1.8, validator 1.8";
+    assert!(!shader_sources::same_compiler(&stamp, release));
+    std::fs::write(&stamp, release).unwrap();
+    assert!(shader_sources::same_compiler(&stamp, release));
+    assert!(!shader_sources::same_compiler(
+        &stamp,
+        "kit/dxc.exe\ncompiler 1.8, validator 1.8"
+    ));
+    assert!(!shader_sources::same_compiler(
+        &stamp,
+        "release/dxc.exe\ncompiler 1.8, validator 1.9"
+    ));
+    std::fs::write(&stamp, "").unwrap();
+    assert!(!shader_sources::same_compiler(&stamp, ""));
+    std::fs::remove_file(stamp).unwrap();
+}
+
+#[test]
 fn missing_replacement_sources_are_an_error() {
     let root = std::env::temp_dir().join(format!(
         "vx-build-test-{}-{}",

@@ -2505,7 +2505,7 @@ static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
-/// `VICTORYX_SUBRENDER_FAST_POP=1` (off by default): the worker pop keeps
+/// `VICTORYX_SUBRENDER_FAST_POP` (default on; `=0` disables): the worker pop keeps
 /// the weight bound of the queue behind the head and skips its scan while
 /// the bound says nothing there would be hoisted; a wave with no hoist
 /// room skips its reorder. Only with the dynamic pop it serves.
@@ -2513,7 +2513,7 @@ fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
         && *ENABLED.get_or_init(|| {
-            std::env::var("VICTORYX_SUBRENDER_FAST_POP").as_deref() == Ok("1") && lpt_dynamic_pop_enabled()
+            vx_core::switch::on_unless_off("VICTORYX_SUBRENDER_FAST_POP") && lpt_dynamic_pop_enabled()
         })
 }
 

@@ -102,6 +102,10 @@ const FFX_ERROR: u32 = 1;
 
 type GetVersion = unsafe extern "C" fn(*mut Version) -> i32;
 type CreateContext = unsafe extern "C" fn(device: *mut c_void, context: *mut Handle) -> i32;
+/// `xess_2d_t` is two consecutive uint32_t values, as in `InitParams::output`.
+type Size = [u32; 2];
+type GetOptimalInputResolution =
+    unsafe extern "C" fn(Handle, *const Size, i32, *mut Size, *mut Size, *mut Size) -> i32;
 type BuildPipelines = unsafe extern "C" fn(Handle, library: *mut c_void, blocking: bool, flags: u32) -> i32;
 type Init = unsafe extern "C" fn(Handle, *const InitParams) -> i32;
 type Execute = unsafe extern "C" fn(Handle, list: *mut c_void, *const ExecuteParams) -> i32;
@@ -113,6 +117,7 @@ type SetLogging = unsafe extern "C" fn(Handle, level: i32, Option<LogCallback>) 
 
 struct Api {
     create: CreateContext,
+    input_resolution: Option<GetOptimalInputResolution>,
     build: BuildPipelines,
     init: Init,
     execute: Execute,
@@ -141,7 +146,7 @@ pub fn version() -> Option<String> {
 
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("VICTORYX_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
-        return Ok(format!(r"{}\{LIBRARY}", folder.trim_end_matches(['\\', '/'])));
+        return library_in(&folder);
     }
     let program = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     [program.as_ref().map(|p| p.join("xess")), program]
@@ -153,6 +158,22 @@ fn library_path() -> Result<String, String> {
         .ok_or_else(|| {
             format!("no {LIBRARY} beside revive-runtime.exe or in xess\\ (set VICTORYX_XESS_PATH)")
         })
+}
+
+/// The library in a folder the user named, as a full path: the search
+/// `load` asks for is undefined for a relative one.
+fn library_in(folder: &str) -> Result<String, String> {
+    std::path::absolute(std::path::Path::new(folder.trim()).join(LIBRARY))
+        .map(|file| file.display().to_string())
+        .map_err(|e| format!("VICTORYX_XESS_PATH {folder:?} is no folder: {e}"))
+}
+
+/// Whether the runtime has the presets [`presets`] answers with: native
+/// anti-aliasing and ultra quality plus came with XeSS 1.3, which also moved
+/// the scales of the others. An older one would only refuse at the first
+/// dispatch, too late for the title to take another upscaler.
+fn has_presets(version: &Version) -> bool {
+    (version.major, version.minor) >= (1, 3)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -207,6 +228,8 @@ fn load() -> Result<String, String> {
     let api = unsafe {
         Api {
             create: std::mem::transmute::<usize, CreateContext>(export(module, c"xessD3D12CreateContext")?),
+            input_resolution: export(module, c"xessGetOptimalInputResolution").ok()
+                .map(|addr| std::mem::transmute::<usize, GetOptimalInputResolution>(addr)),
             build: std::mem::transmute::<usize, BuildPipelines>(export(module, c"xessD3D12BuildPipelines")?),
             init: std::mem::transmute::<usize, Init>(export(module, c"xessD3D12Init")?),
             execute: std::mem::transmute::<usize, Execute>(export(module, c"xessD3D12Execute")?),
@@ -219,6 +242,12 @@ fn load() -> Result<String, String> {
     let mut version = Version::default();
     // SAFETY: `get_version` writes into valid stack-local `Version`.
     let result = unsafe { std::mem::transmute::<usize, GetVersion>(get_version)(&mut version) };
+    if result == SUCCESS && !has_presets(&version) {
+        return Err(format!(
+            "XeSS {}.{}.{} at {path} is too old: 1.3 or newer is needed",
+            version.major, version.minor, version.patch
+        ));
+    }
     let version = if result == SUCCESS {
         format!("{}.{}.{}", version.major, version.minor, version.patch)
     } else {
@@ -275,16 +304,120 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
     }
 }
 
-/// `xess_quality_settings_t` for an output/render scale ratio (XeSS 1.3+ / 2.x).
-fn preset(ratio: f32) -> (i32, &'static str) {
-    match ratio {
-        r if r <= 1.01 => (106, "native anti-aliasing"),
-        r if r <= 1.35 => (105, "ultra quality plus"),
-        r if r <= 1.51 => (104, "ultra quality"),
-        r if r <= 1.71 => (103, "quality"),
-        r if r <= 2.01 => (102, "balanced"),
-        r if r <= 2.31 => (101, "performance"),
-        _ => (100, "ultra performance"),
+#[derive(Clone, Copy)]
+struct Preset {
+    quality: i32,
+    name: &'static str,
+    min: Size,
+    max: Size,
+}
+
+impl Preset {
+    fn accepts(self, render: Size) -> bool {
+        (0..2).all(|i| (self.min[i]..=self.max[i]).contains(&render[i]))
+    }
+
+    /// Prefer a range that also covers the previous one, so alternating
+    /// between a fixed-size preset and native need not reinitialise each frame.
+    fn replacement(self, supported: &[Self], render: Size, wanted: Self) -> Self {
+        supported.iter().copied()
+            .find(|p| p.accepts(render) && p.accepts(self.min) && p.accepts(self.max))
+            .unwrap_or(wanted)
+    }
+}
+
+/// Query each quality once for the fixed output. Intel's XeSS-SR guide,
+/// "Dynamic Input Resolution", specifies inclusive bounds on both axes.
+/// Only use the documented scales (in tenths) if the query is unavailable.
+fn presets(output: Size, mut query: impl FnMut(i32, &mut Size, &mut Size) -> Option<i32>) -> Vec<Preset> {
+    let mut supported = Vec::with_capacity(7);
+    for (quality, name, scale) in [
+        (106, "native anti-aliasing", 10),
+        (105, "ultra quality plus", 13),
+        (104, "ultra quality", 15),
+        (103, "quality", 17),
+        (102, "balanced", 20),
+        (101, "performance", 23),
+        (100, "ultra performance", 30),
+    ] {
+        let (mut min, mut max) = ([0; 2], [0; 2]);
+        match query(quality, &mut min, &mut max) {
+            None | Some(-7) => {
+                min = output.map(|side| (u64::from(side) * 10).div_ceil(scale) as u32);
+                // Intel lists a fixed 1.3x scale for Ultra Quality Plus, but
+                // gives no dynamic range for it. Prefer a queried range.
+                max = if quality == 105 { min } else { output };
+            }
+            Some(result) if result < SUCCESS => continue,
+            Some(_) => {}
+        }
+        if (0..2).any(|i| min[i] == 0 || min[i] > max[i] || max[i] > output[i]) {
+            continue;
+        }
+        if quality == 106 {
+            if max != output {
+                continue;
+            }
+            min = output;
+        }
+        supported.push(Preset { quality, name, min, max });
+    }
+    supported
+}
+
+/// Both sides must be consistent with a single scale. The title rounds each
+/// side to the nearest 16 pixels (dlss::scaled_size). Allow half a grid step
+/// per axis, or half a pixel for unaligned dimensions. This allowance never
+/// expands the SDK's input bounds.
+fn preset(supported: &[Preset], output: Size, render: Size) -> Option<Preset> {
+    if render.contains(&0) || (0..2).any(|i| render[i] > output[i]) {
+        return None;
+    }
+    let [w, h] = output.map(u64::from);
+    let [rw, rh] = render.map(u64::from);
+    let step = if rw % 16 == 0 && rh % 16 == 0 { 16 } else { 1 };
+    if (rw * h).abs_diff(rh * w) > (w + h) * step / 2 {
+        return None;
+    }
+    supported.iter().copied().find(|p| p.accepts(render))
+}
+
+/// An initialisation XeSS refused. Each try blocks and may compile kernels,
+/// so the same one is not made again every frame.
+struct InitRefusal {
+    quality: i32,
+    flags: u32,
+    /// Dispatches to pass over before the next try; `None`: never.
+    wait: Option<u32>,
+}
+
+impl InitRefusal {
+    /// Dispatches between tries after a failure that can pass (memory, device).
+    const RETRY: u32 = 120;
+
+    fn new(quality: i32, flags: u32, result: i32) -> Self {
+        let wait = match result {
+            -9 => Some(0),
+            // Device, driver, arguments, context, support, library, call order.
+            -1 | -2 | -4 | -7 | -8 | -10 | -11 | -12 => None,
+            _ => Some(Self::RETRY),
+        };
+        Self { quality, flags, wait }
+    }
+
+    /// Whether this dispatch is passed over. Other parameters are always tried.
+    fn holds(&mut self, quality: i32, flags: u32) -> bool {
+        if (self.quality, self.flags) != (quality, flags) {
+            return false;
+        }
+        match &mut self.wait {
+            None => true,
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
     }
 }
 
@@ -293,19 +426,93 @@ struct Runtime {
     state: Mutex<State>,
 }
 
+#[derive(Clone, Copy)]
+struct Initialised {
+    preset: Preset,
+    flags: u32,
+}
+
 #[derive(Default)]
 struct State {
-    initialised: Option<u32>,
+    initialised: Option<Initialised>,
+    /// Covers both the initial context and replacements. A transient failure
+    /// must not permanently suppress every subsequent size change.
+    init_refused: Option<InitRefusal>,
     velocity_scale: [f32; 2],
     exposure_multiplier: f32,
     /// True once at least one execute succeeded with no intervening skipped/failed dispatch.
     history_valid: bool,
 }
 
+/// Keep executing with the previous setting on error, but retry the requested
+/// value next dispatch. XeSS treats positive results as warnings.
+fn update_setting<T: Copy + PartialEq>(
+    current: &mut T,
+    wanted: T,
+    name: &'static str,
+    set: impl FnOnce(T) -> i32,
+) {
+    if *current == wanted {
+        return;
+    }
+    let result = set(wanted);
+    if result >= SUCCESS {
+        *current = wanted;
+    } else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(name, result = %result_name(result), "XeSS: setting rejected, will retry (said once)");
+        }
+    }
+}
+
 // SAFETY: `handle` is accessed exclusively while holding `state`.
 unsafe impl Send for Runtime {}
 // SAFETY: as above.
 unsafe impl Sync for Runtime {}
+
+impl Runtime {
+    /// A context of the library's, not initialised; the library's answer if it refused.
+    fn make(api: &Api, host: &crate::host::Host) -> Result<Arc<Self>, i32> {
+        let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live host device and valid out-pointer.
+        let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+        if result < SUCCESS || handle.is_null() {
+            return Err(result);
+        }
+        // SAFETY: live context; `log` callback has static lifetime.
+        unsafe { (api.logging)(handle, 2, Some(log)) };
+        CREATED.fetch_add(1, Relaxed);
+        Ok(Arc::new(Self { handle, state: Mutex::new(State::default()) }))
+    }
+
+    /// Initialises a context no command list has used: `xess_d3d12.h` wants
+    /// every pending list completed before one is initialised again.
+    fn initialise(&self, api: &Api, output: [u32; 2], quality: i32, flags: u32) -> i32 {
+        let params = InitParams {
+            output,
+            quality,
+            flags,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+            temp_buffer_heap: std::ptr::null_mut(),
+            buffer_heap_offset: 0,
+            temp_texture_heap: std::ptr::null_mut(),
+            texture_heap_offset: 0,
+            pipeline_library: std::ptr::null_mut(),
+        };
+        let memory = |when| {
+            if let Some(host) = crate::host::host() {
+                host.log_video_memory(when);
+            }
+        };
+        memory("right before the XeSS context is initialised");
+        // SAFETY: live XeSS context and stack-owned `InitParams`.
+        let result = unsafe { (api.init)(self.handle, &params) };
+        memory("right after the XeSS context is initialised");
+        result
+    }
+}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
@@ -318,16 +525,18 @@ impl Drop for Runtime {
 }
 
 pub(crate) struct Context {
-    runtime: Option<Arc<Runtime>>,
+    /// Locked before the runtime's own state; replaced by [`replace_if_outgrown`].
+    runtime: Option<Mutex<Arc<Runtime>>>,
+    presets: Vec<Preset>,
     flags: u32,
     max_render: [u32; 2],
     output: [u32; 2],
-    quality: i32,
 }
 
 impl Context {
     pub(crate) fn missed(&self) {
-        if let Some(rt) = &self.runtime {
+        if let Some(slot) = &self.runtime {
+            let rt = slot.lock().unwrap_or_else(|e| e.into_inner());
             rt.state.lock().unwrap_or_else(|e| e.into_inner()).history_valid = false;
         }
     }
@@ -355,6 +564,14 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     flags
 }
 
+/// The flags to build the pipelines with before the first dispatch; none while
+/// they still depend on whether it names an exposure texture. `xess_d3d12.h`:
+/// they must be identical to the flags of the initialisation, which builds the
+/// pipelines itself where this was not done.
+fn prebuild_flags(ffx_flags: u32) -> Option<u32> {
+    (ffx_flags & FFX_AUTO_EXPOSURE != 0).then(|| init_flags(ffx_flags, false))
+}
+
 pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let read = |offset: usize| -> u32 {
         // SAFETY: field inside the title's `ffxCreateContextDescUpscale`.
@@ -363,9 +580,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let flags = read(0x10);
     let max_render = [read(0x14), read(0x18)];
     let output = [read(0x1C), read(0x20)];
-    let ratio = (output[0] as f32 / max_render[0].max(1) as f32).max(output[1] as f32 / max_render[1].max(1) as f32);
-    let (quality, quality_name) = preset(ratio);
-    let mut ctx = Context { runtime: None, flags, max_render, output, quality };
+    let mut ctx = Context { runtime: None, presets: Vec::new(), flags, max_render, output };
     let refused = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!("XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing");
@@ -374,31 +589,42 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         refused("no XeSS runtime or host device".to_owned());
         return (ctx, FFX_ERROR);
     };
-    let mut handle: Handle = std::ptr::null_mut();
-    // SAFETY: live host device and valid out-pointer.
-    let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
-    if result < SUCCESS || handle.is_null() {
-        refused(format!("the runtime refused it ({})", result_name(result)));
+    if output.contains(&0) || max_render.contains(&0) || crate::ffx::device_removed() {
+        refused("invalid dimensions or removed device".to_owned());
         return (ctx, FFX_ERROR);
     }
-    // SAFETY: live context; `log` callback has static lifetime.
-    unsafe { (api.logging)(handle, 2, Some(log)) };
-    let runtime = Arc::new(Runtime { handle, state: Mutex::new(State::default()) });
-    CREATED.fetch_add(1, Relaxed);
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let runtime = match Runtime::make(api, host) {
+        Ok(runtime) => runtime,
+        Err(result) => {
+            refused(format!("the runtime refused it ({})", result_name(result)));
+            return (ctx, FFX_ERROR);
+        }
+    };
+    ctx.presets = presets(output, |quality, min, max| {
+        let query = api.input_resolution?;
+        // Dynamic resolution uses the range, not the fixed optimum.
+        let mut optimal = [0; 2];
+        // SAFETY: fresh, unshared context and distinct stack-owned xess_2d_t values.
+        Some(unsafe { query(runtime.handle, &output, quality, &mut optimal, min, max) })
+    });
+    if ctx.presets.is_empty() {
+        refused(format!("no supported XeSS input range for {}x{}", output[0], output[1]));
+        return (ctx, FFX_ERROR);
+    }
     let started = std::time::Instant::now();
-    // SAFETY: live context, blocking build without pipeline library.
-    let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
+    let built = prebuild_flags(flags).map(|flags| {
+        // SAFETY: live context, blocking build without pipeline library.
+        unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) }
+    });
     tracing::info!(
         flags = format_args!("{flags:#x}"),
         max_render = format_args!("{}x{}", max_render[0], max_render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
-        preset = quality_name,
-        pipelines = %result_name(built),
+        pipelines = %built.map_or_else(|| "left to the initialisation".to_owned(), result_name),
         build_ms = started.elapsed().as_millis() as u64,
         "XeSS: the title's upscaler context made"
     );
-    ctx.runtime = Some(runtime);
+    ctx.runtime = Some(Mutex::new(runtime));
     (ctx, FFX_OK)
 }
 
@@ -416,6 +642,7 @@ fn once_failed(what: &str, result: i32) {
 
 /// Inputs forwarded from `dlss::dispatch` to `xess::dispatch`.
 pub(crate) struct Dispatch {
+    pub states: [u32; 3],
     pub color: This,
     pub depth: This,
     pub vectors: This,
@@ -440,6 +667,57 @@ fn negate_jitter() -> bool {
     })
 }
 
+/// Puts a new context in the place of one whose preset does not take `render`.
+/// The lists that recorded the old context hold it until they have run,
+/// and it is destroyed with the last of them. The new one has no
+/// history, so its first dispatch resets. On a refusal retain the old context
+/// for compatible frames and skip this one without executing out of range.
+fn replace_if_outgrown(api: &Api, slot: &mut Arc<Runtime>, ctx: &Context, render: Size, wanted: Preset) -> bool {
+    let (now, wanted) = {
+        let mut s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(now) = s.initialised else { return true };
+        if now.preset.accepts(render) {
+            return true;
+        }
+        s.history_valid = false;
+        let wanted = now.preset.replacement(&ctx.presets, render, wanted);
+        if s.init_refused.as_mut().is_some_and(|r| r.holds(wanted.quality, now.flags)) {
+            return false;
+        }
+        (now, wanted)
+    };
+    let Some(host) = crate::host::host() else { return false };
+    let started = std::time::Instant::now();
+    let made = Runtime::make(api, host).and_then(|new| {
+        let result = new.initialise(api, ctx.output, wanted.quality, now.flags);
+        if result < SUCCESS { Err(result) } else { Ok(new) }
+    });
+    match made {
+        Ok(new) => {
+            new.state.lock().unwrap_or_else(|e| e.into_inner()).initialised =
+                Some(Initialised { preset: wanted, flags: now.flags });
+            *slot = new;
+            tracing::info!(
+                preset = wanted.name,
+                render = format_args!("{}x{}", render[0], render[1]),
+                init_ms = started.elapsed().as_millis() as u64,
+                "XeSS: the render size left the preset's range; context replaced"
+            );
+            true
+        }
+        Err(result) => {
+            slot.state.lock().unwrap_or_else(|e| e.into_inner()).init_refused =
+                Some(InitRefusal::new(wanted.quality, now.flags, result));
+            tracing::warn!(
+                preset = wanted.name,
+                result = %result_name(result),
+                "XeSS: no context for a render size outside the preset's range; the one before it stays"
+            );
+            false
+        }
+    }
+}
+
 /// Records XeSS execution into `list`; returns `Ok(actual_reset)` on success.
 pub(crate) fn dispatch(
     ctx: &Context,
@@ -448,11 +726,19 @@ pub(crate) fn dispatch(
     d: &Dispatch,
 ) -> Result<bool, ()> {
     let _zone = vx_tracy::zone!("upscaler: XeSS execute");
-    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
+    let (Some(api), Some(slot)) = (API.get(), ctx.runtime.as_ref()) else {
         SKIPPED.fetch_add(1, Relaxed);
         return Err(());
     };
-    if d.upscale != ctx.output || d.render[0] > ctx.max_render[0] || d.render[1] > ctx.max_render[1] {
+    // As FSR: no call into the runtime once the device is removed.
+    if crate::ffx::device_removed() {
+        ctx.missed();
+        SKIPPED.fetch_add(1, Relaxed);
+        return Err(());
+    }
+    let Some(wanted) = preset(&ctx.presets, ctx.output, d.render).filter(|_| {
+        d.upscale == ctx.output && (0..2).all(|i| d.render[i] <= ctx.max_render[i])
+    }) else {
         ctx.missed();
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -468,7 +754,7 @@ pub(crate) fn dispatch(
             );
         }
         return Err(());
-    }
+    };
     let found = (
         crate::dlss::input_resource(list, d.color),
         crate::dlss::input_resource(list, d.depth),
@@ -501,37 +787,31 @@ pub(crate) fn dispatch(
         || crate::dlss::resolved_input(list, d.reactive, reactive_alias).map(Interface::as_raw),
     );
 
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !replace_if_outgrown(api, &mut slot, ctx, d.render, wanted) {
+        SKIPPED.fetch_add(1, Relaxed);
+        return Err(());
+    }
+    let runtime = Arc::clone(&slot);
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
-        Some(flags) => flags,
+        Some(now) => now.flags,
         None => {
             let flags = init_flags(ctx.flags, exposure.is_some());
-            let params = InitParams {
-                output: ctx.output,
-                quality: ctx.quality,
-                flags,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-                temp_buffer_heap: std::ptr::null_mut(),
-                buffer_heap_offset: 0,
-                temp_texture_heap: std::ptr::null_mut(),
-                texture_heap_offset: 0,
-                pipeline_library: std::ptr::null_mut(),
-            };
-            let memory = |when| {
-                if let Some(host) = crate::host::host() {
-                    host.log_video_memory(when);
-                }
-            };
-            memory("right before the XeSS context is initialised");
-            // SAFETY: live XeSS context and stack-owned `InitParams`.
-            let result = unsafe { (api.init)(runtime.handle, &params) };
-            memory("right after the XeSS context is initialised");
+            let quality = wanted.quality;
+            if s.init_refused.as_mut().is_some_and(|refused| refused.holds(quality, flags)) {
+                SKIPPED.fetch_add(1, Relaxed);
+                return Err(());
+            }
+            let result = runtime.initialise(api, ctx.output, quality, flags);
             if result < SUCCESS {
+                s.init_refused = Some(InitRefusal::new(quality, flags, result));
                 once_failed("initialising", result);
                 return Err(());
             }
             tracing::info!(
+                preset = wanted.name,
+                render = format_args!("{}x{}", d.render[0], d.render[1]),
                 init_flags = format_args!("{flags:#x}"),
                 exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
                 auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
@@ -539,7 +819,8 @@ pub(crate) fn dispatch(
                 result = %result_name(result),
                 "XeSS: context initialised"
             );
-            s.initialised = Some(flags);
+            s.init_refused = None;
+            s.initialised = Some(Initialised { preset: wanted, flags });
             flags
         }
     };
@@ -547,18 +828,16 @@ pub(crate) fn dispatch(
         if d.vectors_scale[0].is_finite() && d.vectors_scale[0] != 0.0 { d.vectors_scale[0] } else { 1.0 },
         if d.vectors_scale[1].is_finite() && d.vectors_scale[1] != 0.0 { d.vectors_scale[1] } else { 1.0 },
     ];
-    if s.velocity_scale != scale {
+    update_setting(&mut s.velocity_scale, scale, "velocity scale", |scale| {
         // SAFETY: initialised XeSS context.
-        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
-        s.velocity_scale = scale;
-    }
-    let multiplier =
-        if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 { 1.0 / d.pre_exposure } else { 1.0 };
-    if s.exposure_multiplier != multiplier {
+        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) }
+    });
+    let multiplier = d.pre_exposure.recip();
+    let multiplier = if multiplier.is_finite() && multiplier > 0.0 { multiplier } else { 1.0 };
+    update_setting(&mut s.exposure_multiplier, multiplier, "exposure multiplier", |value| {
         // SAFETY: initialised XeSS context.
-        unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
-        s.exposure_multiplier = multiplier;
-    }
+        unsafe { (api.exposure_multiplier)(runtime.handle, value) }
+    });
     let jitter = if negate_jitter() { [-d.jitter[0], -d.jitter[1]] } else { d.jitter };
     let exposure_texture = if flags & EXPOSURE_SCALE_TEXTURE != 0 {
         match exposure {
@@ -604,6 +883,27 @@ pub(crate) fn dispatch(
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
     s.history_valid = result >= SUCCESS;
     drop(s);
+    drop(slot);
+    // Let Mochi validate the incoming states even on a frame it must skip,
+    // so the next valid frame cannot reuse history across the gap.
+    if result >= SUCCESS && crate::mochi::enabled() {
+        crate::mochi::record(list, crate::mochi::Pass {
+            context: std::ptr::from_ref(ctx) as usize,
+            target: d.output,
+            states: d.states,
+            inputs_aliased: crate::resource::alias_of(d.depth).is_some()
+                || crate::resource::alias_of(d.vectors).is_some(),
+            output,
+            depth,
+            motion: vectors,
+            render: d.render,
+            display: d.upscale,
+            vector_scale: d.vectors_scale,
+            pre_exposure: d.pre_exposure,
+            flags: ctx.flags,
+            reset: actual_reset,
+        });
+    }
     // Restore reactive mask layout before leaving foreign state.
     drop(_restore_reactive);
     state.after_foreign(list);
@@ -637,13 +937,155 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_hold_all_title_ratios_including_ultra_quality_plus() {
-        assert_eq!(preset(1.0).0, 106); // native AA
-        assert_eq!(preset(1.0 / 0.77).0, 105); // ultra quality plus (0.77 -> 1.30x)
-        assert_eq!(preset(1.5).0, 104); // ultra quality (2/3)
-        assert_eq!(preset(1.0 / 0.58).0, 102); // balanced (1.72x)
-        assert_eq!(preset(2.0).0, 102); // performance (1/2)
-        assert_eq!(preset(3.0).0, 100); // ultra performance (1/3)
+    fn rejected_settings_retry_until_accepted_then_skip_redundant_calls() {
+        let mut state = State::default();
+        let scale = [1280.0, -720.0];
+        update_setting(&mut state.velocity_scale, scale, "velocity", |_| -9);
+        assert_eq!(state.velocity_scale, [0.0; 2]);
+        update_setting(&mut state.velocity_scale, scale, "velocity", |_| SUCCESS);
+        assert_eq!(state.velocity_scale, scale);
+        update_setting(&mut state.velocity_scale, scale, "velocity", |_| unreachable!());
+
+        update_setting(&mut state.exposure_multiplier, 1.0, "exposure", |_| SUCCESS);
+        update_setting(&mut state.exposure_multiplier, 0.5, "exposure", |_| -4);
+        assert_eq!(state.exposure_multiplier, 1.0);
+        update_setting(&mut state.exposure_multiplier, 0.5, "exposure", |_| 2);
+        assert_eq!(state.exposure_multiplier, 0.5);
+    }
+
+    #[test]
+    fn runtimes_without_the_native_preset_are_refused() {
+        let version = |major, minor| Version { major, minor, ..Version::default() };
+        assert!(!has_presets(&version(1, 0)) && !has_presets(&version(1, 2)));
+        assert!(has_presets(&version(1, 3)) && has_presets(&version(2, 0)) && has_presets(&version(3, 0)));
+    }
+
+    #[test]
+    fn a_named_folder_becomes_a_full_path() {
+        for folder in ["xess", r" xess\ ", "xess/"] {
+            let file = library_in(folder).expect("a path");
+            let file = std::path::Path::new(&file);
+            assert!(file.is_absolute() && file.ends_with(r"xess\libxess.dll"), "{folder:?}: {file:?}");
+        }
+    }
+
+    #[test]
+    fn sdk_ranges_are_inclusive_and_native_requires_an_exact_match() {
+        let output = [3840, 2160];
+        let mut queries = 0;
+        let supported = presets(output, |quality, min, max| {
+            queries += 1;
+            *max = output;
+            *min = match quality {
+                106 => [1, 1], // even an overly permissive native range is constrained
+                105 => [2954, 1662],
+                104 => [2560, 1440],
+                102 => {
+                    *max = [2240, 1260];
+                    [1920, 1080]
+                }
+                101 => [0, 0], // malformed range
+                _ => return Some(-10), // unsupported preset
+            };
+            Some(SUCCESS)
+        });
+        let at = |render| preset(&supported, output, render).map(|p| p.quality);
+        assert_eq!(at(output), Some(106));
+        assert_eq!(at([3839, 2159]), Some(105));
+        assert_eq!(at([2954, 1662]), Some(105));
+        assert_eq!(at([2880, 1620]), Some(104)); // 1.333x exceeds 1.3x
+        assert_eq!(at([2400, 1350]), None);
+        assert_eq!(at([2240, 1260]), Some(102));
+        assert_eq!(at([1920, 1080]), Some(102));
+        assert_eq!(at([1919, 1079]), None);
+        assert_eq!(queries, 7);
+    }
+
+    #[test]
+    fn sizes_must_fit_the_output_and_preserve_its_shape_after_grid_rounding() {
+        let output = [3840, 2160];
+        let supported = presets(output, |_, _, _| None);
+        let at = |render| preset(&supported, output, render).map(|p| p.quality);
+        assert_eq!(at([1920, 1088]), Some(102));
+        assert_eq!(at([1920, 1072]), Some(101)); // height is below Balanced's minimum
+        for render in [[0, 0], [0, 1080], [3841, 2160], [3840, 2161], [1920, 1440], [1920, 1104], [960, 540]] {
+            assert_eq!(at(render), None, "{render:?}");
+        }
+        let wide = [5120, 1440];
+        let supported = presets(wide, |_, _, _| None);
+        assert!(preset(&supported, wide, [3936, 1104]).is_some());
+        assert!(preset(&supported, wide, [2560, 1440]).is_none());
+    }
+
+    #[test]
+    fn a_render_size_that_moves_up_and_down_does_not_change_the_preset_each_time() {
+        let output = [3840, 2160];
+        let supported = presets(output, |_, _, _| None);
+        let mut current = preset(&supported, output, output).unwrap();
+        let mut changes = 0;
+        for _ in 0..100 {
+            for render in [[3840, 2160], [2560, 1440], [1920, 1080], [2560, 1440]] {
+                if !current.accepts(render) {
+                    let wanted = preset(&supported, output, render).unwrap();
+                    current = current.replacement(&supported, render, wanted);
+                    changes += 1;
+                }
+            }
+        }
+        assert_eq!((current.quality, changes), (102, 2));
+        let fixed = preset(&supported, output, [2954, 1662]).unwrap();
+        let native = preset(&supported, output, output).unwrap();
+        assert_eq!(fixed.replacement(&supported, output, native).quality, 104);
+    }
+
+    #[test]
+    fn pipelines_are_built_early_only_with_the_flags_of_the_initialisation() {
+        for exposure in [false, true] {
+            assert_eq!(prebuild_flags(0x29), Some(init_flags(0x29, exposure)));
+        }
+        assert_eq!(prebuild_flags(FFX_HDR | FFX_DEPTH_INVERTED), None);
+    }
+
+    #[test]
+    fn refused_initialisation_is_not_repeated_every_frame() {
+        // Invalid argument: never again, unless asked with something else.
+        let mut refused = InitRefusal::new(106, 0x102, -4);
+        assert!((0..1000).all(|_| refused.holds(106, 0x102)));
+        assert!(!refused.holds(102, 0x102) && !refused.holds(106, 0x6));
+        // Out of memory: again after a while.
+        let mut refused = InitRefusal::new(106, 0x102, -5);
+        assert!((0..InitRefusal::RETRY).all(|_| refused.holds(106, 0x102)));
+        assert!(!refused.holds(106, 0x102));
+        // In progress: at once.
+        assert!(!InitRefusal::new(106, 0x102, -9).holds(106, 0x102));
+    }
+
+    #[test]
+    fn unavailable_query_uses_strict_integer_bounds_and_rejects_beyond_three_times() {
+        let output = [3840, 2160];
+        let supported = presets(output, |_, _, _| Some(-7));
+        let at = |render| preset(&supported, output, render).map(|p| p.quality);
+        assert_eq!(at(output), Some(106));
+        assert_eq!(at([2954, 1662]), Some(105));
+        assert_eq!(at([2560, 1440]), Some(104));
+        assert_eq!(at([2544, 1424]), Some(103));
+        assert_eq!(at([2224, 1248]), Some(102));
+        assert_eq!(at([1920, 1080]), Some(102));
+        assert_eq!(at([1280, 720]), Some(100));
+        assert_eq!(at([1279, 720]), None);
+        let output = [2560, 1440];
+        let fallback = presets(output, |_, _, _| None);
+        assert!(preset(&fallback, output, [853, 480]).is_none());
+        // A runtime can explicitly support a rounded-down minimum.
+        let queried = presets(output, |quality, min, max| {
+            if quality != 100 {
+                return Some(-10);
+            }
+            *min = [853, 480];
+            *max = output;
+            Some(SUCCESS)
+        });
+        assert!(preset(&queried, output, [853, 480]).is_some());
     }
 
     #[test]

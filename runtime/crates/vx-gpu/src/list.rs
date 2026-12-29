@@ -297,12 +297,21 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// All parts in recording order. Queue planning and synchronous execution
 /// finish using the returned references before the title can reset the list.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    let mut hosts = Vec::new();
+    append_host_lists(this, &mut hosts);
+    hosts
+}
+
+/// Append the borrowed parts and read the setup flag from that same recording.
+/// As for host_lists_of, the caller finishes before the title may reset it.
+pub(crate) fn append_host_lists<'a>(this: This, hosts: &mut Vec<&'a crate::host::HostList>) -> bool {
     if this.is_null() {
-        return Vec::new();
+        return false;
     }
     let mut list = locked_recording(this);
     list.borrowed = true;
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect()
+    hosts.extend(list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host));
+    list.syncs != 0
 }
 
 /// Visits every host list of `this` in order without heap allocation, stopping
@@ -321,12 +330,6 @@ pub(crate) fn for_each_host_list(this: This, mut f: impl FnMut(&crate::host::Hos
         return f(host);
     }
     true
-}
-
-/// Whether submission of this title list orders the whole batch behind
-/// earlier work on the other host queue (`sendprep`).
-pub(crate) fn has_setup_sync(this: This) -> bool {
-    !this.is_null() && locked_recording(this).syncs != 0
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -1302,6 +1305,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
+        // Aliasing: another resource's memory may be the depth texture's.
+        // Placed after `host_barrier` so any in-batch `kind == 0` transitions
+        // (`title_transition` -> `twin_out`) flush first, matching host order.
+        if barriers.iter().any(|b| b.kind == 1) {
+            list.twin_aliasing_barrier();
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1338,8 +1347,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
+    uses_sub(list, resource, state, crate::barriers::WHOLE);
+}
+
+/// Subresource-scoped variant of [`uses`] (`sub` names the subresource range
+/// touched when `state` writes a depth texture).
+#[cfg_attr(feature = "diagnostics", track_caller)]
+pub(crate) fn uses_sub(list: &crate::host::HostList, resource: This, state: u32, sub: [u32; 6]) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
+        list.uses_sub(resource, &copy, state, sub);
     }
 }
 
@@ -1696,7 +1712,12 @@ extern "system" fn copy_texture_region(
         }
         from.resource = texture.as_raw().cast_const().cast();
     }
-    uses(list, dst.resource, COPY_DEST);
+    let dst_sub_range = if dst.kind == 0 {
+        [dst.footprint.offset as u32, 0, 0, 0, 0, 0]
+    } else {
+        crate::barriers::WHOLE
+    };
+    uses_sub(list, dst.resource, COPY_DEST, dst_sub_range);
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
@@ -2043,7 +2064,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
-        uses(list, dst, RESOLVE_DEST);
+        uses_sub(list, dst, RESOLVE_DEST, [dst_sub, 0, 0, 0, 0, 0]);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
@@ -2186,7 +2207,7 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
-    uses(list, record.resource, DEPTH_WRITE);
+    uses_sub(list, record.resource, DEPTH_WRITE, record.dsv_subresource_range());
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

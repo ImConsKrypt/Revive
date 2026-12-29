@@ -305,6 +305,18 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// The settings poll is not the window thread. Only notify a foreground
+/// window we hooked, even if the player has never captured the mouse.
+pub(super) fn post_to_foreground_title(message: u32, wparam: WPARAM) {
+    // SAFETY: query only. A window destroyed before delivery drops the post.
+    let hwnd = unsafe { wm::GetForegroundWindow() };
+    if message != 0 && !hwnd.is_null()
+        && TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize))
+    {
+        unsafe { wm::PostMessageW(hwnd, message, wparam, 0) };
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -339,7 +351,7 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        return isize::from(message == wm::WM_SETCURSOR);
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,32 +416,47 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "VICTORYX_RELAUNCHED_FROM";
 
-/// Starts `revive-runtime` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
-pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+/// Both title relaunches and menu restarts need to wait for this process
+/// to release its cache writers. Give the child a wait-only handle and the
+/// original output streams, which outlive our relay.
+pub(crate) fn spawn_replacement(
+    mut command: std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+
     let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
+    // SAFETY: duplicate the current process pseudo-handle into our own process.
     let duplicated = unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
             GetCurrentProcess(),
             GetCurrentProcess(),
             &mut me,
-            0,
+            PROCESS_SYNCHRONIZE,
             1,
-            DUPLICATE_SAME_ACCESS,
+            0,
         )
-    } != 0;
+    };
+    if duplicated == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful call returned a new, owned, inheritable handle.
+    // Keep our copy alive through spawn and close it on either outcome.
+    let parent = unsafe { OwnedHandle::from_raw_handle(me) };
+    command.env(RELAUNCHED_FROM, (parent.as_raw_handle() as usize).to_string());
+    vx_core::stdio::give_originals(&mut command);
+    command.spawn()
+}
+
+/// Starts `revive-runtime` again with `args` (after the title has suspended); the
+/// new process waits until this one has ended.
+pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        // The new process outlives our output relay: it gets the originals.
-        vx_core::stdio::give_originals(&mut command);
-        command.spawn()
+        spawn_replacement(command)
     });
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
@@ -456,6 +483,36 @@ pub fn wait_for_previous() {
         WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_can_wait_for_its_parent() {
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const CHILD: &str = "REVIVE_TEST_REPLACEMENT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let handle = std::env::var(RELAUNCHED_FROM).unwrap().parse::<usize>().unwrap() as HANDLE;
+        // SAFETY: this test child received its own copy of the process handle.
+        // Our parent is waiting for us, so a valid handle must be unsignalled.
+        let result = unsafe { WaitForSingleObject(handle, 0) };
+        assert_eq!(result, WAIT_TIMEOUT);
+        // SAFETY: this is the child's only use of its inherited handle.
+        unsafe { CloseHandle(handle) };
+        println!("replacement handle verified");
+        return;
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "modules::lifecycle::replacement_can_wait_for_its_parent", "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped());
+    let output = spawn_replacement(command).unwrap().wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("replacement handle verified"));
 }
 
 fn end() {

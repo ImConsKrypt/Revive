@@ -34,6 +34,7 @@ use windows::core::{GUID, Interface};
 const FG_DLL: &str = "libxess_fg.dll";
 const XELL_DLL: &str = "libxell.dll";
 const SUCCESS: i32 = 0;
+const INVALID_ARGUMENT: i32 = -4;
 
 // xefg_swapchain.h / xefg_swapchain_d3d12.h (XeSS SDK 3.0.2) + xell.h.
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
@@ -426,6 +427,58 @@ fn update_ui_composition(
     Some(true)
 }
 
+/// Generated frames per rendered frame, as the SDK actually runs them.
+struct Interpolation {
+    max: u32,
+    /// Starts at the init maximum, as the SDK does; `None` while that maximum
+    /// is unknown, so the first request is always made.
+    active: Option<u32>,
+    /// Last refused count: changing it can compile shaders, so the same
+    /// request is not repeated every frame.
+    refused: Option<u32>,
+    /// A non-argument error made the SDK disable generation; only a new swap
+    /// chain recovers it (`xefg_swapchain.h`).
+    broken: bool,
+}
+
+impl Interpolation {
+    /// `supported` comes from the SDK properties, when they could be read;
+    /// `init_limit` is what the swap chain was initialized with, which later
+    /// requests may not exceed.
+    fn new(supported: Option<u32>, init_limit: u32) -> Self {
+        // Not clamped to our own 4x limit: the SDK may start above it.
+        let active = if init_limit == 1 { Some(1) } else { supported.map(|n| n.min(init_limit)) };
+        Self { max: active.unwrap_or(1).clamp(1, 3), active, refused: None, broken: false }
+    }
+
+    /// Active multiplier for the log, 0 when unknown.
+    fn multiplier(&self) -> u32 {
+        self.active.map_or(0, |frames| frames + 1)
+    }
+
+    /// Asks for `wanted` generated frames when that is a new request. Only an
+    /// invalid argument leaves the swap chain usable; the SDK header requires
+    /// reinitialization after every other error.
+    fn request(&mut self, wanted: u32, set: impl FnOnce(u32) -> i32) -> Result<(), i32> {
+        let wanted = wanted.clamp(1, self.max);
+        if self.broken || self.refused == Some(wanted) {
+            return Ok(());
+        }
+        self.refused = None;
+        if self.active == Some(wanted) {
+            return Ok(());
+        }
+        let code = set(wanted);
+        if code >= SUCCESS {
+            self.active = Some(wanted);
+            return Ok(());
+        }
+        self.refused = Some(wanted);
+        self.broken = code != INVALID_ARGUMENT;
+        Err(code)
+    }
+}
+
 #[derive(Default)]
 struct Completion {
     value: u64,
@@ -497,8 +550,7 @@ pub(crate) struct Presentation {
     completion: Completion,
     enabled: bool,
     ui_composition: bool,
-    max_interpolated: u32,
-    active_interpolated: u32,
+    interpolation: Interpolation,
     id: u32,
     slept: Option<u32>,
     last_frame: Option<u64>,
@@ -642,8 +694,7 @@ impl Presentation {
             completion: Completion::default(),
             enabled: false,
             ui_composition: false,
-            max_interpolated: 1,
-            active_interpolated: 1,
+            interpolation: Interpolation::new(None, 1),
             id: 1,
             slept: None,
             last_frame: None,
@@ -666,6 +717,7 @@ impl Presentation {
             pipeline_library: null_mut(),
             ui_mode: ui_mode(api.set_ui_composition.is_some()),
         };
+        let mut init_limit = u32::MAX;
         let mut chain = null_mut();
         // SAFETY: live handles, swap-chain desc, queue, factory, and params.
         let code = unsafe {
@@ -677,7 +729,8 @@ impl Presentation {
                 if code < SUCCESS {
                     // Older/non-Intel DLLs may reject `u32::MAX`; retry with 1 interpolated frame (2x).
                     let mut p2 = params;
-                    p2.max_interpolated_frames = 1;
+                    init_limit = 1;
+                    p2.max_interpolated_frames = init_limit;
                     code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &p2);
                 }
             }
@@ -695,34 +748,57 @@ impl Presentation {
             tracing::warn!(code, "XeFG: proxy swap chain initialization failed");
             return None;
         }
-        let mut max_interp = 1u32;
+        // SAFETY: SDK handed us an owned COM reference to `IDXGISwapChain4`.
+        // Declared after `made`, so failure paths release it before `made`
+        // destroys the XeFG context.
+        let chain = unsafe { IDXGISwapChain4::from_raw(chain) };
+        let mut supported = None;
         if let Some(get_props) = api.properties {
             let mut props = Properties::default();
             // SAFETY: initialized XeFG handle and valid out-struct.
             if unsafe { get_props(fg, &mut props) } == SUCCESS && props.max_supported_interpolations > 0 {
-                max_interp = props.max_supported_interpolations.min(3);
+                supported = Some(props.max_supported_interpolations);
             }
         }
-        made.max_interpolated = max_interp;
-        MAX_INTERPOLATED.store(max_interp, Ordering::Relaxed);
+        made.interpolation = Interpolation::new(supported, init_limit);
+        MAX_INTERPOLATED.store(made.interpolation.max, Ordering::Relaxed);
         let desired_mult = target_multiplier().max(2);
-        let desired_interp = (desired_mult - 1).min(max_interp);
-        if let Some(set_interp) = api.set_interpolated {
-            // SAFETY: initialized XeFG handle.
-            unsafe { set_interp(fg, desired_interp) };
+        made.request_interpolation(desired_mult - 1);
+        if made.interpolation.broken {
+            tracing::warn!("XeFG: interpolation setup failed; discarding the proxy swap chain");
+            return None;
         }
-        made.active_interpolated = desired_interp;
-        // SAFETY: SDK handed us an owned COM reference to `IDXGISwapChain4`.
-        let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
+        let proxy = chain.cast().ok()?;
         READY.store(true, Ordering::Release);
         tracing::info!(
             version = VERSION.get().map_or("?", String::as_str),
             requested = desired_mult,
-            max_multiplier = max_interp + 1,
-            active_multiplier = desired_interp + 1,
+            max_multiplier = made.interpolation.max + 1,
+            active_multiplier = made.interpolation.multiplier(),
             "XeFG: proxy swap chain initialized"
         );
         Some((proxy, made))
+    }
+
+    /// Applies a changed multiplier; an unrecoverable refusal falls back to
+    /// native presentation until the swap chain is recreated.
+    fn request_interpolation(&mut self, wanted: u32) {
+        let Some(set) = self.api.set_interpolated else {
+            // Without the export the SDK stays at its init maximum.
+            return;
+        };
+        let fg = self.fg;
+        // The SDK reallocates its own resources and only forbids racing this
+        // call with init or destroy, so generation may stay enabled.
+        // SAFETY: initialized XeFG handle, serialized under the presenter lock.
+        let result = self.interpolation.request(wanted, |count| unsafe { set(fg, count) });
+        if let Err(code) = result {
+            self.diagnostic("interpolated frame count", code);
+            if self.interpolation.broken {
+                READY.store(false, Ordering::Release);
+                INITIALIZATION_FAILED.store(true, Ordering::Release);
+            }
+        }
     }
 
     fn enable(&mut self, on: bool) -> bool {
@@ -793,18 +869,11 @@ impl Presentation {
                 (self.api.xell_marker)(self.xell, self.id, marker);
             }
         }
-        if let Some(input) = input {
-            // Update requested multiplier dynamically if user changed 2x..4x.
-            let want_mult = target_multiplier().max(2);
-            let want_interp = (want_mult - 1).min(self.max_interpolated);
-            if want_interp != self.active_interpolated
-                && let Some(set_interp) = self.api.set_interpolated
-            {
-                // SAFETY: live XeFG handle.
-                if unsafe { set_interp(self.fg, want_interp) } == SUCCESS {
-                    self.active_interpolated = want_interp;
-                }
-            }
+        if input.is_some() {
+            // Follows the user's 2x..4x choice.
+            self.request_interpolation(target_multiplier().max(2) - 1);
+        }
+        if let Some(input) = input.filter(|_| !self.interpolation.broken) {
             let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
             let tag = |kind, resource: &ID3D12Resource, size| ResourceData {
                 kind,
@@ -914,7 +983,7 @@ impl Presentation {
             && status.frame_gen_result == SUCCESS
             && status.is_frame_gen_enabled != 0
         {
-            status.frames_presented.saturating_sub(1).min(self.max_interpolated)
+            status.frames_presented.saturating_sub(1).min(self.interpolation.max)
         } else {
             0
         };
@@ -928,7 +997,7 @@ impl Presentation {
         if generated > 0 && !self.logged_presents {
             tracing::info!(
                 frames_presented = status.frames_presented,
-                requested_multiplier = self.active_interpolated + 1,
+                active_multiplier = self.interpolation.multiplier(),
                 "XeFG: SDK reported generated frames"
             );
             self.logged_presents = true;
@@ -952,6 +1021,74 @@ mod tests {
         assert_eq!(parse_env_multiplier(Some(" 3x ")), 3);
         assert_eq!(parse_env_multiplier(Some("4X")), 4);
         assert_eq!(parse_env_multiplier(Some("5")), 0);
+    }
+
+    #[test]
+    fn interpolation_never_exceeds_the_initialized_limit() {
+        // The init retry asks for one frame although the GPU supports three.
+        let mut frames = Interpolation::new(Some(3), 1);
+        assert_eq!(frames.request(3, |_| unreachable!()), Ok(()));
+        assert_eq!((frames.active, frames.max), (Some(1), 1));
+        assert_eq!(Interpolation::new(Some(3), u32::MAX).max, 3);
+        assert_eq!(Interpolation::new(None, u32::MAX).max, 1);
+    }
+
+    #[test]
+    fn interpolation_starts_at_the_init_maximum_without_a_redundant_request() {
+        let mut frames = Interpolation::new(Some(3), u32::MAX);
+        assert_eq!(frames.multiplier(), 4);
+        assert_eq!(frames.request(3, |_| unreachable!()), Ok(()));
+        assert_eq!(frames.request(1, |_| SUCCESS), Ok(()));
+        assert_eq!(frames.multiplier(), 2);
+    }
+
+    #[test]
+    fn unknown_or_larger_init_maximum_is_still_lowered() {
+        for supported in [None, Some(5)] {
+            let mut frames = Interpolation::new(supported, u32::MAX);
+            let asked = Cell::new(0);
+            let set = |count| {
+                asked.set(count);
+                SUCCESS
+            };
+            assert_eq!(frames.request(3, set), Ok(()));
+            assert_eq!(asked.get(), frames.max);
+            assert_eq!(frames.active, Some(frames.max));
+        }
+    }
+
+    #[test]
+    fn only_an_invalid_argument_is_recoverable() {
+        // Every other error code in `xefg_swapchain.h`.
+        for code in (-21..=-1).chain([-1000]) {
+            let mut frames = Interpolation::new(Some(3), u32::MAX);
+            assert_eq!(frames.request(1, |_| code), Err(code));
+            assert_eq!(frames.broken, code != INVALID_ARGUMENT, "{code}");
+        }
+    }
+
+    #[test]
+    fn refused_interpolation_is_not_recorded_as_applied_or_repeated_each_frame() {
+        let mut frames = Interpolation::new(Some(3), u32::MAX);
+        assert_eq!(frames.request(1, |_| INVALID_ARGUMENT), Err(INVALID_ARGUMENT));
+        assert_eq!(frames.active, Some(3), "the SDK keeps its init maximum");
+        assert_eq!(frames.request(1, |_| unreachable!()), Ok(()));
+        assert_eq!(frames.request(2, |_| 2), Ok(()), "warnings are applied");
+        assert_eq!(frames.active, Some(2));
+        assert_eq!(frames.request(1, |_| SUCCESS), Ok(()), "a new choice is asked again");
+        assert_eq!(frames.active, Some(1));
+        assert_eq!(frames.request(1, |_| unreachable!()), Ok(()));
+        assert!(!frames.broken);
+    }
+
+    #[test]
+    fn device_error_stops_interpolation_until_the_swap_chain_is_recreated() {
+        let mut frames = Interpolation::new(Some(3), u32::MAX);
+        assert_eq!(frames.request(1, |_| SUCCESS), Ok(()));
+        assert_eq!(frames.request(3, |_| -5), Err(-5));
+        assert!(frames.broken);
+        assert_eq!(frames.active, Some(1));
+        assert_eq!(frames.request(2, |_| unreachable!()), Ok(()));
     }
 
     #[test]

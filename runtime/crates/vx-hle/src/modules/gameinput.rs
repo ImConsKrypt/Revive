@@ -42,6 +42,11 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Avoid enumerating HID devices on each press in the controller menu.
+pub(crate) fn playstation_connected() -> bool {
+    playstation::connected_now()
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` camera hooks installed even under `VICTORYX_CONTROLS=pad`.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
@@ -126,6 +131,47 @@ pub fn dualsense_haptics_live() -> bool {
 /// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
 pub fn set_dualsense_haptics_gain_db(db: f32) {
     haptics::set_gain_db(db);
+}
+
+/// Set the speaker volume without changing haptic gain. Zero mutes, and
+/// None restores the link's original volume (including any Bluetooth preset).
+pub fn set_dualsense_speaker_volume(percent: Option<u8>) {
+    haptics::set_speaker_volume(percent);
+}
+
+/// The speaker's level now, in percent. In Auto it is the connection's own:
+/// full over USB, the startup preset over Bluetooth.
+pub fn dualsense_speaker_volume() -> u8 {
+    haptics::output_volume()
+}
+
+/// Whether the game can currently route speech to a controller. A muted
+/// speaker remains available so the player can turn its volume back up.
+pub(crate) fn dualsense_speaker_available() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::speaker_available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Routes calls and police radio to the DualSense's speaker, beside the
+/// haptics hook of [`install_dualsense_triggers`] (nothing without it).
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1 (its hash checked) and no
+/// title thread runs yet.
+pub(crate) unsafe fn install_controller_speaker(base: usize) {
+    #[cfg(windows)]
+    // SAFETY: the caller's promise.
+    unsafe {
+        haptics::install_speaker(base)
+    };
+    #[cfg(not(windows))]
+    let _ = base;
 }
 
 /// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
@@ -246,10 +292,14 @@ struct PadState {
 impl PadState {
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
+        self.active_above(0.25)
+    }
+
+    fn active_above(&self, threshold: f32) -> bool {
         self.buttons != 0
             || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
                 .iter()
-                .any(|v| v.abs() > 0.25)
+                .any(|v| v.abs() > threshold)
     }
 }
 
@@ -532,17 +582,105 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+// Render the hint from the same poll that accepts the shortcut. No title
+// memory or controller queries are needed on the rendering thread.
+static PAUSE_HINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn pause_menu_shortcut_visible() -> bool {
+    PAUSE_HINT.load(Ordering::Relaxed) && !crate::settings::is_open()
+}
+
+/// Require a neutral pair of stick buttons on this pad since entering pause,
+/// reconnecting or returning from the overlay. In particular, holding the
+/// game's special ability buttons across those transitions must not toggle it.
+fn pause_shortcut(ready: &AtomicU32, available: bool, pads: &[Option<PadState>; PADS]) -> bool {
+    const BOTH: u32 = LEFT_STICK | RIGHT_STICK;
+    let previous = ready.load(Ordering::Relaxed);
+    let mut next = 0;
+    let mut open = false;
+    if available {
+        for (slot, pad) in pads.iter().enumerate() {
+            let Some(pad) = pad else { continue };
+            let bit = 1 << slot;
+            match pad.buttons & BOTH {
+                0 => next |= bit,
+                BOTH => open |= previous & bit != 0 && pad.buttons == BOTH,
+                _ => next |= previous & bit,
+            }
+        }
+    }
+    if previous != next {
+        ready.store(next, Ordering::Relaxed);
+    }
+    open
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], ready: &AtomicU32, busy: bool) -> bool {
     use crate::settings as menu;
-    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    if pads.iter().flatten().any(|pad| pad.active_above(0.5)) {
+        mouse::pad_navigation();
+    }
+    let (mut held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    let available = !busy
+        && !menu::is_open()
+        && pads.iter().any(Option::is_some)
+        && (crate::vehicle::player_paused() || crate::mapmouse::map_open_seen())
+        && host::focused();
+    PAUSE_HINT.store(available, Ordering::Relaxed);
+    if pause_shortcut(ready, available, pads) {
+        held |= menu::PAUSE_ENTRY;
+    }
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+#[cfg(test)]
+#[test]
+fn pause_shortcut_requires_a_fresh_same_pad_chord_and_never_steals_gameplay() {
+    let ready = AtomicU32::new(0);
+    let poll = |active, first, second| {
+        let pad = |buttons| Some(PadState { buttons, ..Default::default() });
+        pause_shortcut(&ready, active, &[pad(first), pad(second), None, None])
+    };
+    let both = LEFT_STICK | RIGHT_STICK;
+    assert!(!poll(false, 0, 0));
+    assert!(!poll(false, both, 0));
+    assert!(!poll(true, both, 0)); // held when opening pause
+    assert!(!poll(true, 0, 0));
+    assert!(!poll(true, LEFT_STICK, RIGHT_STICK)); // two different pads
+    assert!(poll(true, both, 0));
+    assert!(!poll(true, both, 0));
+    assert!(!poll(true, RIGHT_STICK, 0));
+    assert!(!poll(true, both, 0));
+    assert!(!poll(true, 0, both | X)); // no other action on the same pad
+    assert!(!poll(true, 0, both));
+    assert!(!poll(true, 0, 0));
+    assert!(!pause_shortcut(&ready, true, &[None; PADS]));
+    assert!(!poll(true, 0, both)); // reconnect while held
+    assert!(!poll(true, 0, 0));
+    assert!(poll(true, 0, both));
+    assert!(!poll(false, 0, 0)); // overlay open or focus lost
+    assert!(!poll(true, both, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn pad_cursor_intent_ignores_drift_but_counts_buttons_and_both_sticks() {
+    assert!(!PadState { left_x: 0.5, right_y: -0.5, ..Default::default() }.active_above(0.5));
+    for pad in [
+        PadState { buttons: MENU, ..Default::default() },
+        PadState { left_x: -0.51, ..Default::default() },
+        PadState { right_y: 0.51, ..Default::default() },
+        PadState { right_trigger: 0.51, ..Default::default() },
+    ] {
+        assert!(pad.active_above(0.5));
+    }
 }
 
 #[cfg(test)]
@@ -826,6 +964,8 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
+    /// One bit per physical slot, updated by the input poller.
+    pause_ready: AtomicU32,
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
@@ -865,6 +1005,7 @@ impl Hub {
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
+            pause_ready: AtomicU32::new(0),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
@@ -930,7 +1071,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, keys, trainer_active) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -946,14 +1087,15 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, keys, held_by_trainer != 0)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || vx_gpu::pipeline::holding_input();
+        let warming = vx_gpu::pipeline::holding_input();
+        let blocked = menu_input(&pads, &keys, &self.pause_ready, trainer_active || warming) || warming;
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         // The map or the F10 menu opened while captured: the title's window lets
         // the mouse go (with the raw input on its own thread, `crate::rawmouse`).
@@ -1965,7 +2107,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

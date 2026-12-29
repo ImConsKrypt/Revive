@@ -80,18 +80,32 @@ pub(crate) fn max_1d_dispatch(device: &ID3D12Device) -> u32 {
     MAX_1D_DISPATCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether `VICTORYX_INDIRECT_SPLIT=1` forces the legacy 65,535-group split
+/// even when the device reports a larger `D3D12_OPTIONS22::Max1DDispatchSize`.
+pub(crate) fn force_indirect_split() -> bool {
+    static FORCE_SPLIT: OnceLock<bool> = OnceLock::new();
+    *FORCE_SPLIT.get_or_init(|| {
+        std::env::var("VICTORYX_INDIRECT_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+/// Whether a 1D dispatch (`y <= 1 && z <= 1`) of `groups_x` groups fits
+/// natively in `D3D12_OPTIONS22::Max1DDispatchSize` without splitting.
+pub(crate) fn native_1d_fits(device: &ID3D12Device, groups_x: u32) -> bool {
+    !force_indirect_split() && groups_x <= max_1d_dispatch(device)
+}
+
 /// Whether the host device's `Max1DDispatchSize` is large enough to run all
 /// 1D indirect dispatches natively without injecting a compute clamp pass and
-/// 2-part split (`VICTORYX_INDIRECT_SPLIT=1` forces the legacy split).
+/// multi-part split (`VICTORYX_INDIRECT_SPLIT=1` forces the legacy split).
+#[allow(dead_code)]
 pub(crate) fn skip_indirect_split(device: &ID3D12Device) -> bool {
-    static FORCE_SPLIT: OnceLock<bool> = OnceLock::new();
-    if *FORCE_SPLIT.get_or_init(|| {
-        std::env::var("VICTORYX_INDIRECT_SPLIT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
-    }) {
+    if force_indirect_split() {
         return false;
     }
-    // Every `indirect::OVER` shader dispatches at most ~129,600 1D groups at 4K
-    // (115,200 at 1440p); require at least 262,144 to leave headroom.
+    // `indirect::OVER` shaders dispatch up to 129,600 1D groups (`Tile8x8` /
+    // `Tile16x16x4`) and 259,200 1D groups (`FinalGather` `Tile16x16x8`) at
+    // native 4K (115,200 at 1440p); require at least 262,144 to cover all.
     max_1d_dispatch(device) >= 262_144
 }
 

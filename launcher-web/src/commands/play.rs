@@ -17,35 +17,33 @@ use crate::settings::{ConsoleChoice, DisplayChoice};
 /// What was found on this PC and what it led to: (what, found, decision, fine).
 fn why_rows(c: &Core) -> Vec<Value> {
     let mut out = Vec::new();
-    let rec = crate::recommend::settings(&c.hw, false);
-    let get = |k: &str| rec.iter().find(|(x, _)| *x == k).map(|(_, v)| *v).unwrap_or("default");
-    match c.hw.gpu() {
-        Some(g) => out.push(json!(["Graphics", format!("{} · {}", g.name, hw::gib(g.dedicated_vram)),
-            format!("{} upscaling, {} quality", crate::gamepage::pretty_choice(get("upscaler")), get("upscaler_mode")), true])),
-        None => out.push(json!(["Graphics", "No graphics card found", "Settings stay at the game's own", false])),
+    let tune = crate::recommend::auto_tune(&c.hw, &c.d.facts);
+    let get = |k: &str| tune.settings.iter().find(|(x, _)| *x == k).map(|(_, v)| *v).unwrap_or("default");
+    let scale = match get("upscaler") {
+        "off" => "Game upscaling from two thirds resolution".to_owned(),
+        u => format!("{} · {}", crate::gamepage::pretty_choice(u), crate::gamepage::pretty_choice(get("upscaler_mode"))),
+    };
+    if let Some(g) = c.hw.gpu() {
+        out.push(json!(["Graphics", format!("{} · {}", g.name, hw::gib(g.dedicated_vram)), scale, true]));
+    } else {
+        out.push(json!(["Graphics", "No graphics card found", "Settings unchanged", false]));
+        return out;
     }
-    let cpu = &c.hw.cpu;
-    let x3d = if cpu.vcache().is_some() { " · 3D V-Cache" } else { "" };
-    out.push(json!(["Processor", format!("{} cores, {} threads{x3d}", cpu.physical_cores, cpu.logical_processors),
-        "Game threads kept on the fast cores", true]));
-    let small_page_file = crate::recommend::pc_warnings(&c.hw)
-        .iter()
-        .any(|w| w.starts_with("Windows' page file"));
+    out.push(json!(["Processor", format!("{} cores, {} threads", c.hw.cpu.physical_cores, c.hw.cpu.logical_processors),
+        format!("Target {} fps without frame generation", tune.fps), true]));
     out.push(json!(["Memory", hw::gib(c.hw.memory.total_bytes),
-        if small_page_file { "A larger page file is advised (Tools > This PC)" } else { "Enough for the full stream budget" },
-        !small_page_file]));
+        format!("Textures · {}", get("texture_detail")), true]));
     if let Some(m) = c.hw.monitor {
         out.push(json!(["Screen", format!("{}x{} · {} Hz", m.width, m.height, m.refresh_hz),
-            if m.width >= 3200 { "Balanced upscaling for 4K" } else { "Upscaling quality by the card's memory" }, true]));
+            format!("Output · {}", get("resolution")), true]));
     }
-    let console = c.d.plan.decisions.console.name();
-    out.push(json!(["Console", if c.user.console == ConsoleChoice::Auto { "Auto".to_owned() } else { console.to_owned() },
-        format!("The game runs as a {console}"), true]));
+    out.push(json!(["Console", if tune.series_s { "Series S" } else { "Series X" },
+        format!("Global illumination · {}", get("global_illumination_quality")), true]));
     out
 }
 
 pub fn view(c: &mut Core) -> Value {
-    let blockers = c.blockers();
+    let blockers = crate::session::launch_blockers(&c.d);
     let running = c.running();
     let first = !c.cache_filled();
     let info = c.game_info();
@@ -68,6 +66,8 @@ pub fn view(c: &mut Core) -> Value {
     let ready = blockers.is_empty();
     let detected = c.user.detected_at.is_some();
     let played_once = c.state.launches > 0;
+    let fresh = !detected && !played_once && !c.game_page.dirty()
+        && crate::core::first_tune(&c.hw, &c.user, &c.state, &c.d).is_some();
     let desc1 = if ready {
         "Found: the launcher knows where your game is.".to_owned()
     } else if found {
@@ -75,12 +75,16 @@ pub fn view(c: &mut Core) -> Value {
     } else {
         format!("Choose {} in your own copy of the game.", crate::settings::GAME_EXE)
     };
-    let runs = c.runs().to_vec();
-    let played = crate::runs::play_time(&runs);
+    let runs = c.runs();
+    let played = crate::runs::play_time(runs);
+    // Only the run stamps cross the bridge. A page refresh never parses the logs.
+    let sessions: Vec<_> = runs.iter().take(RECENT_RUNS)
+        .map(|r| json!({"started": r.started, "modified": r.last_write}))
+        .collect();
     let last = runs.first().map(|r| {
         let (note, crash) = match r.end {
             crate::runs::End::Clean => ("clean exit", false),
-            crate::runs::End::Crash(_) => ("crashed", true),
+            crate::runs::End::Crash(_) | crate::runs::End::HostGpu { .. } => ("crashed", true),
             crate::runs::End::Stopped => ("stopped", false),
             crate::runs::End::Unknown => ("", false),
         };
@@ -91,20 +95,26 @@ pub fn view(c: &mut Core) -> Value {
             "hover": r.end.text(),
         })
     });
-    let rec = c.recommended_profile();
+    let tune = crate::recommend::auto_tune(&c.hw, &c.d.facts);
     let u = &c.user;
-    let rec_console = (u.console != ConsoleChoice::Auto).then_some("Auto");
-    let rec_cap = (u.frame_rate != 60).then_some("60 fps");
+    let console = if tune.series_s { ConsoleChoice::SeriesS } else { ConsoleChoice::SeriesX };
+    let rec_console = (u.console != console).then_some(if tune.series_s { "Series S" } else { "Series X" });
+    let rec_cap = (u.frame_rate != tune.fps).then(|| format!("{} fps", tune.fps));
     let frame_rates: Vec<Value> = crate::settings::FRAME_RATES
         .iter()
-        .map(|&r| json!({"v": r.to_string(), "label": match r { 0 => "Game menu (F10)".to_owned(), 60 => "60 fps (recommended)".to_owned(), n => format!("{n} fps") }}))
+        .map(|&r| json!({"v": r.to_string(), "label": match r { 0 => "Game menu (F10)".to_owned(), n if n == tune.fps => format!("{n} fps (recommended)"), n => format!("{n} fps") }}))
         .collect();
     let windows: Vec<Value> = DisplayChoice::ALL
         .iter()
         .map(|&d| json!({"v": display_word(d), "label": display_name(d)}))
         .collect();
+    let why_list = why_rows(c);
+    let hardware = super::warmup::hardware_and_optimizations(c);
+    let seeds = super::warmup::session_seeds_view(c);
     json!({
-        "title": if running { "Game running" } else if !ready { "Almost ready" } else { "Ready to play" },
+        "preparing": c.preparing(),
+        "copying": c.copying(),
+        "title": if c.preparing() { "Preparing pipelines" } else if running { "Game running" } else if !ready { "Almost ready" } else { "Ready to play" },
         "running": running,
         "game_line": game_line,
         // The hero banner: the game's name and folder, and whether its art is there (game_art reads it).
@@ -118,30 +128,35 @@ pub fn view(c: &mut Core) -> Value {
         "warnings": warnings,
         "setup_done": ready && detected && played_once,
         "steps": {
-            "found": found, "ready": ready, "detected": detected, "played": played_once,
+            "found": found, "ready": ready, "detected": detected, "played": played_once, "fresh": fresh,
             "next": if !ready { 0 } else if !detected { 1 } else { 2 },
             "desc1": desc1,
         },
+        "sessions": sessions,
         "stats": {
             "played": if played == 0 { "Not yet".to_owned() } else { crate::runs::duration_text(played) },
             "last": last,
             "first_start": first,
         },
         "why": {
-            "profile": rec.name(),
-            "detected": u.detected_at.map_or("not detected yet".to_owned(), |t| format!("detected {}", crate::runs::ago(t, now))),
-            "rows": why_rows(c),
-            "explain": crate::recommend::explain(&c.hw),
+            "profile": "Auto-tune",
+            "detected": c.user.detected_at.map_or("not detected yet".to_owned(), |t| format!("detected {}", crate::runs::ago(t, now))),
+            "rows": why_list,
+            "explain": tune.reasons.join(" "),
         },
+        "hardware": hardware,
+        "seeds": seeds,
         "launch": {
             "console": console_word(c.user.console),
             "rec_console": rec_console,
+            "tuned_console": console_word(console),
+            "tuned_cap": tune.fps.to_string(),
             "frame_rate": c.user.frame_rate.to_string(),
             "frame_rates": frame_rates,
             "rec_cap": rec_cap,
             "window": display_word(c.user.display_mode),
             "windows": windows,
-            "can_shortcut": ready,
+            "can_shortcut": !c.preparing() && !c.copying() && ready,
         },
         "output": {
             "lines": c.game_log.len(),
@@ -204,6 +219,7 @@ pub fn pick_game_exe(app: State<App>, h: AppHandle) -> Value {
 /// "Detect settings" / "Set up again": reads this PC and applies the profile recommended for it.
 #[tauri::command(async)]
 pub fn detect_settings(app: State<App>, h: AppHandle) -> Value {
+    super::warmup::preflight::invalidate_caches();
     with(&app, &h, |c| {
         c.detect_and_apply();
         view(c)
@@ -249,6 +265,34 @@ pub fn create_shortcut(app: State<App>, h: AppHandle) -> Value {
         c.create_desktop_shortcut();
         view(c)
     })
+}
+
+const RECENT_RUNS: usize = 12;
+
+/// The frontend can request an existing run by its timestamp, never a path.
+/// Resolve under the state mutex and do all file I/O for the report outside it.
+#[tauri::command(async)]
+pub fn run_performance(app: State<App>, h: AppHandle, started: u64) -> Result<Option<Value>, String> {
+    let path = with(&app, &h, |c| {
+        if c.running() {
+            return None;
+        }
+        c.runs().iter().take(RECENT_RUNS)
+            .find(|r| r.started == started)
+            .map(|r| r.path.clone())
+    }).ok_or_else(|| "Session unavailable.".to_owned())?;
+    let Some(p) = crate::performance::read(&path).map_err(|_| "Session unreadable.".to_owned())? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "samples": p.samples, "avg_fps": p.avg_fps, "trend": p.trend,
+        "worst_ms": p.worst_ms, "p95_ms": p.p95_ms, "at_target_percent": p.at_target_percent,
+        "render": p.render, "upscale": p.upscale, "output": p.output, "series": p.series, "target_fps": p.target_fps,
+        "frame_generation": p.frame_generation, "ray_tracing": p.ray_tracing,
+        "pipeline_wait_ms": p.pipeline_wait_ms, "uncached": p.uncached,
+        "mean_draws": p.mean_draws, "peak_local_mib": p.peak_local_mib, "peak_budget_pct": p.peak_budget_pct,
+        "median_busy_pct": p.median_busy_pct, "slow_reports": p.slow_reports,
+    })))
 }
 
 /// The running (or last) game's output.
@@ -300,8 +344,16 @@ fn jpeg_url(img: &image::DynamicImage, quality: u8) -> Option<String> {
 /// backdrop: 480 px wide, blurred and darkened beforehand, so the page needs no live blur.
 fn splash_urls(p: &Path) -> Option<(String, String)> {
     let img = image::open(p).ok()?;
-    let banner = if img.width() > 1600 { img.resize(1600, u32::MAX, FilterType::Triangle) } else { img.clone() };
-    let small = img.resize(480, u32::MAX, FilterType::Triangle).blur(14.0).brighten(-38);
+    // Keep only the banner while blurring. Avoid cloning smaller images
+    // and resampling the original full-resolution splash twice.
+    let banner = if img.width() > 1600 {
+        let resized = img.resize(1600, u32::MAX, FilterType::Triangle);
+        drop(img);
+        resized
+    } else {
+        img
+    };
+    let small = banner.resize(480, u32::MAX, FilterType::Triangle).blur(14.0).brighten(-38);
     Some((jpeg_url(&banner, 85)?, jpeg_url(&small, 80)?))
 }
 
@@ -327,10 +379,10 @@ pub fn game_art(app: State<App>, h: AppHandle) -> Value {
     {
         return v.clone();
     }
-    let splash = info.splash.as_deref().and_then(splash_urls);
+    let (splash, backdrop) = info.splash.as_deref().and_then(splash_urls).unzip();
     let v = json!({
-        "splash": splash.as_ref().map(|s| s.0.clone()),
-        "backdrop": splash.map(|s| s.1),
+        "splash": splash,
+        "backdrop": backdrop,
         "logo": info.logo.as_deref().and_then(logo_url),
     });
     if let Ok(mut art) = ART.lock() {

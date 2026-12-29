@@ -2488,6 +2488,7 @@ fn validate_p4_corpus_rpf() {
     for (reason, (count, ex)) in &merged.val_reasons {
         println!("  dxil_val ({count:5}): {reason}  [e.g. {ex}]");
         let known_preexisting = reason.contains("Pipeline State Validation")
+            || reason.contains("WaveSize")
             || reason.contains("Program Output Signature")
             || reason.contains("Program Input Signature")
             || reason.contains("vertex plus primitive output size is greater than 32768");

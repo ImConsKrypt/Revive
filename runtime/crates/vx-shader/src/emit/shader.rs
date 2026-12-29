@@ -366,6 +366,18 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The mesh programs of this process's translations that `VICTORYX_MESH_OUTPUTS_ONCE` changed
+/// (`bitcode/mesh_once.rs`), and the output writes it took out of them. Each form a program is
+/// finished in counts (a translation may finish two).
+static MESH_ONCE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_ONCE_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`MESH_ONCE_PROGRAMS`].
+pub(super) fn mesh_once_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (MESH_ONCE_PROGRAMS.load(Relaxed), MESH_ONCE_WRITES.load(Relaxed))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -555,6 +567,34 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// `VICTORYX_LDS_HOIST` (off unless asked for): a compute program with no group memory
+    /// of its own keeps the dispatch-invariant values of its loops in it
+    /// (`Module::spill_loop_invariants_to_lds`, which says when and how), at most 1 KiB:
+    /// the `[N x i32]` this then declares. With the fill at the entry, only in a group of
+    /// one host wave: that fill's barrier waits for the group, and the waves of a larger
+    /// group would each wait there for the others.
+    fn stage_loop_invariants(&mut self) {
+        use super::bitcode::opt::{LdsFill, LdsStage, lds_hoist};
+        let (Some(fill), Some(threads)) = (lds_hoist(), self.threads) else {
+            return;
+        };
+        if self.mesh.is_some()
+            || self.geometry.is_some()
+            || self.lds_dwords != 0
+            || self.lds.is_some()
+        {
+            return;
+        }
+        let group: u32 = threads.iter().product();
+        if fill == LdsFill::Entry && group > self.wave_size.unwrap_or(32) {
+            return;
+        }
+        if let Some((lds, dwords)) = self.m.spill_loop_invariants_to_lds(LdsStage::new(fill)) {
+            self.lds = Some(lds);
+            self.lds_dwords = dwords;
+        }
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -1108,7 +1148,8 @@ impl Shader {
         // optimisation (`iceboerg00/larp-amd` `9fc9808c`, GPL-3.0-or-later).
         let amd_heap_forms = super::lower::heap_first_lane_enabled();
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
-        self.m.set_keep_non_uniform(amd_heap_forms);
+        self.m
+            .set_keep_non_uniform(amd_heap_forms || nonuniform::applies_to_current_program());
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`Module::helpers_never_run`, Edynu/larp-amd-rdna `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
@@ -1140,6 +1181,14 @@ impl Shader {
                     self.m.exec_cleanup_after_guards();
                 }
             }
+            // Use the final branches and joins, including any material gates.
+            if self.threads.is_none() && self.mesh.is_none() {
+                self.m.place_stage_inputs(passes);
+            }
+            // Last, on the module as it is written: nothing after it merges or moves a read.
+            if compute {
+                self.stage_loop_invariants();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1160,6 +1209,18 @@ impl Shader {
             }
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
+            }
+        }
+        // `VICTORYX_MESH_OUTPUTS_ONCE`, behind the clean-up, on the program as it is written:
+        // every test of one condition is one value by now, which the pass looks for, and
+        // nothing after it decides anything about the program's arithmetic, so every other
+        // instruction is the one the translation has with the switch off.
+        if self.mesh.is_some() && super::mesh_outputs_once() {
+            let taken = self.m.write_mesh_outputs_once();
+            if taken > 0 {
+                use std::sync::atomic::Ordering::Relaxed;
+                MESH_ONCE_PROGRAMS.fetch_add(1, Relaxed);
+                MESH_ONCE_WRITES.fetch_add(taken as u64, Relaxed);
             }
         }
         if census::wanted() {
@@ -1630,6 +1691,13 @@ impl Shader {
         if super::join_edges() {
             self.m.skip_empty_edges();
         }
+        let current_hash = super::by_hash::current_hash();
+        let nested_joins = kind == 5
+            && super::bitcode::opt::amd_nests_enabled(current_hash)
+            && self.m.nest_joins_checked(
+                super::bitcode::opt::DEFAULT_NEST_WIDTH,
+                current_hash != super::bitcode::opt::ACTIVATE_RAYS,
+            ) > 0;
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         if kind == 0 && super::defer_pixel_discards() {
@@ -1637,8 +1705,8 @@ impl Shader {
         }
         self.m.single_latches(!super::host_native_amd());
         let mut bitcode = self.m.write();
-        if super::dxc_opt_enabled()
-            && let Some(opt_bc) = super::dxc_opt::optimize_bitcode(&bitcode)
+        if !nested_joins
+            && let Some(opt_bc) = super::dxc_opt::optimize_emitted_module(&self.m, &bitcode)
         {
             bitcode = opt_bc;
         }

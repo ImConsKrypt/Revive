@@ -135,14 +135,15 @@ PSOutput main(PSInput inp)
     // Open material CBV (table C + 0x000) and check Kill #1 (grazing-angle / alpha cutoff).
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float2 grazingParams = asfloat(cbC.Load2(min(cbCBase + 160u, RAW_MAX_OFFSET))); // 0xa0: (exp, maxCutoff)
-    const float grazingExp = grazingParams.x;
-    const float maxCutoff  = grazingParams.y;
+    uint4 cb152 = cbC.Load4(min(cbCBase + 152u, RAW_MAX_OFFSET)); // 0x98..0xa4: (fadeEnable, baseCutoff, grazingExp, maxCutoff)
+    const uint  fadeEnable = cb152.x;
+    const float baseCutoff = asfloat(cb152.y);
+    const float grazingExp = asfloat(cb152.z);
+    const float maxCutoff  = asfloat(cb152.w);
 
     [branch]
     if (grazingExp != 0.0f)
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
         float3 dpdx = ddx_coarse(inp.tc11);
         float3 dpdy = ddy_coarse(inp.tc11);
         float3 faceN = safe_normalize(cross(dpdx, dpdy));
@@ -154,218 +155,265 @@ PSOutput main(PSInput inp)
             discard;
         }
     }
-    else
+    else if (baseCutoff != 0.0f)
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
-        [branch]
-        if (baseCutoff != 0.0f)
+        float thresh = min(maxCutoff, baseCutoff);
+        if (thresh > saturate(albedo.a))
         {
-            float thresh = min(maxCutoff, baseCutoff);
-            if (thresh > saturate(albedo.a))
-            {
-                discard;
-            }
+            discard;
         }
     }
 
-    // Object metadata lookup: table B + 0x60 -> table A + 0xb20 -> table A + 0x320.
-    uint propBase;
-    ByteAddressBuffer propBuf = open_raw(tabB, 96u, propBase);
-    uint propIdx = propBuf.Load(raw_off(propBase, 20u));
-
-    uint objTblBase;
-    ByteAddressBuffer objTblBuf = open_raw(tabA, 2848u, objTblBase);
-    uint objPacked = objTblBuf.Load(raw_off(objTblBase, propIdx * 48u + 36u));
-    const uint objOff = (objPacked & 0xffffu) * 76u;
-
-    uint voxCfgBase;
-    ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
-    uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
-
-    uint objVoxBase;
-    ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
-    uint objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
-
-    // Voxel occlusion: skipped by helper/killed lanes (does not feed any derivative).
+    // Per-object metadata lookup & voxel occlusion: skipped by helper/killed lanes
+    // (does not feed any derivative; helper lanes never export).
     float voxOcc = 1.0f;
+    uint objFlags = 2u;
     [branch]
-    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u && !IsHelperLane())
+    if (!IsHelperLane())
     {
-        uint camBase;
-        ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
-        float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
-        float3 relPos = inp.tc4 - camOrigin;
+        uint voxCfgBase;
+        ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
+        uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
+        const bool voxEnabled = ((voxGlobalFlags & 1u) == 1u);
 
-        uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
         [branch]
-        if (volCount > 0u)
+        if (voxEnabled || (fadeEnable != 0u))
         {
-            uint voxDescBase;
-            ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
-            float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
+            uint propBase;
+            ByteAddressBuffer propBuf = open_raw(tabB, 96u, propBase);
+            uint propIdx = propBuf.Load(raw_off(propBase, 20u));
 
-            bool foundVol = false;
-            uint foundBfOff = 0xffffffffu;
-            uint3 foundDims = uint3(0u, 0u, 0u);
-            float3 foundGridPos = float3(0.0f, 0.0f, 0.0f);
-            float foundSdf = 1.0f;
+            uint objTblBase;
+            ByteAddressBuffer objTblBuf = open_raw(tabA, 2848u, objTblBase);
+            uint objPacked = objTblBuf.Load(raw_off(objTblBase, propIdx * 48u + 36u));
+            const uint objOff = (objPacked & 0xffffu) * 76u;
 
-            for (uint vi = 0u; vi < volCount; ++vi)
-            {
-                uint volIdx = objVoxBuf.Load(raw_off(objVoxBase, objOff + 4u + (vi << 2u)));
-                uint volOff = volIdx * 84u;
-
-                uint bfByteOff = voxDescBuf.Load(raw_off(voxDescBase, volOff));
-                float4 r0 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 4u)));
-                float4 r1 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 20u)));
-                float4 r2 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 36u)));
-                uint4 dMin = voxDescBuf.Load4(raw_off(voxDescBase, volOff + 52u));
-                float3 bMax = asfloat(voxDescBuf.Load3(raw_off(voxDescBase, volOff + 68u)));
-
-                uint dimsPacked = dMin.x;
-                float3 bMin = asfloat(dMin.yzw);
-                uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
-                float3 fDims = float3(dims);
-                float3 voxelSize = (bMax - bMin) * rcp(fDims);
-
-                float3 d = relPos - float3(r0.w, r1.w, r2.w);
-                float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
-                float3 gridPos = (local - bMin) * rcp(voxelSize);
-
-                float sdf;
-                if (all(gridPos >= 0.0f) && all(gridPos < fDims))
-                {
-                    float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
-                    sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
-                }
-                else
-                {
-                    float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
-                    sdf = length(delta);
-                }
-
-                if (bfByteOff != 0xffffffffu && sdf <= maxDist)
-                {
-                    foundVol = true;
-                    foundBfOff = bfByteOff;
-                    foundDims = dims;
-                    foundGridPos = gridPos;
-                    foundSdf = sdf;
-                    break;
-                }
-            }
+            uint objVoxBase;
+            ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
+            objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
 
             [branch]
-            if (foundVol && foundSdf <= 0.0f)
+            if (voxEnabled && (objFlags & 16u) == 0u)
             {
-                float falloffExp = asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 12u)));
-                int3 baseCell = int3(floor(foundGridPos));
-                float3 fracOff = 0.5f - foundGridPos;
-                const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
+                uint camBase;
+                ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
+                float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
+                float3 relPos = inp.tc4 - camOrigin;
 
-                float occSum = 0.0f;
-                float wSum = 0.0f;
-
+                uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
                 [branch]
-                if (falloffExp > 0.0f)
+                if (volCount > 0u)
                 {
-                    for (int ox = -1; ox <= 1; ++ox)
+                    uint voxDescBase;
+                    ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
+                    float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
+
+                    bool foundVol = false;
+                    uint foundBfOff = 0xffffffffu;
+                    uint3 foundDims = uint3(0u, 0u, 0u);
+                    float3 foundGridPos = float3(0.0f, 0.0f, 0.0f);
+                    float foundSdf = 1.0f;
+
+                    for (uint vi = 0u; vi < volCount; ++vi)
                     {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
+                        uint volIdx = objVoxBuf.Load(raw_off(objVoxBase, objOff + 4u + (vi << 2u)));
+                        uint volOff = volIdx * 84u;
 
-                        for (int oy = -1; oy <= 1; ++oy)
+                        uint bfByteOff = voxDescBuf.Load(raw_off(voxDescBase, volOff));
+                        float4 r0 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 4u)));
+                        float4 r1 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 20u)));
+                        float4 r2 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 36u)));
+                        uint4 dMin = voxDescBuf.Load4(raw_off(voxDescBase, volOff + 52u));
+                        float3 bMax = asfloat(voxDescBuf.Load3(raw_off(voxDescBase, volOff + 68u)));
+
+                        uint dimsPacked = dMin.x;
+                        float3 bMin = asfloat(dMin.yzw);
+                        uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
+                        float3 fDims = float3(dims);
+                        float3 voxelSize = (bMax - bMin) * rcp(fDims);
+
+                        float3 d = relPos - float3(r0.w, r1.w, r2.w);
+                        float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
+                        float3 gridPos = (local - bMin) * rcp(voxelSize);
+
+                        float sdf;
+                        if (all(gridPos >= 0.0f) && all(gridPos < fDims))
                         {
-                            int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
-                            float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
-                            if (dxy2 >= 2.25f) continue;
+                            float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
+                            sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
+                        }
+                        else
+                        {
+                            float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
+                            sdf = length(delta);
+                        }
 
+                        if (bfByteOff != 0xffffffffu && sdf <= maxDist)
+                        {
+                            foundVol = true;
+                            foundBfOff = bfByteOff;
+                            foundDims = dims;
+                            foundGridPos = gridPos;
+                            foundSdf = sdf;
+                            break;
+                        }
+                    }
+
+                    [branch]
+                    if (foundVol && foundSdf <= 0.0f)
+                    {
+                        float falloffExp = asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 12u)));
+                        int3 baseCell = int3(floor(foundGridPos));
+                        float3 fracOff = 0.5f - foundGridPos;
+                        const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
+                        const bool posFalloff = (falloffExp > 0.0f);
+
+                        // Pass 1: Populate 27-bit occupancy mask per (oz, oy) 3-bit X-row with a 1-dword
+                        // (cachedWordOff, cachedBits) cache (cuts 27 matBuf loads down to <= 9-11).
+                        uint occMask27 = 0u;
+                        int cxMin = max(baseCell.x - 1, 0);
+                        int cxMax = min(int(foundDims.x) - 1, baseCell.x + 1);
+                        if (cxMin <= cxMax)
+                        {
+                            uint cxSpan     = uint(cxMax - cxMin);
+                            uint validMask3 = (1u << (cxSpan + 1u)) - 1u;
+                            uint oxStart    = uint(cxMin - (baseCell.x - 1));
+                            uint cachedWordOff = 0xffffffffu;
+                            uint cachedBits    = 0u;
+
+                            [loop]
                             for (int oz = -1; oz <= 1; ++oz)
                             {
                                 int cz = baseCell.z + oz;
-                                float dz = fracOff.z + float(cz);
-                                float d2 = mad(dz, dz, dxy2);
-                                if (d2 >= 2.25f) continue;
+                                if (uint(cz) >= foundDims.z) continue;
+                                float dz   = fracOff.z + float(cz);
+                                uint zBase = uint(cz) * foundDims.y;
+                                uint zRow  = uint(oz + 1) * 9u;
 
-                                float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
-                                float w;
-                                [branch]
-                                if (falloffExp == 1.0f)
+                                for (int oy = -1; oy <= 1; ++oy)
                                 {
-                                    w = t;
-                                }
-                                else if (falloffExp == 2.0f)
-                                {
-                                    w = t * t;
-                                }
-                                else
-                                {
-                                    w = exp2(falloffExp * log2(t));
-                                }
-
-                                if (inXY && (uint(cz) < foundDims.z))
-                                {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
+                                    int cy = baseCell.y + oy;
+                                    if (uint(cy) >= foundDims.y) continue;
+                                    if (posFalloff)
                                     {
-                                        occSum += w;
+                                        float dy = fracOff.y + float(cy);
+                                        if (mad(dz, dz, dy * dy) >= 2.25f) continue;
                                     }
+
+                                    uint bitLo  = (zBase + uint(cy)) * foundDims.x + uint(cxMin);
+                                    uint wordLo = (bitLo >> 5u) << 2u;
+                                    if (wordLo != cachedWordOff)
+                                    {
+                                        cachedWordOff = wordLo;
+                                        cachedBits = matBuf.Load(raw_off(matBase, foundBfOff + wordLo));
+                                    }
+                                    uint shLo = bitLo & 31u;
+                                    uint row3 = cachedBits >> shLo;
+                                    if ((shLo + cxSpan) >= 32u)
+                                    {
+                                        cachedWordOff = wordLo + 4u;
+                                        cachedBits = matBuf.Load(raw_off(matBase, foundBfOff + cachedWordOff));
+                                        row3 |= (cachedBits << (32u - shLo));
+                                    }
+                                    occMask27 |= (((row3 & validMask3) << oxStart) << (zRow + uint(oy + 1) * 3u));
                                 }
-                                wSum += w;
                             }
                         }
-                    }
-                }
-                else
-                {
-                    for (int ox = -1; ox <= 1; ++ox)
-                    {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
 
-                        for (int oy = -1; oy <= 1; ++oy)
+                        // Pass 2: Accumulate weights in exact original (ox, oy, oz) IEEE-754 float order.
+                        float occSum = 0.0f;
+                        float wSum = 0.0f;
+
+                        [branch]
+                        if (posFalloff)
                         {
-                            int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
-                            float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
-
-                            for (int oz = -1; oz <= 1; ++oz)
+                            for (int ox = -1; ox <= 1; ++ox)
                             {
-                                int cz = baseCell.z + oz;
-                                float w = 1.0f;
-                                if (falloffExp != 0.0f)
-                                {
-                                    float dz = fracOff.z + float(cz);
-                                    float t = saturate((sqrt(mad(dz, dz, dxy2)) - 1.5f) * NEG_TWO_THIRDS);
-                                    w = exp2(falloffExp * log2(t));
-                                }
+                                int cx = baseCell.x + ox;
+                                float dx = fracOff.x + float(cx);
+                                float dx2 = dx * dx;
+                                uint xBit = uint(ox + 1);
 
-                                if (inXY && (uint(cz) < foundDims.z))
+                                for (int oy = -1; oy <= 1; ++oy)
                                 {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
+                                    int cy = baseCell.y + oy;
+                                    float dy = fracOff.y + float(cy);
+                                    float dxy2 = mad(dy, dy, dx2);
+                                    if (dxy2 >= 2.25f) continue;
+                                    uint xyBit = xBit + uint(oy + 1) * 3u;
+
+                                    for (int oz = -1; oz <= 1; ++oz)
                                     {
-                                        occSum += w;
+                                        int cz = baseCell.z + oz;
+                                        float dz = fracOff.z + float(cz);
+                                        float d2 = mad(dz, dz, dxy2);
+                                        if (d2 >= 2.25f) continue;
+
+                                        float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
+                                        float w;
+                                        [branch]
+                                        if (falloffExp == 1.0f)
+                                        {
+                                            w = t;
+                                        }
+                                        else if (falloffExp == 2.0f)
+                                        {
+                                            w = t * t;
+                                        }
+                                        else
+                                        {
+                                            w = exp2(falloffExp * log2(t));
+                                        }
+
+                                        if ((occMask27 & (1u << (xyBit + uint(oz + 1) * 9u))) != 0u)
+                                        {
+                                            occSum += w;
+                                        }
+                                        wSum += w;
                                     }
                                 }
-                                wSum += w;
                             }
                         }
+                        else
+                        {
+                            for (int ox = -1; ox <= 1; ++ox)
+                            {
+                                int cx = baseCell.x + ox;
+                                float dx = fracOff.x + float(cx);
+                                float dx2 = dx * dx;
+                                uint xBit = uint(ox + 1);
+
+                                for (int oy = -1; oy <= 1; ++oy)
+                                {
+                                    int cy = baseCell.y + oy;
+                                    float dy = fracOff.y + float(cy);
+                                    float dxy2 = mad(dy, dy, dx2);
+                                    uint xyBit = xBit + uint(oy + 1) * 3u;
+
+                                    for (int oz = -1; oz <= 1; ++oz)
+                                    {
+                                        int cz = baseCell.z + oz;
+                                        float w = 1.0f;
+                                        if (falloffExp != 0.0f)
+                                        {
+                                            float dz = fracOff.z + float(cz);
+                                            float t = saturate((sqrt(mad(dz, dz, dxy2)) - 1.5f) * NEG_TWO_THIRDS);
+                                            w = exp2(falloffExp * log2(t));
+                                        }
+
+                                        if ((occMask27 & (1u << (xyBit + uint(oz + 1) * 9u))) != 0u)
+                                        {
+                                            occSum += w;
+                                        }
+                                        wSum += w;
+                                    }
+                                }
+                            }
+                        }
+
+                        voxOcc = mad(-occSum, rcp(wSum), 1.0f);
                     }
                 }
-
-                voxOcc = mad(-occSum, rcp(wSum), 1.0f);
             }
         }
     }
@@ -431,24 +479,20 @@ PSOutput main(PSInput inp)
     int uvInt = int(10.0f * uv.y);
     float opacity = voxOcc * inp.color3;
 
+    uint4 frm1512 = frmBuf.Load4(raw_off(frmBase, 1512u)); // 0x5e8..0x5f4: fadeRange.xy, frameIdx
     [branch]
-    if ((objFlags & 2u) == 0u)
+    if ((objFlags & 2u) == 0u && fadeEnable != 0u)
     {
-        uint fadeEnable = cbC.Load(min(cbCBase + 152u, RAW_MAX_OFFSET)); // 0x98
-        [branch]
-        if (fadeEnable != 0u)
-        {
-            float2 fadeRange = asfloat(frmBuf.Load2(raw_off(frmBase, 1512u))); // 0x5e8, 0x5ec
-            float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
-            float fadeT3 = (fadeT * fadeT) * fadeT;
-            opacity *= fadeT;
-            mv *= fadeT3;
-            uvInt = int(fadeT3 * float(uvInt));
-        }
+        float2 fadeRange = asfloat(frm1512.xy);
+        float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
+        float fadeT3 = (fadeT * fadeT) * fadeT;
+        opacity *= fadeT;
+        mv *= fadeT3;
+        uvInt = int(fadeT3 * float(uvInt));
     }
 
     // Interleaved Gradient Noise dither test (Kill #2).
-    uint frameIdx = frmBuf.Load(raw_off(frmBase, 1520u)); // 0x5f0
+    uint frameIdx = frm1512.z; // 0x5f0
     uint seed = (((uint(uvInt) << 4u) | 9u) + frameIdx) & 63u;
     float2 ignPos = mad(asfloat(0x40b2d2d8u), float(seed), inp.svPos.xy);
     float ign = rdn_frac(mad(asfloat(0x3d897143u), ignPos.x, asfloat(0x3bbf4590u) * ignPos.y));
@@ -456,8 +500,9 @@ PSOutput main(PSInput inp)
 
     uint ditherCfgBase;
     ByteAddressBuffer ditherCfgBuf = open_raw(tabA, 1600u, ditherCfgBase); // 0x640
-    float ditherFadeW = asfloat(ditherCfgBuf.Load(raw_off(ditherCfgBase, 608u))); // 0x260
-    float alphaMul    = asfloat(ditherCfgBuf.Load(raw_off(ditherCfgBase, 620u))); // 0x26c
+    uint4 ditherCfg   = ditherCfgBuf.Load4(raw_off(ditherCfgBase, 608u)); // 0x260..0x26c
+    float ditherFadeW = asfloat(ditherCfg.x);
+    float alphaMul    = asfloat(ditherCfg.w);
 
     uint ditherInvBase;
     ByteAddressBuffer ditherInvBuf = open_raw(tabB, 32u, ditherInvBase); // 0x20

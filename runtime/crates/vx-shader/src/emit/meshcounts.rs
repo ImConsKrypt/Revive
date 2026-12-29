@@ -377,6 +377,7 @@ mod wave32_multi_wave_tests {
 mod mesh_wave32_tests {
     use super::super::{
         TEST_HOST_AMD_RDNA4, TEST_HOST_WAVE32, TEST_MESH_WAVE32, mesh_wave_size_for,
+        mesh_wave32_resolved,
     };
     use super::wave32_multi_wave_tests::lower_mesh;
     use crate::with_translation_setting as with;
@@ -408,8 +409,49 @@ mod mesh_wave32_tests {
         // shaders, see `super::super::mesh_wave_size`)
     }
 
+    /// `VICTORYX_MESH_OUTPUTS_ONCE` (`bitcode/mesh_once.rs`) reads no wave size and moves
+    /// neither the counts nor their way through the group's memory: these programs, which
+    /// write no output twice, come out the same byte for byte with it, the wave size declared
+    /// or not, the counts broadcast (lane 0's own) or the whole group's.
+    #[test]
+    fn writing_outputs_once_leaves_the_counts_and_the_wave_size_alone() {
+        use super::{MeshExact, meshexact};
+        const fn v_readfirstlane_b32(sdst: u32, vsrc: u32) -> u32 {
+            0x7E00_0000 | (sdst << 17) | (0x002 << 9) | (256 + vsrc)
+        }
+        let own = [v_readfirstlane_b32(10, 0), 0xBE80_0300 | (11 << 16) | 9];
+        let (mut declared, mut broadcast) = (0, 0);
+        for (threads, asked, prologue) in
+            [32, 64, 128].into_iter().flat_map(|t| [(t, false, &PROLOGUE), (t, true, &PROLOGUE), (t, true, &own)])
+        {
+            let lowered = |once: bool| {
+                with(&TEST_MESH_WAVE32, Some(asked), || {
+                    with(&TEST_HOST_AMD_RDNA4, Some(true), || {
+                        with(&TEST_HOST_WAVE32, Some(true), || {
+                            meshexact::with_mode(MeshExact::Live, || {
+                                crate::emit::with_mesh_outputs_once(once, || lower_mesh(threads, false, prologue))
+                            })
+                        })
+                    })
+                })
+            };
+            let (off, on) = (lowered(false), lowered(true));
+            assert_eq!(off.wave_size, asked.then_some(32), "{threads}");
+            assert_eq!((on.wave_size, on.mesh_class), (off.wave_size, off.mesh_class), "{threads}");
+            assert!(on.dxil == off.dxil, "{threads} lanes, wave size {:?}, {:?}", off.wave_size, off.mesh_class);
+            declared += usize::from(off.wave_size.is_some());
+            broadcast += usize::from(off.mesh_class == Some("exact (broadcast)"));
+        }
+        assert!(declared == 6 && broadcast >= 2, "{declared} declared, {broadcast} broadcast");
+    }
+
     #[test]
     fn the_rule_alone() {
+        assert!(mesh_wave32_resolved(None, true, false));
+        assert!(!mesh_wave32_resolved(None, true, true));
+        assert!(mesh_wave32_resolved(Some(true), true, true));
+        assert!(!mesh_wave32_resolved(Some(false), true, false));
+        assert!(!mesh_wave32_resolved(Some(true), false, false));
         assert_eq!(mesh_wave_size_for(true, true, false), Some(32));
         for (asked, rdna4, wave64) in [
             (false, false, false),

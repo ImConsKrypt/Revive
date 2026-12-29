@@ -18,6 +18,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod object_room;
 mod pieces;
 mod pipe_relay;
 mod poolfull;
@@ -26,6 +27,7 @@ mod run;
 mod shader;
 mod spinfix;
 mod subrender;
+mod title_ends;
 mod translate;
 mod vehpool;
 mod zeroing;
@@ -119,6 +121,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Prepare previously recorded pipelines on the current GPU without running the title.
+    PreparePipelines {
+        /// Title path for finding its manifest and settings. The image is never loaded.
+        exe: PathBuf,
+        /// Limit preparation to pipelines used by earlier draws or dispatches.
+        #[arg(long)]
+        drawn_only: bool,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -222,8 +232,7 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// Inspect or set the NVIDIA shader heap and per-profile DXCache.
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
@@ -231,9 +240,21 @@ enum Command {
         mb: Option<u32>,
         /// Remove the "ReVIve (shader heap)" profile, and "VictoryX (shader heap)" from before the
         /// rename (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        #[arg(long, conflicts_with_all = ["mb", "exes", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile"])]
         remove: bool,
-        /// Extra executable names to include alongside `revive-runtime.exe` (and `victory.exe`).
+        /// Put DXCache in <cache>/nv-dxcache with an unlimited cap by default.
+        #[arg(long, conflicts_with = "dxcache_dir")]
+        isolate_dxcache: bool,
+        /// Put DXCache in a dedicated absolute local directory.
+        #[arg(long, value_name = "DIR")]
+        dxcache_dir: Option<PathBuf>,
+        /// DXCache cap in MiB (4096 to 1048576), or unlimited.
+        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
+        dxcache_mb: Option<u32>,
+        /// Permit writes to any existing NVIDIA profiles that already own the requested executables.
+        #[arg(long)]
+        allow_existing_profile: bool,
+        /// Extra executable names or absolute paths to look up. Registration uses basenames.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -295,6 +316,13 @@ fn main() -> Result<()> {
     };
     vx_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
+        Command::PreparePipelines { exe, drawn_only } => {
+            if let Err(e) = run::prepare_pipelines(&exe, drawn_only) {
+                println!("PREPARE error {e}");
+                return Err(e);
+            }
+            Ok(())
+        }
         Command::Inspect {
             file,
             imports,
@@ -343,10 +371,12 @@ fn main() -> Result<()> {
             // `DllMain`, so `VICTORYX_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            let own = nvprofile::own_name();
+            let own = nvprofile::own_path();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&own);
+            let nvidia = own.as_deref().and_then(nvprofile::query_heap);
+            #[cfg(windows)]
+            let heap = nvidia.as_ref().map(|read| read.mb);
             #[cfg(not(windows))]
             let heap = None;
             vx_hle::settings::shader_heap_is(heap);
@@ -354,7 +384,8 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                #[cfg(windows)]
+                advisor::check(nvidia.as_ref(), own.as_deref());
                 mods::load_all(host);
             }
             run::run(
@@ -379,14 +410,37 @@ fn main() -> Result<()> {
         }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+        Command::NvProfile {
+            mb,
+            remove,
+            isolate_dxcache,
+            dxcache_dir,
+            dxcache_mb,
+            allow_existing_profile,
+            exes,
+        } => {
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+            } else if mb.is_some()
+                || isolate_dxcache
+                || dxcache_dir.is_some()
+                || dxcache_mb.is_some()
+                || allow_existing_profile
+            {
+                let dxcache_dir = if isolate_dxcache {
+                    Some(std::path::absolute(vx_core::Config::load()?.cache_dir.join("nv-dxcache"))?)
+                } else {
+                    dxcache_dir
+                };
+                let options = nvprofile::InstallOptions {
+                    heap_mb: mb,
+                    dxcache_dir,
+                    dxcache_mb,
+                    allow_existing_profile,
+                };
+                nvprofile::install(&options, &exes)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }
@@ -394,7 +448,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli, Command};
     use clap::Parser;
 
     #[test]
@@ -436,11 +490,40 @@ mod tests {
                 clap::error::ErrorKind::ArgumentConflict
             );
         }
+        for arg in [
+            &["--isolate-dxcache"][..],
+            &["--dxcache-dir", r"C:\cache"][..],
+            &["--dxcache-mb", "unlimited"][..],
+            &["--allow-existing-profile"][..],
+        ] {
+            let parsed = Cli::try_parse_from(["victory", "nv-profile", "--remove"].into_iter().chain(arg.iter().copied()));
+            assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         assert!(Cli::try_parse_from(["victory", "nv-profile", "--remove"]).is_ok());
         assert!(
             Cli::try_parse_from(["victory", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_parses_isolation_and_explicit_shared_profile_writes() {
+        let cli = Cli::try_parse_from([
+            "revive-runtime", "nv-profile", "--mb", "2048", "--isolate-dxcache",
+            "--dxcache-mb", "unlimited", "--allow-existing-profile",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::NvProfile {
+                mb: Some(2048), isolate_dxcache: true, dxcache_mb: Some(u32::MAX),
+                allow_existing_profile: true, ..
+            }
+        ));
+        let parsed = Cli::try_parse_from([
+            "revive-runtime", "nv-profile", "--isolate-dxcache", "--dxcache-dir", r"C:\cache",
+        ]);
+        assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -478,6 +561,13 @@ fn show_config() -> Result<()> {
 }
 
 #[cfg(test)]
+#[test]
+fn offline_preparation_cannot_execute_the_title() {
+    let args = ["victory", "prepare-pipelines", "game.exe", "--drawn-only"];
+    assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::PreparePipelines { drawn_only: true, .. }));
+    assert!(Cli::try_parse_from(["victory", "prepare-pipelines", "game.exe", "--execute"]).is_err());
+}
+
 #[test]
 fn translate_requires_a_positive_worker_count() {
     let zero = Cli::try_parse_from(["victory", "translate", "--jobs", "0"]);

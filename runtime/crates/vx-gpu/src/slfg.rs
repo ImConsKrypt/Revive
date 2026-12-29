@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
@@ -146,8 +147,8 @@ struct Functions {
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
-/// slInit said DLSS-G and Reflex are supported on this adapter.
-static SUPPORTED: AtomicBool = AtomicBool::new(false);
+/// The library stays loaded even on slInit failure. Only query it after success.
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// The device was handed over and the functions found.
 static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
@@ -316,40 +317,8 @@ fn load_and_init() -> Result<(), String> {
     if code != 0 {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
-    let adapter = default_adapter();
-    let luid = adapter.as_ref().map(|a| a.1);
-    let supported = |feature: u32, name: &str| -> bool {
-        let Some(luid) = luid else { return false };
-        let info = abi::AdapterInfo {
-            base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
-            device_luid: std::ptr::from_ref(&luid).cast(),
-            device_luid_size: size_of_val(&luid) as u32,
-            vk_physical_device: std::ptr::null_mut(),
-        };
-        // SAFETY: an adapter description that lives through the call.
-        let code = unsafe { (sl.is_feature_supported)(feature, &info) };
-        let needs = requirements(sl, feature);
-        if code == abi::RESULT_OK {
-            tracing::info!(requirements = needs, "Streamline: {name} is supported on this GPU");
-            true
-        } else {
-            tracing::warn!(requirements = needs, "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code));
-            false
-        }
-    };
-    let framegen = supported(abi::FEATURE_DLSS_G, "DLSS Frame Generation");
-    let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
-    tracing::info!(
-        library = %path.display(),
-        adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
-        framegen,
-        reflex,
-        "Streamline loaded (manual hooking, no downloads)"
-    );
-    if !(framegen && reflex) {
-        return Err("DLSS Frame Generation or Reflex is not supported on this adapter (see above)".into());
-    }
-    SUPPORTED.store(true, Release);
+    tracing::info!(library = %path.display(), "Streamline loaded (manual hooking, no downloads)");
+    INITIALIZED.store(true, Release);
     Ok(())
 }
 
@@ -372,15 +341,22 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    // SAFETY: plain factory and adapter queries.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
-    }
+/// Both features must work on the device that owns the queue. DXGI adapter
+/// zero can be a different GPU, especially on laptops.
+fn supports_frame_generation(
+    luid: &LUID,
+    mut check: impl FnMut(u32, &str, &abi::AdapterInfo) -> bool,
+) -> bool {
+    let info = abi::AdapterInfo {
+        base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
+        device_luid: std::ptr::from_ref(luid).cast(),
+        device_luid_size: size_of_val(luid) as u32,
+        vk_physical_device: std::ptr::null_mut(),
+    };
+    // Always report both results, including when DLSS-G is missing.
+    let framegen = check(abi::FEATURE_DLSS_G, "DLSS Frame Generation", &info);
+    let reflex = check(abi::FEATURE_REFLEX, "Reflex", &info);
+    framegen && reflex
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -546,10 +522,33 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// made on the proxy, [`swap_chain_factory`]); `None`: the host makes its
 /// queue as before.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    if !SUPPORTED.load(Acquire) {
+    if !INITIALIZED.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
+    // SAFETY: the live device selected by the host, before any proxying.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let supported = supports_frame_generation(&luid, |feature, name, info| {
+        // SAFETY: the adapter description and its LUID live through the call.
+        let code = unsafe { (sl.is_feature_supported)(feature, info) };
+        let needs = requirements(sl, feature);
+        if code == abi::RESULT_OK {
+            tracing::info!(?luid, requirements = needs, "Streamline: {name} is supported on this GPU");
+            true
+        } else {
+            tracing::warn!(
+                ?luid, requirements = needs,
+                "Streamline: {name} is not supported here: {} ({code})", abi::result_name(code)
+            );
+            false
+        }
+    });
+    if !supported {
+        let why = "DLSS Frame Generation or Reflex is not supported on this adapter (see above)";
+        tracing::warn!("Streamline: {why}; ReVIve's own present stays");
+        let _ = WHY_NOT.set(why.into());
+        return None;
+    }
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -1016,6 +1015,23 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_streamline_features_use_the_selected_device_luid() {
+        let selected = LUID { LowPart: 0x1234, HighPart: -7 };
+        for missing in [None, Some(abi::FEATURE_DLSS_G), Some(abi::FEATURE_REFLEX)] {
+            let mut queried = Vec::new();
+            let supported = supports_frame_generation(&selected, |feature, _, info| {
+                assert_eq!(info.device_luid, std::ptr::from_ref(&selected).cast());
+                assert_eq!(info.device_luid_size as usize, size_of_val(&selected));
+                assert!(info.vk_physical_device.is_null());
+                queried.push(feature);
+                Some(feature) != missing
+            });
+            assert_eq!(queried, [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX]);
+            assert_eq!(supported, missing.is_none());
+        }
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

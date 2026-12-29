@@ -40,7 +40,8 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::cell::Cell;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
@@ -113,11 +114,82 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+/// Default VRAM residency trim watermark as a percentage of
+/// `DXGI_QUERY_VIDEO_MEMORY_INFO::Budget` (88%). Proactively trims empty
+/// D3D12MA heaps, idle card-mapped staging arenas, and deferred retirement
+/// backlogs before WDDM begins silent PCIe demotion (~92–95%).
+pub(crate) const DEFAULT_WATERMARK_PCT: u64 = 88;
+const WATERMARK_PCT_MIN: u64 = 50;
+const WATERMARK_PCT_MAX: u64 = 95;
+
+/// `VICTORYX_VRAM_WATERMARK_PCT`: VRAM residency trim watermark in percent
+/// (`50`..=`95`, optional trailing `%`), defaulting to [`DEFAULT_WATERMARK_PCT`].
+fn watermark_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let raw = std::env::var_os("VICTORYX_VRAM_WATERMARK_PCT");
+        let parsed = parse_watermark_pct(raw.as_deref());
+        match (parsed, raw) {
+            (Some(p), _) => {
+                tracing::info!(
+                    "card memory: VRAM residency trim watermark set to {p}% of budget (VICTORYX_VRAM_WATERMARK_PCT)"
+                );
+                p
+            }
+            (None, Some(raw)) if !raw.to_string_lossy().trim().is_empty() => {
+                tracing::warn!(
+                    "VICTORYX_VRAM_WATERMARK_PCT: {raw:?} is not a percent from {WATERMARK_PCT_MIN} to \
+                     {WATERMARK_PCT_MAX}; using {DEFAULT_WATERMARK_PCT}%"
+                );
+                DEFAULT_WATERMARK_PCT
+            }
+            (None, _) => DEFAULT_WATERMARK_PCT,
+        }
+    })
+}
+
+fn parse_watermark_pct(value: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let pct = value?.to_str()?.trim().trim_end_matches('%').trim().parse::<u64>().ok()?;
+    (WATERMARK_PCT_MIN..=WATERMARK_PCT_MAX).contains(&pct).then_some(pct)
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+    }
+
+    /// Proactive residency trim watermark at `pct`% of budget, clamped to
+    /// [`Figures::target`] so trimming always begins no later than the target.
+    pub(crate) fn watermark_at(&self, pct: u64) -> u64 {
+        let clamped = pct.clamp(WATERMARK_PCT_MIN, WATERMARK_PCT_MAX);
+        let at_pct = ((u128::from(self.budget) * u128::from(clamped)) / 100) as u64;
+        at_pct.min(self.target())
+    }
+
+    /// Active proactive residency trim watermark (`VICTORYX_VRAM_WATERMARK_PCT`,
+    /// default 88% of `DXGI_QUERY_VIDEO_MEMORY_INFO::Budget`).
+    pub(crate) fn watermark(&self) -> u64 {
+        self.watermark_at(watermark_pct())
+    }
+
+    /// Whether current VRAM usage exceeds the proactive residency watermark.
+    #[inline]
+    pub(crate) fn above_watermark(&self) -> bool {
+        self.budget != 0 && self.used > self.watermark()
+    }
+
+    fn projected(mut self, at_look: u64, heaps: u64, placed: u64) -> Self {
+        self.used = self
+            .used
+            .saturating_add(heaps.saturating_sub(at_look))
+            .saturating_add(placed);
+        self
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.used.saturating_add(bytes) <= self.target()
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -168,7 +240,7 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-const CARD_OVER_MOST: u32 = 2;
+pub(crate) const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -328,40 +400,92 @@ struct Look {
     pressure: Pressure,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look {
+const EMPTY_LOOK: Look = Look {
     frame: 0,
     at: None,
     figures: None,
     heaps: 0,
     window: BudgetWindow::EMPTY,
     pressure: Pressure::NEW,
-});
+};
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
-    // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
-    let frame = crate::frame::current();
+static LOOK: Mutex<Look> = Mutex::new(EMPTY_LOOK);
+
+fn texture_heap_bytes() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
+}
+
+// Copies often arrive in batches with no texture allocations between them.
+// Share the invalidation across threads, keeping each reading local to its caller.
+static HEAP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn invalidate_texture_heap_bytes() {
+    HEAP_EPOCH.fetch_add(1, Release);
+}
+
+fn cached_texture_heap_bytes() -> u64 {
+    thread_local! {
+        static LAST: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+    LAST.with(|last| heap_bytes_for_epoch(last, &HEAP_EPOCH, texture_heap_bytes))
+}
+
+fn heap_bytes_for_epoch(
+    last: &Cell<Option<(u64, u64)>>,
+    epoch: &AtomicU64,
+    read: impl FnOnce() -> u64,
+) -> u64 {
+    // Tag the reading before asking the allocator. Growth during the query
+    // must invalidate this reading on the next check too.
+    let current = epoch.load(Acquire);
+    if let Some((seen, bytes)) = last.get()
+        && seen == current
+    {
+        return bytes;
+    }
+    let bytes = read();
+    last.set(Some((current, bytes)));
+    bytes
+}
+
+/// One look at the system ([`look`], under its lock): what `query` gives,
+/// and the heaps' bytes to count growth from. Other threads place copies and
+/// make heaps while the system is asked, and its count may lack them. So
+/// only what `placed` held before the query is taken off it, and the lower
+/// of the heaps' bytes before and after is kept: at worst a piece is counted
+/// twice until the next look. (Not covered: a copy allowed before the query
+/// whose memory is made only after it.)
+fn sample<T>(placed: &AtomicU64, heaps: impl Fn() -> u64, query: impl FnOnce() -> T) -> (T, u64) {
+    let (counted, before) = (placed.load(Relaxed), heaps());
+    let figures = query();
+    let baseline = before.min(heaps());
+    // Only a look lowers it, one at a time: no underflow.
+    placed.fetch_sub(counted, Relaxed);
+    (figures, baseline)
+}
+
+/// Keep the sample locked until the caller reads or charges PLACED_SINCE.
+/// This prevents a frame boundary from resetting it in between. The frame
+/// report may ask before initialization and must not create a host.
+fn look() -> Option<MutexGuard<'static, Look>> {
+    let host = crate::host::host_if_initialized()?;
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return Some(l);
     }
     let asked = ASKED.load(Relaxed);
     let uma = crate::host::uma_opt();
     let cap = if uma { uma_budget_cap(host.adapter_memory(), host.adapter_shared_memory()) } else { 0 };
-    l.figures = host.video_memory().map(|[own_budget, own_used, shared_budget, shared_used]| {
+    let (memory, heaps) = sample(&PLACED_SINCE, texture_heap_bytes, || host.video_memory());
+    // Empty heaps can be released without a new allocation.
+    invalidate_texture_heap_bytes();
+    l.figures = memory.map(|[own_budget, own_used, shared_budget, shared_used]| {
         let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, cap);
         Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     });
     let new_frame = l.at.is_none() || l.frame != frame;
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.heaps = heaps;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     let figs = l.figures;
@@ -375,13 +499,29 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    Some(l)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look()?.figures
+}
+
+/// Budget checks include net heap growth and new placements. Telemetry
+/// continues to use the actual DXGI figures.
+pub(crate) fn projected_figures() -> Option<Figures> {
+    project_sample(look()?, &PLACED_SINCE, cached_texture_heap_bytes)
+}
+
+fn project_sample(
+    sample: MutexGuard<'_, Look>,
+    placed: &AtomicU64,
+    current_heaps: impl FnOnce() -> u64,
+) -> Option<Figures> {
+    let (f, baseline, copies) = (sample.figures?, sample.heaps, placed.load(Relaxed));
+    drop(sample);
+    Some(f.projected(baseline, current_heaps(), copies))
 }
 
 /// The texture detail the player asked for (`vx_game` `settings.rs`
@@ -400,6 +540,9 @@ static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+        if levels > 0 {
+            crate::finer_textures::reset();
+        }
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
 }
@@ -428,19 +571,52 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether VRAM usage is currently at or near the layer's target (`used + reserve >= target`),
-/// signaling that optional idle VRAM spares (e.g. empty `Kind::Card` heaps) should be released.
+/// Whether projected VRAM usage exceeds the proactive residency trim watermark
+/// (`VICTORYX_VRAM_WATERMARK_PCT`, default 88% of budget).
+pub(crate) fn above_watermark() -> bool {
+    projected_figures().is_some_and(|f| f.above_watermark())
+}
+
+/// Whether VRAM usage is currently at or near the layer's residency watermark
+/// or target (`used > watermark` or `used + reserve >= target`), signaling that
+/// optional idle VRAM spares (e.g. empty `Kind::Card` heaps) should be released.
 pub(crate) fn tight() -> bool {
-    figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target())
+    projected_figures().is_some_and(|f| {
+        f.above_watermark() || f.used.saturating_add(f.reserve()) >= f.target()
+    })
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    projected_figures().is_none_or(|f| f.fits(bytes))
+}
+
+/// Read outside LOOK on the common path. A fresh sample can observe a
+/// shrink and invalidate the reading, or an allocation can race the lock.
+/// Retry once outside the lock. On another collision, use the same lock
+/// order as look() itself when it samples the allocator. Never spin across
+/// frame boundaries, and keep the sample guard through the budget charge.
+fn placement_sample<'a>(
+    epoch: &AtomicU64,
+    mut heaps: impl FnMut() -> u64,
+    mut get: impl FnMut() -> Option<MutexGuard<'a, Look>>,
+) -> Option<(MutexGuard<'a, Look>, u64)> {
+    let before = epoch.load(Acquire);
+    let bytes = heaps();
+    let sample = get()?;
+    if sample.figures.is_none() || before == epoch.load(Acquire) {
+        return Some((sample, bytes));
+    }
+    drop(sample);
+    let before = epoch.load(Acquire);
+    let mut bytes = heaps();
+    let sample = get()?;
+    if sample.figures.is_some() && before != epoch.load(Acquire) {
+        bytes = heaps();
+    }
+    Some((sample, bytes))
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -451,7 +627,8 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
+    let Some((sample, heaps)) = placement_sample(&HEAP_EPOCH, cached_texture_heap_bytes, look) else { return true };
+    let Some(f) = sample.figures else { return true };
     // With VICTORYX_PLACE_AT_RESET=1, for [`RESET_GRACE`] after a frame
     // reset other than the first (the upscaler or its quality changed
     // mid-game; [`frame_reset`]) the line is the target, by
@@ -467,7 +644,8 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         }
         return may;
     }
-    reserve_placement(&PLACED_SINCE, f.used, place_limit(&f, crate::host::uma_opt(), place_percent()), bytes)
+    let used = f.projected(sample.heaps, heaps, 0).used;
+    reserve_placement(&PLACED_SINCE, used, place_limit(&f, crate::host::uma_opt(), place_percent()), bytes)
 }
 
 /// Takes `bytes` of the room under `limit` past `used` and what `placed`
@@ -699,7 +877,7 @@ fn by_card() -> Option<&'static str> {
                  VICTORYX_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 effective >> 20,
-                SHARE_UNDER >> 20
+                UMA_SHARE_UNDER >> 20
             ),
             ShareSource::Uma => {
                 tracing::info!("alias pool: host memory sharing on (UMA host); VICTORYX_ALIAS_SHARE=0 turns it off");
@@ -711,8 +889,19 @@ fn by_card() -> Option<&'static str> {
                 budget >> 20,
                 threshold >> 20,
                 crate::host::on_wine(),
-                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
-                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                if !decision.share
+                    && shares_by_need(
+                        may_share_by_need(),
+                        Figures { budget, system: budget, used: 0 },
+                        u64::MAX,
+                    )
+                    .is_some()
+                {
+                    format!(
+                        "; a pool whose members would take over {SHARE_OVER}% of that budget or push usage past \
+                         the {}% residency watermark still shares",
+                        watermark_pct()
+                    )
                 } else {
                     String::new()
                 }
@@ -723,7 +912,7 @@ fn by_card() -> Option<&'static str> {
 }
 
 /// Whether [`share_pool`] may still become true by what a placement of the
-/// pool needs ([`share_pool_of`]): discrete NVIDIA or discrete AMD card on
+/// pool needs ([`share_pool_of`]): discrete NVIDIA, AMD or Intel card on
 /// native Windows (AMD UMA / Strix Halo APUs stay on their own `uma_opt`
 /// path so RDNA 3.5 aliased-target edge halos remain excluded). Not before
 /// there are figures to go by.
@@ -736,7 +925,7 @@ pub(crate) fn may_share_by_need() -> bool {
         && !crate::host::is_uma_if_ready()
         && crate::host::host().is_some_and(|h| {
             *DISCRETE.get_or_init(|| {
-                h.is_discrete_nvidia() || (h.is_amd() && h.adapter_memory() > 0)
+                h.is_discrete_nvidia() || (h.is_amd() && h.adapter_memory() > 0) || h.is_discrete_intel()
             })
         })
 }
@@ -744,17 +933,22 @@ pub(crate) fn may_share_by_need() -> bool {
 /// Whether the members of a placement of the pool share memory, whose host
 /// copies come to `own` bytes with memory of their own each: the reason, if
 /// they do. Once one shares, every later one does.
-pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        let why = shares_by_need(may_share_by_need(), figures?, own)?;
         Some(*BY_NEED.get_or_init(|| why))
     })
 }
 
 static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+fn shares_by_need(by_need: bool, f: Figures, own: u64) -> Option<&'static str> {
+    if !by_need || f.budget == 0 || f.budget >= SHARE_BY_NEED_UNDER {
+        return None;
+    }
+    let over_share = own > f.budget / 100 * SHARE_OVER;
+    let over_watermark = f.used.saturating_add(own) > f.watermark();
+    (over_share || over_watermark)
         .then_some("memory of their own each would take too much of the card's budget")
 }
 
@@ -771,7 +965,7 @@ impl ShareSource {
             ShareSource::Override => "VICTORYX_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
-            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 12 GB",
         }
     }
 }
@@ -783,7 +977,7 @@ struct ShareDecision {
 }
 
 /// Order: the override; an AMD APU in scope (`uma_opt`), which shares under
-/// [`SHARE_UNDER`] of effective memory (Strix Halo above that keeps off, for
+/// [`UMA_SHARE_UNDER`] of effective memory (Strix Halo above that keeps off, for
 /// RDNA 3.5's aliased-target edge halos); any other UMA host (`legacy_uma`:
 /// Intel, or an APU under Wine) as ever, sharing; the budget as ever.
 /// `uma_opt` after neon-agi/tequila 3b383a4 (GPL-3.0-or-later).
@@ -799,7 +993,7 @@ fn share_decision(
         return Some(ShareDecision { share, source: ShareSource::Override });
     }
     if uma_opt {
-        return Some(ShareDecision { share: effective < SHARE_UNDER, source: ShareSource::Uma });
+        return Some(ShareDecision { share: effective < UMA_SHARE_UNDER, source: ShareSource::Uma });
     }
     if legacy_uma {
         return Some(ShareDecision { share: true, source: ShareSource::Uma });
@@ -809,19 +1003,25 @@ fn share_decision(
     Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
-/// The budget under which the alias pool's host copies share memory natively
-/// ([`share_pool`]): kept at 10 GiB so 12–16 GB discrete GPUs share only by
-/// need ([`shares_by_need`]) when a placement would consume too much VRAM.
-const SHARE_UNDER: u64 = 10 << 30;
+/// Effective-memory threshold under which AMD APUs (`uma_opt`) share the alias
+/// pool (kept at 10 GiB so 16–32 GB Strix Halo stays unshared for RDNA 3.5
+/// aliased-target edge halos).
+const UMA_SHARE_UNDER: u64 = 10 << 30;
+/// The budget under which discrete GPUs share the alias pool natively
+/// ([`share_pool`]): 12 GiB covers 8 GB (~7.2 GiB), 10 GB (~9.2 GiB), and
+/// 12 GB (~11.1–11.4 GiB) cards where an unshared 2.3–6.0 GB alias pool
+/// combined with streamed textures and RT BLAS overflows WDDM's budget, while
+/// 16 GB GPUs (~14.5–15.2 GiB) share only by need ([`shares_by_need`]).
+const SHARE_UNDER: u64 = 12 << 30;
 /// Under Wine/Proton, cards up to 16 GB share by budget.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Percentage of the budget past which a 12–16 GB discrete GPU on native
-/// Windows shares the alias pool by need ([`shares_by_need`]): kept at 85%
-/// so normal 21–24% alias pools on 16 GB cards stay unshared and
-/// lazy-committed (avoiding upfront pre-commit, texture zeroing clears, and
-/// `SYNC_ALL` barriers), while still protecting under true >= 85% VRAM
-/// budget pressure.
-const SHARE_OVER: u64 = 85;
+/// Percentage of the budget past which a 16 GB discrete GPU on native Windows
+/// shares the alias pool by need ([`shares_by_need`]): 30% keeps 1440p alias
+/// pools (~2.3–3.4 GB = 15–23% of a 14.8–15.2 GiB budget) unshared and
+/// lazy-committed, while native 4K alias pools (~5.2–6.0 GB = 35–41% of budget)
+/// share automatically before total VRAM breaches WDDM's budget and triggers
+/// PCIe paging.
+const SHARE_OVER: u64 = 30;
 /// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
 /// keep dedicated memory per target.
 const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
@@ -905,7 +1105,14 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Empty D3D12MA texture blocks trimmed proactively above the residency
+/// watermark (`crate::texheap::trim_empty_blocks`), their freed bytes, and
+/// title textures kept on exact-sized committed fallback instead of bursting
+/// a new D3D12MA pool block past the watermark.
+pub(crate) const TEXHEAP_TRIMMED_BLOCKS: usize = 9;
+pub(crate) const TEXHEAP_TRIMMED_BYTES: usize = 10;
+pub(crate) const TITLE_FALLBACK_BUDGET: usize = 11;
+const COUNTS: usize = 12;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -999,14 +1206,27 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let trimmed_note = if c[TEXHEAP_TRIMMED_BLOCKS] > 0 || c[TITLE_FALLBACK_BUDGET] > 0 {
+        format!(
+            ", {} empty texheap blocks trimmed ({} MB), {} title textures fell back to exact committed past watermark",
+            c[TEXHEAP_TRIMMED_BLOCKS],
+            mb(c[TEXHEAP_TRIMMED_BYTES]),
+            c[TITLE_FALLBACK_BUDGET],
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}{host_mem}; since the last line: {} of {} looks over the target{window_note}, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+        "; the card's budget: target {} of a budget of {}{} (watermark {} at {}%), the use {} it by {}; by class: \
+         {classes} (what no pool names is with the required){heaps}{host_mem}; since the last line: {} of {} looks \
+         over the target{window_note}, {} kept textures dropped for it ({} MB), {} textures placed in a heap made \
+         past it, {} given a heap of their own{trimmed_note}; of {} streamed textures placed {} on 4 KiB, {} MB less \
+         than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
+        mb(f.watermark()),
+        watermark_pct(),
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -1024,12 +1244,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, Figures, LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on, parse_place_at_reset,
-        parse_place_percent, place_limit,
-        reserve_for, reserve_placement, share_decision, shares_by_need, uma_budget_cap, uma_figures,
+        BudgetWindow, CARD_OVER_MOST, COPY_PACK_UNDER, DEFAULT_WATERMARK_PCT, Figures, LOWER_FRAMES, MOST_PRESSURE,
+        Pressure, RAISE_FRAMES, RESET_GRACE, Sample, format_host_memory, host_memory_mb, in_grace, packs_on,
+        parse_place_at_reset, parse_place_percent, parse_watermark_pct, place_limit, reserve_for, reserve_placement,
+        sample, share_decision, shares_by_need, uma_budget_cap, uma_figures,
     };
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::Release};
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
@@ -1281,6 +1502,150 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_made_while_the_system_is_asked_stays_counted() {
+        let placed = AtomicU64::new(0);
+        assert!(reserve_placement(&placed, 10, 30, 12));
+        let (used, _) = sample(&placed, || 0, || {
+            // The system's count is taken; then another thread, by the last
+            // look's figures, takes the rest of the room.
+            let used = 10 + 12;
+            assert!(reserve_placement(&placed, 10, 30, 8));
+            used
+        });
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, used, 30, 1));
+        // With nothing taken meanwhile, the next look clears it.
+        sample(&placed, || 0, || ());
+        assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn heap_bytes_are_reused_until_growth_or_a_new_budget_sample() {
+        let last = Cell::new(None);
+        let epoch = AtomicU64::new(0);
+        for bytes in [0, 64 * MB, 32 * MB] {
+            assert_eq!(super::heap_bytes_for_epoch(&last, &epoch, || bytes), bytes);
+            assert_eq!(super::heap_bytes_for_epoch(&last, &epoch, || panic!("queried twice")), bytes);
+            epoch.fetch_add(1, Release);
+        }
+    }
+
+    #[test]
+    fn heap_growth_during_a_read_invalidates_the_result() {
+        let last = Cell::new(None);
+        let epoch = AtomicU64::new(0);
+        let bytes = super::heap_bytes_for_epoch(&last, &epoch, || {
+            std::thread::scope(|s| {
+                s.spawn(|| epoch.fetch_add(1, Release));
+            });
+            64 * MB
+        });
+        assert_eq!(bytes, 64 * MB);
+        assert_eq!(super::heap_bytes_for_epoch(&last, &epoch, || 128 * MB), 128 * MB);
+    }
+
+    #[test]
+    fn placement_rechecks_a_cached_heap_when_the_budget_sample_observes_a_shrink() {
+        let last = Cell::new(Some((0, 2 * GB)));
+        let epoch = AtomicU64::new(0);
+        let look = std::sync::Mutex::new(super::Look {
+            figures: Some(Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB }),
+            heaps: GB,
+            ..super::EMPTY_LOOK
+        });
+        let (sample, heaps) = super::placement_sample(
+            &epoch,
+            || super::heap_bytes_for_epoch(&last, &epoch, || {
+                match epoch.load(Relaxed) {
+                    1 => {
+                        let _guard = look.try_lock().expect("first retry must be outside LOOK");
+                        GB + 32 * MB
+                    }
+                    2 => {
+                        assert!(look.try_lock().is_err(), "second collision must use the locked sample");
+                        GB + 64 * MB
+                    }
+                    _ => panic!("unexpected allocator query"),
+                }
+            }),
+            || {
+                let guard = look.lock().unwrap();
+                // Refresh on the first look, then simulate ongoing allocations.
+                assert!(epoch.fetch_add(1, Release) < 2);
+                Some(guard)
+            },
+        )
+        .unwrap();
+        assert_eq!(epoch.load(Relaxed), 2);
+        assert_eq!(sample.figures.unwrap().projected(sample.heaps, heaps, 0).used, 6 * GB + 64 * MB);
+        assert!(look.try_lock().is_err());
+    }
+
+    #[test]
+    fn heaps_made_or_let_go_while_the_system_is_asked_do_not_hide_growth() {
+        let placed = AtomicU64::new(0);
+        for (before, after) in [(4, 5), (5, 4), (4, 4)] {
+            let heaps = AtomicU64::new(before);
+            let (_, baseline) = sample(&placed, || heaps.load(Relaxed), || heaps.store(after, Relaxed));
+            assert_eq!(baseline, 4, "{before} to {after}");
+        }
+    }
+
+    #[test]
+    fn projection_releases_the_sample_before_reading_heaps_and_keeps_its_epoch() {
+        let look = std::sync::Mutex::new(super::Look {
+            figures: Some(Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB }),
+            heaps: GB,
+            ..super::EMPTY_LOOK
+        });
+        let placed = AtomicU64::new(120 * MB);
+        let projected = super::project_sample(look.lock().unwrap(), &placed, || {
+            // A new sample can arrive while the allocator reports its heaps.
+            let mut next = look.try_lock().expect("allocator called with LOOK held");
+            next.figures = None;
+            next.heaps = 0;
+            placed.store(0, Relaxed);
+            GB + 32 * MB
+        })
+        .unwrap();
+        assert_eq!(projected.used, 6 * GB + 152 * MB);
+    }
+
+    #[test]
+    fn texture_growth_and_placements_share_the_same_headroom() {
+        let f = Figures { budget: 8 * GB, system: 8 * GB, used: 7_500 * MB };
+        let limit = f.target();
+        let placed = AtomicU64::new(0);
+        assert_eq!(limit, 7_680 * MB);
+        assert!(reserve_placement(&placed, f.used, limit, 120 * MB));
+
+        // A 32 MiB heap arrived after the sample. Either source of growth
+        // alone would fit another 64 MiB block, but together only 28 remain.
+        let heaps = GB + 32 * MB;
+        let projected = f.projected(GB, heaps, placed.load(Relaxed));
+        assert!(!projected.fits(64 * MB));
+        assert!(projected.fits(28 * MB));
+        assert!(!projected.fits(28 * MB + 1));
+
+        // A copy must see that same limit, counting earlier copies once.
+        let used = f.projected(GB, heaps, 0).used;
+        assert!(!reserve_placement(&placed, used, limit, 64 * MB));
+        assert!(reserve_placement(&placed, used, limit, 28 * MB));
+        assert!(!reserve_placement(&placed, used, limit, 1));
+        assert_eq!(f.projected(GB, heaps, placed.load(Relaxed)).used, limit);
+    }
+
+    #[test]
+    fn projections_never_credit_shrinks_or_wrap_on_overflow() {
+        let f = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB };
+        assert_eq!(f.projected(GB, 0, MB).used, f.used + MB);
+        assert_eq!(f.projected(GB, GB, 0).used, f.used);
+        assert_eq!(f.projected(0, u64::MAX, 1).used, u64::MAX);
+        assert_eq!(f.projected(0, MB, u64::MAX).used, u64::MAX);
+        assert!(!f.fits(u64::MAX));
+    }
+
+    #[test]
     fn a_placement_is_taken_exactly_up_to_the_limit() {
         // the same line as the test-then-add it replaced: used + placed + bytes <= limit
         let placed = AtomicU64::new(0);
@@ -1297,9 +1662,11 @@ mod tests {
         assert!(share_decision(Some(true), true, false, 20 * GB, None, false).unwrap().share);
         assert!(!share_decision(None, true, false, 20 * GB, None, false).unwrap().share);
         assert!(share_decision(None, true, false, 8 * GB, None, false).unwrap().share);
-        // not UMA: unchanged
+        // discrete GPUs: 8-12 GB cards (budget < 12 GiB) share natively; 16 GB stays off until needed
         assert!(share_decision(None, false, false, 0, Some(8 * GB), false).unwrap().share);
+        assert!(share_decision(None, false, false, 0, Some(11_323 * MB), false).unwrap().share);
         assert!(!share_decision(None, false, false, 0, Some(12 * GB), false).unwrap().share);
+        assert!(!share_decision(None, false, false, 0, Some(15 * GB), false).unwrap().share);
         // a UMA host out of scope (Intel, APU under Wine) shares as ever
         assert!(share_decision(None, false, true, 0, None, false).unwrap().share);
     }
@@ -1307,26 +1674,52 @@ mod tests {
     #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
-        // Normal 21-50% pools on 12-16 GB discrete GPUs stay unshared and lazy-committed.
-        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
-        assert!(shares_by_need(true, mb(12000), mb(2757)).is_none());
-        assert!(shares_by_need(true, mb(12200), mb(3400)).is_none());
-        assert!(shares_by_need(true, mb(11323), mb(5500)).is_none());
-        assert!(shares_by_need(true, mb(15200), mb(5855)).is_none());
-        assert!(shares_by_need(true, mb(12000), mb(10200)).is_none()); // exactly 85%
-        // True > 85% VRAM pressure still triggers need-based sharing on < 16 GiB budgets.
-        assert!(shares_by_need(true, mb(11323), mb(9700)).is_some());
-        assert!(shares_by_need(true, mb(12000), mb(10300)).is_some());
-        assert!(shares_by_need(true, mb(15200), mb(13000)).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(14000)).is_some());
+        let fig = |budget_mb: u64, used_mb: u64| Figures {
+            budget: mb(budget_mb),
+            system: mb(budget_mb),
+            used: mb(used_mb),
+        };
+        // Normal 15-24% 1440p pools on 16 GB discrete GPUs stay unshared and lazy-committed.
+        assert!(shares_by_need(true, fig(14_800, 5_000), mb(2_308)).is_none());
+        assert!(shares_by_need(true, fig(15_200, 6_000), mb(3_400)).is_none());
+        assert!(shares_by_need(true, fig(15_200, 4_000), mb(4_500)).is_none()); // 29.6% <= 30%
+        // Native 4K alias pools (~5.2-6.0 GB = 35-41% of 14.8-15.2 GB budget) trigger sharing.
+        assert!(shares_by_need(true, fig(14_800, 5_000), mb(5_193)).is_some());
+        assert!(shares_by_need(true, fig(15_200, 5_000), mb(5_855)).is_some());
+        // Even a smaller pool shares if `used + own` would breach the 88% residency watermark.
+        assert!(shares_by_need(true, fig(14_800, 10_800), mb(2_500)).is_some());
         // >= 16 GiB budgets (20-24 GB cards) never share by need.
-        assert!(shares_by_need(true, mb(23400), mb(21000)).is_none());
-        assert!(shares_by_need(true, mb(23500), mb(21000)).is_none());
-        assert!(shares_by_need(true, mb(16384), mb(15000)).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
+        assert!(shares_by_need(true, fig(23_400, 5_000), mb(21_000)).is_none());
+        assert!(shares_by_need(true, fig(16_384, 5_000), mb(15_000)).is_none());
+        assert!(shares_by_need(true, fig(16_384, 0), u64::MAX).is_none());
         // Disabled by_need never shares regardless of percentage.
-        assert!(shares_by_need(false, mb(11323), mb(10500)).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+        assert!(shares_by_need(false, fig(14_800, 10_000), mb(5_500)).is_none());
+        assert!(shares_by_need(false, fig(15_500, 0), mb(15_000)).is_none());
+    }
+
+    #[test]
+    fn residency_watermark_parses_bounds_and_clamps_to_target() {
+        use std::ffi::OsStr;
+        let read = |s: &str| parse_watermark_pct(Some(OsStr::new(s)));
+        assert_eq!(parse_watermark_pct(None), None);
+        assert_eq!(read("88"), Some(88));
+        assert_eq!(read(" 85% "), Some(85));
+        assert_eq!(read("50"), Some(50));
+        assert_eq!(read("95"), Some(95));
+        for bad in ["", "49", "96", "100", "0", "abc"] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+        // 16 GB RX 9070 XT (14.8 GiB budget): 88% watermark sits strictly below 93.75% target.
+        let rx9070 = Figures { budget: 14_800 * MB, system: 14_800 * MB, used: 0 };
+        assert_eq!(rx9070.watermark_at(DEFAULT_WATERMARK_PCT), 14_800 * MB * 88 / 100);
+        assert!(rx9070.watermark_at(DEFAULT_WATERMARK_PCT) < rx9070.target());
+        // 8 GB card (7.2 GiB budget): 88% leaves ~864 MiB headroom below budget.
+        let card8 = Figures { budget: 7_200 * MB, system: 7_200 * MB, used: 0 };
+        assert_eq!(card8.watermark_at(DEFAULT_WATERMARK_PCT), 7_200 * MB * 88 / 100);
+        assert!(card8.budget - card8.watermark_at(DEFAULT_WATERMARK_PCT) >= 800 * MB);
+        // Very small budget where target (75%) < 88% clamps watermark to target.
+        let tiny = Figures { budget: GB, system: GB, used: 0 };
+        assert_eq!(tiny.watermark_at(DEFAULT_WATERMARK_PCT), tiny.target());
     }
 
     #[test]
@@ -1337,7 +1730,8 @@ mod tests {
         };
         assert_eq!(why(Some(true), false, None, false), Some("VICTORYX_ALIAS_SHARE"));
         assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
-        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 12 GB"));
+        assert_eq!(why(None, false, Some(11_323 * MB), false), Some("the card's budget is under 12 GB"));
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         assert_eq!(why(None, false, Some(gib(12)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);

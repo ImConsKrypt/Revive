@@ -964,7 +964,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
-pub(crate) fn report() {
+pub(crate) fn report(first_window: bool) {
     if !times() {
         return;
     }
@@ -1049,8 +1049,11 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    // Work lands asynchronously and may predate this swap chain. Only
+    // complete reports carry the frame-window marker read by frame_report.
+    let span = if first_window { "partial, may include earlier work across" } else { "per frame over" };
     tracing::info!(
-        "the card's time by what ran (VICTORYX_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
+        "the card's time by what ran (VICTORYX_CARD_TIMES), {span} {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",

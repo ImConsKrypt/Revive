@@ -14,7 +14,10 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, pack, pipeline_in};
+use super::{
+    COUNTS, Found, RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, in_play, keep_compiled, name, pack,
+    pipeline_in, queued_writes, read,
+};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -266,6 +269,17 @@ fn native_windows_compute_blob_dispatch() {
     eprintln!(
         "Cold and warm readbacks: all {WORDS} words matched (1, 4, …, 190); warm PSO accepted the disk blob"
     );
+
+    // What a title thread compiled is asked for its blob by the writer.
+    let theirs = super::name("compute", b"u0", &[&code], "made by a title thread");
+    in_play(|| keep_compiled(&store, warm.clone(), theirs.clone(), false));
+    end();
+    assert_eq!(queued_writes(), 0);
+    assert!(
+        matches!(read(&store, &theirs), Found::Blob(blob) if !blob.is_empty()),
+        "the writer kept the blob of a title thread's pipeline"
+    );
+    eprintln!("GetCachedBlob: {}", COUNTS.get_blob.text());
 
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();

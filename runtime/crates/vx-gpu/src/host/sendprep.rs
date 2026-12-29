@@ -16,18 +16,28 @@
 //! submission. `VICTORYX_SEND_AS_PREPARED_PARTS` allows two or three groups.
 //! The default three target a quarter, a quarter and a half of the batch's
 //! preparation weight (two groups on <=12T frame CPUs).
+//! With work still on the same queue, automatic scheduling uses at most
+//! two groups. An explicit parts setting overrides this soft limit.
 //!
 //! `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT` (default 2) sends a call whole,
-//! exactly as with splitting off, while that many submissions or more are
+//! exactly as with splitting off, while that many fence values or more are
 //! still outstanding on its host queue: the card has work queued, so an early
 //! group gains nothing and its extra `ExecuteCommandLists` boundary costs card
 //! time. `0` splits whatever the queue depth. The in-flight gate and the 512
 //! weight default up to 16 frame threads are ported from `skuza-oss/vodka`
 //! (`crates/larp-gpu/src/host/sendprep.rs`, GPL-3.0-or-later).
+//!
+//! `VICTORYX_SEND_AS_PREPARED_REFILL` (default off; `1` is 24 lists,
+//! another number that many) opens that gate again for a queue about to run
+//! dry. The gate counts fence values, and a value may stand for one list of
+//! ours or none. For [`REFILL_FRAMES`] frames after a call found its queue
+//! dry, or a call sent whole outlasted what the queue held, a call is also
+//! split with at most that many lists outstanding. The cuts, their checks
+//! and the order of the sends are those of any other split.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
 use crate::object::This;
@@ -45,7 +55,7 @@ fn default_min_weight_for(frame_threads: usize) -> u64 {
 }
 
 /// `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT`: at this many outstanding
-/// submissions on the host queue, or more, a call is sent whole (default 2;
+/// fence values on the host queue, or more, a call is sent whole (default 2;
 /// `0` turns the gate off).
 fn split_max_inflight() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
@@ -61,15 +71,116 @@ fn parse_max_inflight(value: Option<&str>) -> u64 {
     }
 }
 
-/// Whether a call may be split, given the host queue's last signalled value
-/// `sent` and its completed value (asked only when needed). The fence goes up
-/// by one per submission, so `sent - completed` is the submissions still on
-/// the card. The depth is a scheduling hint only: completion may overtake the
-/// snapshot, which at worst splits or keeps whole one call more. Either way
-/// the call is sent by an existing path with the same order and fences.
-/// Ported from `skuza-oss/vodka` (GPL-3.0-or-later).
-fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
-    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
+/// Outstanding fence values on this queue, or None to send the call whole.
+/// One submission can signal more than once. This snapshot only chooses
+/// a scheduling policy. Every cut must still pass the dependency checks.
+/// Based on the gate from `skuza-oss/vodka` (GPL-3.0-or-later).
+fn split_depth(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> Option<u64> {
+    if sent == 0 {
+        return Some(0);
+    }
+    let depth = sent.saturating_sub(completed());
+    (max_inflight == 0 || depth < max_inflight).then_some(depth)
+}
+
+/// `VICTORYX_SEND_AS_PREPARED_REFILL`'s lists when it is only turned on.
+const REFILL_LISTS: u64 = 24;
+
+/// How long a dry queue keeps the refill gate open. Card idle time comes in
+/// runs of frames: on the measured route eight frames reach most of it and
+/// leave about three frames in four as they were.
+const REFILL_FRAMES: u64 = 8;
+
+/// Outstanding lists at which a call may still refill a queue that lately ran
+/// dry; 0 with the switch off.
+fn refill_lists() -> u64 {
+    static LISTS: OnceLock<u64> = OnceLock::new();
+    *LISTS.get_or_init(|| parse_refill(std::env::var("VICTORYX_SEND_AS_PREPARED_REFILL").ok().as_deref()))
+}
+
+/// Unset, `0`, `off` and anything unknown are off.
+fn parse_refill(value: Option<&str>) -> u64 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => REFILL_LISTS,
+        v => v.and_then(|v| v.parse().ok()).unwrap_or(0),
+    }
+}
+
+const MARKS: usize = 64;
+
+/// The title-path lists sent to a host queue, and how many had been sent at
+/// each of its latest fence values. Written under the submission lock, read
+/// without it. A torn look only chooses a scheduling policy.
+struct Backlog {
+    sent: AtomicU64,
+    marks: [AtomicU64; MARKS],
+}
+
+impl Backlog {
+    const fn new() -> Self {
+        Self { sent: AtomicU64::new(0), marks: [const { AtomicU64::new(0) }; MARKS] }
+    }
+
+    fn queued(&self, lists: usize) {
+        self.sent.fetch_add(lists as u64, Relaxed);
+    }
+
+    fn marked(&self, value: u64) {
+        self.marks[value as usize % MARKS].store(self.sent.load(Relaxed), Relaxed);
+    }
+
+    /// The lists between two fence values. None if the marks do not reach
+    /// back that far. A submission the card is part way through counts whole.
+    fn outstanding(&self, sent: u64, completed: u64) -> Option<u64> {
+        let depth = sent.saturating_sub(completed);
+        if depth == 0 {
+            return Some(0);
+        }
+        let at = |value: u64| self.marks[value as usize % MARKS].load(Relaxed);
+        (depth < MARKS as u64).then(|| at(sent).saturating_sub(at(completed)))
+    }
+}
+
+static BACKLOG: [Backlog; 2] = [const { Backlog::new() }; 2];
+
+/// Per host queue, one above the last frame it was seen dry; 0 for never.
+static DRY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn ran_dry(queue: usize) {
+    DRY[queue].store(crate::frame::current() + 1, Relaxed);
+}
+
+/// Whether a call the depth gate would send whole refills its queue instead.
+fn refills(limit: u64, dry: u64, frame: u64, lists: Option<u64>) -> bool {
+    limit != 0
+        && dry != 0
+        && (frame + 1).saturating_sub(dry) <= REFILL_FRAMES
+        && lists.is_some_and(|lists| lists <= limit)
+}
+
+/// `Host::send_groups`: `lists` went to the queue, under the submission lock.
+pub(super) fn queued(queue: usize, lists: usize) {
+    BACKLOG[queue].queued(lists);
+}
+
+/// `Host::signal`: `value` is signalled behind everything queued so far.
+/// Called before the value is published.
+pub(super) fn marked(queue: usize, value: u64) {
+    BACKLOG[queue].marked(value);
+}
+
+/// The submission lock, the wait for it counted if another thread has it.
+pub(super) fn lock(submitted: &Mutex<[u64; 2]>) -> MutexGuard<'_, [u64; 2]> {
+    match submitted.try_lock() {
+        Ok(held) => return held,
+        Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+        Err(TryLockError::WouldBlock) => {}
+    }
+    let waiting = Instant::now();
+    let held = submitted.lock().unwrap_or_else(|e| e.into_inner());
+    add(LOCK_WAITS, 1);
+    add(LOCK_US, waiting.elapsed().as_micros() as u64);
+    held
 }
 
 /// Default maximum groups given the effective frame logical thread count
@@ -112,7 +223,8 @@ fn mode() -> u8 {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
                 mode = name(m),
-                parts = parts(),
+                parts = parts().limit,
+                adaptive = parts().adaptive,
                 min_weight = min_weight(),
                 max_inflight = split_max_inflight(),
                 "send as prepared: {}",
@@ -138,15 +250,25 @@ fn name(m: u8) -> &'static str {
 /// `VICTORYX_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
 /// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
 /// still overlapping GPU work) and 3 on >12T CPUs.
-fn parts() -> usize {
-    static PARTS: OnceLock<usize> = OnceLock::new();
-    *PARTS.get_or_init(|| {
-        let default = default_parts_for(super::effective_frame_threads());
-        std::env::var("VICTORYX_SEND_AS_PREPARED_PARTS")
+struct Parts {
+    limit: usize,
+    adaptive: bool,
+}
+
+impl Parts {
+    fn for_depth(&self, depth: u64) -> usize {
+        if self.adaptive && depth != 0 { 2 } else { self.limit }
+    }
+}
+
+fn parts() -> &'static Parts {
+    static PARTS: OnceLock<Parts> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        let configured = std::env::var("VICTORYX_SEND_AS_PREPARED_PARTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
-            .clamp(2, 3)
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let limit = configured.unwrap_or_else(|| default_parts_for(super::effective_frame_threads())).clamp(2, 3);
+        Parts { limit, adaptive: configured.is_none() && limit > 2 }
     })
 }
 
@@ -176,7 +298,16 @@ const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
 /// Calls sent whole because the host queue already had enough in flight.
 const BUSY: usize = 21;
-const N: usize = 22;
+/// Heavy calls planned with two groups instead of three while already busy.
+const LIMITED: usize = 22;
+/// Calls split only because the queue lately ran dry and holds few lists.
+const REFILLED: usize = 23;
+/// Busy calls sent whole whose queue had run dry when they were ready.
+const DRAINED: usize = 24;
+/// Submissions that found the submission lock taken, and how long they stood.
+const LOCK_WAITS: usize = 25;
+const LOCK_US: usize = 26;
+const N: usize = 27;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -385,34 +516,41 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
+    plan_with(lists, min_weight(), parts().limit)
 }
 
-fn plan_with(lists: &[This], threshold: u64) -> Plan {
+fn plan_with(lists: &[This], threshold: u64, group_limit: usize) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    // Pin exactly the same recordings as host_lists_of in one flat buffer.
+    // Release every recording lock before inspecting deferred work.
+    let mut hosts = Vec::with_capacity(n);
+    let mut counts = Vec::with_capacity(n);
+    let mut setup = Vec::with_capacity(n);
+    for &list in lists {
+        let start = hosts.len();
+        setup.push(crate::list::append_host_lists(list, &mut hosts));
+        counts.push(hosts.len() - start);
+    }
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists
-        .iter()
-        .zip(&hosts)
-        .map(|(&list, hosts)| {
-            let mut summary = summary(hosts, Some((&written, &by_copy)));
-            // Keep setup syncs in the first group because they order the whole
-            // submission behind earlier work on the other queue.
-            summary.run |= crate::list::has_setup_sync(list);
-            summary
-        })
-        .collect();
-    let bounds = cut_bounds_with(&sums, parts(), threshold);
+    let mut rest = hosts.as_slice();
+    let mut sums = Vec::with_capacity(n);
+    for (&count, sync) in counts.iter().zip(setup) {
+        let (batch, tail) = rest.split_at(count);
+        let mut sum = summary(batch, Some((&written, &by_copy)));
+        // Setup orders the entire submission behind work on the other queue.
+        sum.run |= sync;
+        sums.push(sum);
+        rest = tail;
+    }
+    let bounds = cut_bounds_with(&sums, group_limit, threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
@@ -488,6 +626,9 @@ struct Call {
 
 thread_local! {
     static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
+    /// A busy call about to be sent whole: its host queue, and that queue's
+    /// last fence value when the call began.
+    static WHOLE: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
 }
 
 /// Clears this thread's call when the send is over, however it ends.
@@ -507,20 +648,41 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     line_due();
+    WHOLE.set(None);
     add(CALLS, 1);
     if lists.len() < 2 {
         add(SMALL, 1);
         return false;
     }
     let sent = host.signalled[queue].load(Acquire);
-    if !should_split(sent, split_max_inflight(), || {
+    let mut completed = 0;
+    let gate = split_depth(sent, split_max_inflight(), || {
         // SAFETY: a plain query of the live host queue's fence.
-        unsafe { host.fences[queue].GetCompletedValue() }
-    }) {
-        // Sent whole by the caller, as with the switch off.
-        add(BUSY, 1);
-        return false;
-    }
+        completed = unsafe { host.fences[queue].GetCompletedValue() };
+        completed
+    });
+    let refill = gate.is_none()
+        && refills(
+            refill_lists(),
+            DRY[queue].load(Relaxed),
+            crate::frame::current(),
+            BACKLOG[queue].outstanding(sent, completed),
+        );
+    let depth = match gate {
+        Some(depth) => {
+            if depth == 0 {
+                ran_dry(queue);
+            }
+            depth
+        }
+        None if refill => sent.saturating_sub(completed),
+        None => {
+            // Sent whole by the caller, as with the switch off.
+            add(BUSY, 1);
+            WHOLE.set(Some((queue, sent)));
+            return false;
+        }
+    };
     let threshold = min_weight();
     if quick_weight(lists, threshold) < threshold {
         add(SMALL, 1);
@@ -530,12 +692,19 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     crate::submitzones::to(crate::submitzones::Place::Sweep);
     super::sweep_staged_outside_lock();
     let planning = Instant::now();
-    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let mut submitted = Some(lock(&host.submitted));
+    let limit = parts().for_depth(depth);
+    if limit < parts().limit {
+        add(LIMITED, 1);
+    }
+    let plan = plan_with(lists, threshold, limit);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
         return false;
+    }
+    if refill {
+        add(REFILLED, 1);
     }
     let _clear = Clear;
     if m == REPORT {
@@ -620,8 +789,11 @@ pub(super) fn begin() {
 }
 
 /// `Host::submit`: a run's steps have run.
-pub(super) fn prepared() {
-    if mode() == OFF {
+pub(super) fn prepared(index: usize, runs: usize) {
+    // Live measurements use only the two endpoints. Report mode also needs
+    // the intermediate timestamps at each hypothetical cut.
+    let m = mode();
+    if m == OFF || (index != 0 && index + 1 != runs && m != REPORT) {
         return;
     }
     CALL.with(|c| {
@@ -647,6 +819,18 @@ pub(super) fn blocked() {
             add(LATER_BLOCKED, 1);
         }
     });
+}
+
+/// `Host::submit`: a title submission is prepared and goes to `queue` now. If
+/// it is a call the depth gate sent whole and the queue has meanwhile finished
+/// all it held, the card stood still for the rest of the preparing.
+pub(super) fn sending(host: &super::Host, queue: usize) {
+    let Some((on, sent)) = WHOLE.take() else { return };
+    // SAFETY: a plain query of the live host queue's fence.
+    if on == queue && unsafe { host.fences[queue].GetCompletedValue() } >= sent {
+        add(DRAINED, 1);
+        ran_dry(queue);
+    }
 }
 
 /// `Host::submit`: the group was sent with its fence signalled behind it.
@@ -764,9 +948,10 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     };
     tracing::info!(
         "send as prepared (VICTORYX_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
-         busy_calls={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
+         busy_calls={} limited_to_two={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
-         later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
+         later_groups_waited_for_flights={} unmatched={} refill_lists={} refilled_calls={} whole_calls_drained={} \
+         lock_waits={} lock_wait_ms_per_frame={:.3}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
@@ -774,6 +959,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[SPLIT],
         d[SMALL],
         d[BUSY],
+        d[LIMITED],
         per(d[GROUPS]),
         per(d[EARLY]),
         ms(d[ADVANCE_US]),
@@ -786,6 +972,11 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         ms(d[PLAN_US]),
         d[LATER_BLOCKED],
         d[UNMATCHED],
+        refill_lists(),
+        d[REFILLED],
+        d[DRAINED],
+        d[LOCK_WAITS],
+        ms(d[LOCK_US]),
         d[CUT_TWICE],
         d[CUT_RUN],
         d[CUT_TITLE_WRITE],
@@ -862,19 +1053,36 @@ mod tests {
 
     #[test]
     fn in_flight_gate_sends_whole_once_the_queue_is_deep() {
-        // Gate off: always split, and the fence is never asked.
-        assert!(should_split(100, 0, || panic!("no fence query with the gate off")));
-        // Fewer signals than the gate ever sent: cannot be deep, no query.
-        assert!(should_split(0, 2, || panic!("no fence query while shallow")));
-        assert!(should_split(1, 2, || panic!("no fence query while shallow")));
+        // Gate off still reports depth to the automatic parts policy.
+        assert_eq!(split_depth(100, 0, || 95), Some(5));
+        assert_eq!(split_depth(0, 2, || panic!("nothing sent yet")), Some(0));
+        assert_eq!(split_depth(1, 2, || 0), Some(1));
         // In flight = sent - completed.
-        assert!(should_split(10, 2, || 10));
-        assert!(should_split(10, 2, || 9));
-        assert!(!should_split(10, 2, || 8));
-        assert!(!should_split(10, 2, || 0));
-        assert!(should_split(10, 3, || 8));
+        assert!(split_depth(10, 2, || 10).is_some());
+        assert!(split_depth(10, 2, || 9).is_some());
+        assert!(split_depth(10, 2, || 8).is_none());
+        assert!(split_depth(10, 2, || 0).is_none());
+        assert!(split_depth(10, 3, || 8).is_some());
         // A completed value read after a later signal (overtaken snapshot).
-        assert!(should_split(10, 2, || 11));
+        assert!(split_depth(10, 2, || 11).is_some());
+    }
+
+    #[test]
+    fn queued_work_batches_the_tail_without_crossing_setup_or_overriding_explicit_parts() {
+        let auto = Parts { limit: 3, adaptive: true };
+        let fixed = Parts { limit: 3, adaptive: false };
+        let lists = [128, 128, 256].map(|weight| Summary { weight, ..Summary::default() });
+        let plan = |parts: &Parts, done| {
+            let depth = split_depth(12, 2, || done)?;
+            Some(cut_bounds_with(&lists, parts.for_depth(depth), 512))
+        };
+        assert_eq!(plan(&auto, 12).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(plan(&auto, 11).unwrap(), [0, 2, 3]);
+        assert_eq!(plan(&fixed, 11).unwrap(), [0, 1, 2, 3]);
+        assert!(plan(&auto, 10).is_none());
+        let mut setup = lists;
+        setup[2].run = true;
+        assert_eq!(cut_bounds_with(&setup, auto.for_depth(1), 512), [0, 3]);
     }
 
     #[test]
@@ -885,6 +1093,71 @@ mod tests {
         assert_eq!(parse_max_inflight(Some("many")), 2);
         assert_eq!(parse_max_inflight(Some(" 0 ")), 0);
         assert_eq!(parse_max_inflight(Some("3")), 3);
+    }
+
+    #[test]
+    fn refill_switch_parses() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("many"), Some("-1")] {
+            assert_eq!(parse_refill(off), 0);
+        }
+        assert_eq!(parse_refill(Some("1")), REFILL_LISTS);
+        assert_eq!(parse_refill(Some(" ON ")), REFILL_LISTS);
+        assert_eq!(parse_refill(Some("40")), 40);
+    }
+
+    #[test]
+    fn backlog_counts_lists_and_not_fence_values() {
+        let b = Backlog::new();
+        assert_eq!(b.outstanding(0, 0), Some(0));
+        b.queued(20);
+        b.marked(1);
+        b.marked(2); // a signal with no list behind the last
+        b.queued(1);
+        b.marked(3);
+        assert_eq!(b.outstanding(3, 0), Some(21));
+        assert_eq!(b.outstanding(3, 1), Some(1));
+        assert_eq!(b.outstanding(3, 3), Some(0));
+        // The fence passed the value read before it.
+        assert_eq!(b.outstanding(2, 3), Some(0));
+        for value in 4..200 {
+            b.queued(2);
+            b.marked(value);
+        }
+        assert_eq!(b.outstanding(199, 199 - 63), Some(126));
+        assert_eq!(b.outstanding(199, 199 - 64), None);
+    }
+
+    #[test]
+    fn refills_only_a_shallow_queue_that_lately_ran_dry() {
+        // Dry on frame 100 (stored one above).
+        assert!(refills(24, 101, 100, Some(24)));
+        assert!(refills(24, 101, 100 + REFILL_FRAMES, Some(1)));
+        assert!(!refills(24, 101, 101 + REFILL_FRAMES, Some(1)));
+        assert!(!refills(24, 101, 100, Some(25)));
+        assert!(!refills(24, 101, 100, None));
+        assert!(!refills(24, 0, 0, Some(0)));
+        assert!(!refills(0, 101, 100, Some(0)));
+        // Another thread noted a later frame than this one read.
+        assert!(refills(24, 102, 100, Some(0)));
+    }
+
+    #[test]
+    fn the_submission_lock_is_taken_free_held_and_poisoned() {
+        let m = Mutex::new([1u64, 2]);
+        *lock(&m) = [3, 4];
+        std::thread::scope(|s| {
+            let held = m.lock().unwrap();
+            let waiter = s.spawn(|| *lock(&m));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(held);
+            assert_eq!(waiter.join().unwrap(), [3, 4]);
+            let poisoner = s.spawn(|| {
+                let _held = m.lock().unwrap();
+                panic!("poison")
+            });
+            assert!(poisoner.join().is_err());
+        });
+        assert_eq!(*lock(&m), [3, 4]);
     }
 
     /// Fat-LTO release micro-benchmark measuring `cut_bounds_with` planning cost

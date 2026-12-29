@@ -17,6 +17,17 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
+/// Read the switch `name` from the environment: on when unset or an on
+/// word, off for an off word (an empty value is one), and on with a warning
+/// for any other value. For a switch whose default is on.
+pub fn on_unless_off(name: &str) -> bool {
+    value_on_unless_off(name, std::env::var_os(name).as_deref())
+}
+
+fn value_on_unless_off(name: &str, value: Option<&OsStr>) -> bool {
+    value.is_none() || value_on(name, value)
+}
+
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -55,6 +66,20 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     found
 }
 
+/// What `text`, a value already read, says as a switch word: `Some(true)`
+/// for an on word, `Some(false)` for an off word, `None` for anything else
+/// (an empty value too). For a variable that takes a switch word or a value
+/// of its own, a number or a list of names, whose reader decides what the
+/// rest means. Ignores case and surrounding whitespace, and warns of
+/// nothing.
+pub fn on_off(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
@@ -78,7 +103,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, on_off, said, value_on, value_on_unless_off, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -118,6 +143,20 @@ mod tests {
                 Said::Unknown(OsStr::new(value)),
                 "{value:?} should not be a switch word"
             );
+        }
+    }
+
+    #[test]
+    fn on_off_knows_the_switch_words_and_leaves_the_rest_to_its_reader() {
+        for value in ["1", "on", " YES ", "True", "1\r"] {
+            assert_eq!(on_off(value), Some(true), "{value:?}");
+        }
+        for value in ["0", "off", " No ", "FALSE", "0 "] {
+            assert_eq!(on_off(value), Some(false), "{value:?}");
+        }
+        // A number, a list of names, and nothing: the reader's own.
+        for value in ["", " ", "2", "20", "requests,uploads", "\"0\"", "offline"] {
+            assert_eq!(on_off(value), None, "{value:?}");
         }
     }
 
@@ -190,5 +229,16 @@ mod tests {
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
         assert_eq!(word_in("VICTORYX_TEST", Some(OsStr::new("fast")), &[]), None);
+    }
+
+    #[test]
+    fn default_on_switches_only_turn_off_for_off_words() {
+        assert!(value_on_unless_off("X", None));
+        for v in ["0", "", "off", "FALSE", " no "] {
+            assert!(!value_on_unless_off("X", Some(OsStr::new(v))), "{v:?}");
+        }
+        for v in ["1", "on", "true", "yes", "2"] {
+            assert!(value_on_unless_off("X", Some(OsStr::new(v))), "{v:?}");
+        }
     }
 }

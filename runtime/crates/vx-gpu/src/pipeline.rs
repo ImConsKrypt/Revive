@@ -73,6 +73,9 @@ pub(crate) struct Shader {
     /// Its translation that reads every table constant view through the lists
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
+    /// Lazily computed static full-overwrite proof for compute shaders
+    /// (`crate::twin_overwrite`, `VICTORYX_TWIN_OVERWRITE_SKIP`).
+    overwrite: OnceLock<crate::twin_overwrite::ComputeOverwriteProfile>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -125,13 +128,39 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
+                overwrite: OnceLock::new(),
             })
         })
         .clone()
 }
 
+/// Binding policy used by the translation, including packed cache hits.
+/// A replacement candidate uses Lists even when its replacement is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Bindings {
+    Normal,
+    Lean,
+    Lists,
+}
+
+impl Bindings {
+    fn for_stage(quad: bool, lists: bool, lean: bool) -> Self {
+        // A lean retry can still overflow on direct constants. Lists
+        // disables both those and promotions. Quad masking has no lists variant.
+        if lists && !quad {
+            Self::Lists
+        } else if lean {
+            Self::Lean
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    bindings: Bindings,
     pub(crate) host: vx_shader::emit::HostShader,
     pub(crate) used: Vec<vx_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
@@ -170,7 +199,15 @@ impl Shader {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             lists: OnceLock::new(),
+            overwrite: OnceLock::new(),
         }))
+    }
+
+    /// Lazily computed static full-overwrite profile for compute shaders
+    /// (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+    pub(crate) fn overwrite_profile(&self) -> &crate::twin_overwrite::ComputeOverwriteProfile {
+        self.overwrite
+            .get_or_init(|| crate::twin_overwrite::analyze_container(self.stage, &self.container))
     }
 
     /// A copy ([`Shader::unkept`]) is let go: its translation is no longer
@@ -445,6 +482,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     };
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
+        bindings: Bindings::Normal,
         host,
         used: Vec::new(),
         stores: false,
@@ -464,6 +502,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         lists: OnceLock::new(),
+        overwrite: OnceLock::new(),
     }))
 }
 
@@ -478,7 +517,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     let meta = build_native_meta(programs);
-    Some(translated_from_meta(host, meta))
+    Some(translated_from_meta(host, meta, Bindings::Lists))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -530,11 +569,16 @@ fn translate(
             Ok((host, meta))
         },
     )?;
-    Ok(translated_from_meta(host, meta))
+    Ok(translated_from_meta(host, meta, Bindings::for_stage(quad_masked, lists, unpromoted)))
 }
 
-fn translated_from_meta(host: vx_shader::emit::HostShader, meta: crate::shader_cache::NativeMeta) -> Translated {
+fn translated_from_meta(
+    host: vx_shader::emit::HostShader,
+    meta: crate::shader_cache::NativeMeta,
+    bindings: Bindings,
+) -> Translated {
     Translated {
+        bindings,
         host,
         used: meta.used,
         stores: meta.stores,
@@ -619,28 +663,32 @@ fn build_native_meta(programs: Vec<vx_shader::NativeProgram>) -> crate::shader_c
         StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
+    let mut meta = program_meta(programs);
+    meta.stores = stores;
+    meta.stores_by_address = stores_by_address;
+    meta.stores_images = stores_images;
+    meta.threads = threads;
+    meta.depth_first = depth_first;
+    meta
+}
+
+/// Preserve CODE-rule validation for both ordinary and linked stages.
+/// Linked stages reuse the original stage's resource analysis and don't
+/// need to decode the ISA a second time just to persist their DXIL.
+fn program_meta(programs: Vec<vx_shader::NativeProgram>) -> crate::shader_cache::NativeMeta {
+    use vx_shader::HwStage;
     let primary = programs
         .into_iter()
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
-    let (used, code_len, code_fnv, code_rules_digest) = match primary {
-        Some(p) => {
-            let len = p.code.len();
-            let fnv = vx_shader::emit::code_key(&p.code);
-            let digest = vx_shader::emit::code_rules_digest(len, fnv);
-            (p.used, len as u32, fnv, digest)
-        }
-        None => (Vec::new(), 0, 0, [0; 32]),
-    };
+    let Some(p) = primary else { return Default::default() };
+    let len = p.code.len();
+    let fnv = vx_shader::emit::code_key(&p.code);
     crate::shader_cache::NativeMeta {
-        used,
-        stores,
-        stores_by_address,
-        stores_images,
-        threads,
-        depth_first,
-        code_len,
-        code_fnv,
-        code_rules_digest,
+        used: p.used,
+        code_len: len as u32,
+        code_fnv: fnv,
+        code_rules_digest: vx_shader::emit::code_rules_digest(len, fnv),
+        ..Default::default()
     }
 }
 
@@ -776,6 +824,11 @@ pub(crate) fn making() -> u64 {
 /// (`make::asked_unmade`): the prefix send stays back then.
 pub(crate) fn asked_unmade() -> bool {
     make::asked_unmade()
+}
+
+/// Whether the title's world is built (`make::world_built`).
+pub(crate) fn world_built() -> bool {
+    make::world_built()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -1128,6 +1181,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod compile_room;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
@@ -1189,6 +1243,24 @@ pub fn title_samples_at_stall(sample: fn() -> Vec<String>) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::prepare_known;
+
+/// Process totals for the single-use preparation command, once workers drain.
+/// Host pipeline operations (loaded, made without a blob, passed over on disk),
+/// then linked stages (packed hits, translation attempts, in-memory reuse).
+/// These count operations, which need not add up to the number of jobs.
+pub fn preparation_counts() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (hits, misses, shared) = host::link_counts();
+    [
+        blobs::LOADED.load(Relaxed),
+        blobs::MADE.load(Relaxed),
+        blobs::PASSED_OVER.load(Relaxed),
+        hits,
+        misses,
+        shared,
+    ]
+}
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

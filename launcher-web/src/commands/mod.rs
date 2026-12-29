@@ -64,13 +64,15 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         shell::import_set_folder, shell::import_pick_folder, shell::import_start, shell::import_close,
         // play
         play::play_view, play::pick_game_exe, play::detect_settings, play::set_launch_option, play::create_shortcut,
-        play::game_output, play::game_art,
+        play::game_output, play::game_art, play::run_performance,
         // settings
         settings::settings_view, settings::set_setting, settings::apply_profile, settings::revert_settings,
         settings::reset_all_settings, settings::export_settings, settings::import_settings, settings::search_index,
         // warmup
+        warmup::prepare_pipelines, warmup::play_prepared, warmup::cancel_preparation,
         warmup::warmup_view, warmup::warmup_open_cache, warmup::warmup_rebuild, warmup::warmup_pick_install,
-        warmup::warmup_set_install, warmup::warmup_import, warmup::warmup_cancel_copy,
+        warmup::warmup_set_install, warmup::warmup_import, warmup::warmup_import_recording, warmup::warmup_cancel_copy,
+        warmup::fix_nvidia_heap, warmup::open_power_settings,
         // mods
         mods::mods_view, mods::mods_set_builtin, mods::mods_toggle, mods::mods_add_dialog, mods::mods_add_paths,
         mods::mods_remove, mods::mods_open_folder,

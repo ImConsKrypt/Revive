@@ -9,7 +9,7 @@ function B64([string]$path) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(
 
 $assets = @{
   'background.jpg'   = 'data:image/jpeg;base64,' + (B64 "$Root\frontend\assets\background.jpg")
-  'revive-banner.png' = 'data:image/png;base64,' + (B64 "$Root\frontend\assets\revive-banner.png")
+  'emblem.png' = 'data:image/png;base64,' + (B64 "$Root\frontend\assets\emblem.png")
 }
 function Fix-Assets([string]$s) {
   foreach ($k in $assets.Keys) { $s = [regex]::Replace($s, '(\.\./)?assets/' + [regex]::Escape($k), $assets[$k]) }
@@ -29,7 +29,7 @@ $css = (Read-Css "$Root\frontend\css\base.css") + "`n" + (Read-Css "$Root\fronte
 $css = Fix-Assets $css
 
 # --- JS modules
-$files = @(Get-ChildItem "$Root\frontend\js", "$Root\frontend\pages" -Filter *.js -File) + @(Get-Item "$Root\dev\mock.js") + @(Get-ChildItem "$Root\dev\mock" -Filter *.js -File)
+$files = @(Get-ChildItem "$Root\frontend\js", "$Root\frontend\pages" -Filter *.js -File -Recurse) + @(Get-Item "$Root\dev\mock.js") + @(Get-ChildItem "$Root\dev\mock" -Filter *.js -File)
 $imports = [ordered]@{}
 foreach ($f in $files) {
   $dir = Split-Path $f.FullName
@@ -54,6 +54,10 @@ $html = @"
 <title>Project ReVIve launcher (design preview)</title>
 <style>
 $css
+.preview #titlebar { align-items: center; justify-content: flex-start; padding-left: 30px; gap: 12px; }
+.preview #titlebar .wbtn { display: none; }
+.preview #titlebar::before { content: 'INTERACTIVE DEMO'; font-size: 11px; font-weight: 700; letter-spacing: .12em; color: var(--text-primary); }
+.preview #titlebar .drag::before { content: 'Simulated data. No game or cache files are changed.'; font-size: 12px; color: var(--text-secondary); }
 </style>
 <script type="importmap">$map</script>
 <script>

@@ -1,6 +1,7 @@
 // Tools: Fix problems, Crashes & logs, Saves, This PC and Advanced (app/pages.rs's tools page).
 // Commands: src/commands/tools.rs. The tab, the open folds, the log's filter and the variables'
 // filter are this page's own state; everything else comes from tools_view.
+import { t } from '../js/i18n.js';
 
 const TABS = [
   { id: 'fix', name: 'Fix problems' },
@@ -32,11 +33,42 @@ export function mount(el, api, opts = {}) {
   const varOpen = new Map();
   let extraTimer = 0;
   let filterTimer = 0;
+  let fixingNvHeap = false;
 
   // ---- Small pieces ------------------------------------------------------------------------
   const kv = (rows) => `<div class="tl-kv">${rows.map(([k, val, cls]) => `<span class="k">${esc(k)}</span><span class="v ${cls || ''}">${esc(val)}</span>`).join('')}</div>`;
   const foldCard = (id, title, summary, sumKind, body, { cls = '' } = {}) =>
     `<section class="glass card tl-fold ${cls}" data-key="foldcard-${id}">${ui.fold(id, `<span class="h3">${esc(title)}</span><span class="spacer"></span><span class="tl-sum ${sumKind || ''}">${esc(summary)}</span>`, body, folds.has(id))}</section>`;
+
+  const nvHeapBanner = (nv) => {
+    if (!nv?.applicable || nv.configured !== false) return '';
+    const curMb = nv.mb || 512;
+    const recMb = nv.recommended_mb || 2048;
+    const fixBtn = ui.btn(
+      fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Shader Heap ({mb} MB)', { mb: recMb }),
+      {
+        kind: 'slant',
+        act: 'fix-nvprofile',
+        icon: 'bolt',
+        disabled: fixingNvHeap || nv.can_fix === false,
+        data: { mb: recMb },
+        title: nv.command || '',
+      },
+    );
+    const copyBtn = nv.command
+      ? ui.btn(t('Copy command'), { kind: 'sm ghost', act: 'copy-nvprofile', icon: 'copy', title: nv.command })
+      : '';
+    return `<section class="glass card tl-nv-banner" data-key="nv-heap-banner">
+      <div class="tl-nv-head">
+        <div class="icon-tile warn">${icon('warn', 18)}</div>
+        <div class="grow">
+          <div class="hstack"><span class="h2">${esc(t('NVIDIA {mb} MiB shader heap limit detected', { mb: curMb }))}</span>${ui.badge(t('Action advised'), 'yellow')}</div>
+          <div class="sub">${esc(t("NVIDIA's default 512 MiB driver shader heap causes 0x887A0005 / 0x887A0006 GPU crashes in this game. Apply the ReVIve driver profile once (asks for Administrator permission)."))}</div>
+        </div>
+        <div class="hstack">${fixBtn}${copyBtn}</div>
+      </div>
+    </section>`;
+  };
 
   // ---- Header and tabs ---------------------------------------------------------------------
   const head = () => {
@@ -68,8 +100,33 @@ export function mount(el, api, opts = {}) {
     control: ui.seg(`fix:${f.key}`, f.value, f.options),
   });
 
+  const seedsCard = (sd) => {
+    if (!sd) return '';
+    const active = sd.new_pipelines > 0 || sd.waited_pipelines > 0;
+    const sub = [sd.run_file, sd.ago].filter(Boolean).join(' · ');
+    if (!active) {
+      return ui.card(`<div class="hstack tl-seed-clean"><span class="dot ok"></span>
+        <div class="grow"><b>${esc(t('Captured pipeline seeds & live stalls'))}</b>
+          <div class="sub">0 new pipelines · 0 stalls &gt; 25 ms in the latest session${sub ? ` (${esc(sub)})` : ''}</div></div></div>`, { key: 'fix-seeds' });
+    }
+    const chips = (sd.samples || []).slice(0, 4).map((s) =>
+      `<span class="mono tl-seed-chip" title="${esc(s.pso)}">${esc(s.pso.slice(0, 12))}… · ${esc(String(s.ms))} ms</span>`).join('');
+    return ui.card(`${ui.cardHead(t('Captured pipeline seeds & live stalls'), sub, 'flame', ui.badge(`${sd.new_pipelines + sd.waited_pipelines} captured`, 'yellow'))}
+      <div class="tl-seed-figs">
+        <div><div class="v">${esc(sd.new_pipelines.toLocaleString())}</div><div class="k">new_pipelines</div></div>
+        <div><div class="v">${esc(sd.waited_pipelines.toLocaleString())}</div><div class="k">waited_pipelines (&gt; 25 ms)</div></div>
+        <div><div class="v">${esc(sd.longest_wait_ms ? `${sd.longest_wait_ms.toLocaleString()} ms` : '—')}</div><div class="k">longest live PSO wait</div></div>
+      </div>
+      ${chips ? `<div class="tl-seed-chips">${chips}</div>` : ''}
+      <div class="muted tl-para">Your latest session discovered new pipelines or hit unrecorded &gt; 25 ms PSO waits. Prepare them locally in Warm-up, or export a report zip so the new pipeline seeds can be bundled.</div>
+      <div class="hstack">${ui.btn(t('Open Warm-up'), { act: 'go-warmup', icon: 'bolt' })}
+        ${ui.btn('Zip logs for a report', { kind: 'primary', act: 'zip', icon: 'download' })}</div>`, { accent: true, key: 'fix-seeds' });
+  };
+
   const fixTab = () => {
     const x = v.fix;
+    const nvWarn = nvHeapBanner(x.optimizations?.nv_profile);
+    const seeds = seedsCard(x.seeds);
     const common = ui.card(`${ui.cardHead('What goes wrong?', 'Turn on the fix for what you see. Each says what it changes; all can be undone.', 'bolt')}
       <div class="tl-rows">${x.common.map(fixRow).join('')}</div>`, { accent: true, key: 'fix-common' });
     const expert = foldCard('expert', 'Expert fixes', x.expert_on > 0 ? `${x.expert_on} on` : 'Only when support asks for them', x.expert_on > 0 ? 'warn' : '',
@@ -77,17 +134,18 @@ export function mount(el, api, opts = {}) {
     const foot = `<div class="hstack" data-key="fix-foot">
       ${ui.btn('Turn every fix off', { kind: 'danger', act: 'fixes-off', disabled: v.fixes_on === 0, title: v.fixes_on === 0 ? 'No fix is on.' : 'Every fix back to its default.' })}
       ${ui.btn('Zip logs for a report', { act: 'zip', icon: 'download', title: 'One zip with the newest logs and your settings, your Windows user and PC names taken out.' })}</div>`;
-    return common + expert + foot;
+    return nvWarn + seeds + common + expert + foot;
   };
 
   // ---- Crashes & logs ----------------------------------------------------------------------
   const crashCard = (c) => {
     const fix = c.fix
-      ? `<div class="tl-crash-fix"><span class="muted">A fix that often helps:</span> <b>${esc(c.fix.symptom)}</b>${c.fix.on ? '<span class="ok"> · already on</span>' : ` ${ui.link('Turn it on', { act: 'crash-fix', red: true })}`}</div>`
+      ? `<div class="tl-crash-fix"><b>GPU diagnostics (DRED)</b> ${c.fix.on ? '<span class="ok">Enabled</span>' : ui.link('Enable for next start', { act: 'crash-fix', red: true })}<div class="muted">Recording can slow the game. Turn it off in Fix problems after collecting the report.</div></div>`
       : '';
     return `<section class="glass card tl-crash" data-key="crash">
       <div class="hstack"><span class="h2">The game closed unexpectedly</span>${ui.badge('Crash', 'red')}<span class="spacer"></span><span class="muted">${esc(c.ago)} · ${esc(c.duration)} in</span></div>
-      <div class="lilac tl-crash-end">${esc(c.end)}</div>${fix}
+      <div class="lilac tl-crash-end">${esc(c.end)}</div>
+      ${c.guidance ? `<div class="tl-para">${esc(c.guidance)}</div>` : ''}${fix}
       <div class="hstack" style="margin-top:14px">${ui.btn('Make a crash report', { kind: 'slant', act: 'zip', icon: 'download', title: 'Zips the newest logs and your settings (your Windows user and PC names taken out) and shows the zip. Nothing is sent by itself.' })}
       ${ui.link('Ask for help in the community', { act: 'community' })}</div></section>`;
   };
@@ -221,8 +279,61 @@ export function mount(el, api, opts = {}) {
   };
 
   // ---- This PC -----------------------------------------------------------------------------
+  const pcOptCard = (opt) => {
+    if (!opt) return '';
+    const toneCls = (tone) => (tone === 'ok' ? 'ok' : tone ? 'attn' : '');
+    const allOk = [opt.vram_tone, opt.upscaler?.tone, opt.cache?.tone, opt.nv_profile?.tone, opt.power?.tone, opt.vram_usage?.tone]
+      .every((x) => !x || x === 'ok');
+    const headBadge = ui.badge(t(allOk ? 'Ready' : 'Action advised'), allOk ? 'green' : 'yellow');
+    const rows = [
+      [t('GPU & architecture'), `${opt.arch_tier} · ${opt.gpu_name}${opt.driver ? ` (driver ${opt.driver})` : ''}`, 'ok'],
+      [t('VRAM & stream budget'), `${opt.vram} · ${opt.vram_budget}`, toneCls(opt.vram_tone)],
+      [t('Active upscaler'), `${opt.upscaler.active} · ${opt.upscaler.dll}`, toneCls(opt.upscaler.tone)],
+      [t('Pipeline cache'), `${opt.cache.status} · ${opt.cache.detail}`, toneCls(opt.cache.tone)],
+      [t('NVIDIA shader heap'), `${opt.nv_profile.label} — ${opt.nv_profile.detail}`, toneCls(opt.nv_profile.tone)],
+    ];
+    if (opt.power) {
+      rows.push([t('Windows power mode'), `${opt.power.label} — ${opt.power.detail}`, toneCls(opt.power.tone)]);
+    }
+    if (opt.vram_usage) {
+      rows.push([t('Pre-flight GPU memory'), `${opt.vram_usage.label} — ${opt.vram_usage.detail}`, toneCls(opt.vram_usage.tone)]);
+    }
+    const vramChips = opt.vram_usage?.apps?.length
+      ? `<div class="tl-seed-chips tl-vram-chips" data-key="pc-vram-apps">${opt.vram_usage.apps.map((a) => `<span class="mono tl-seed-chip">${esc(a.name)} · ${esc(a.mb.toLocaleString())} MB</span>`).join('')}</div>`
+      : '';
+    const cacheOff = opt.nv_profile?.shader_cache_disabled
+      ? `<div class="tl-nv-cache-warn" data-key="pc-nv-cache-off">${icon('warn', 15)}<div><b>${esc(t('NVIDIA global shader cache disabled'))}</b> — ${esc(opt.nv_profile.shader_cache_warning || 'Enable Shader Cache Size in NVIDIA Control Panel.')}</div></div>`
+      : '';
+    const recMb = opt.nv_profile?.recommended_mb || 2048;
+    const actions = [];
+    if (opt.nv_profile?.applicable && opt.nv_profile.configured === false) {
+      actions.push(ui.btn(
+        fixingNvHeap ? t('Applying…') : t('Fix NVIDIA Shader Heap ({mb} MB)', { mb: recMb }),
+        {
+          kind: 'sm primary',
+          act: 'fix-nvprofile',
+          icon: 'bolt',
+          disabled: fixingNvHeap || opt.nv_profile.can_fix === false,
+          data: { mb: recMb },
+          title: opt.nv_profile.command || '',
+        },
+      ));
+    }
+    if (opt.nv_profile?.command) {
+      actions.push(ui.btn(t('Copy command'), { kind: 'sm', act: 'copy-nvprofile', icon: 'copy', title: opt.nv_profile.command }));
+      actions.push(`<span class="mono faint selectable">${esc(opt.nv_profile.command)}</span>`);
+    }
+    if (opt.power?.throttled) {
+      actions.push(ui.btn(t('Power settings'), { kind: 'sm', act: 'power-settings', icon: 'setting' }));
+    }
+    const foot = actions.length ? `<div class="hstack tl-foot">${actions.join('')}</div>` : '';
+    return ui.card(`${ui.cardHead(t('Effective hardware & optimizations'), t('Detected architecture, active upscaler and cache readiness'), 'gauge', headBadge)}
+      ${kv(rows)}${vramChips}${cacheOff}${foot}`, { accent: true, key: 'pc-opt' });
+  };
+
   const pcTab = () => {
     const x = v.pc;
+    const opt = pcOptCard(x.optimizations);
     const hw = ui.card(`${ui.cardHead('This PC', 'What the launcher read from your hardware.', 'monitor', ui.btn('Detect again', { kind: 'sm', act: 'detect' }))}
       ${kv(x.hw.map(([k, val]) => [k, val]))}`, { accent: true, key: 'hw' });
     const pf = ui.card(`${ui.cardHead('Page file', 'Windows\' extra memory on the disk.', 'layers')}
@@ -234,7 +345,7 @@ export function mount(el, api, opts = {}) {
     const n = x.notes.length + x.warnings.length;
     const dec = foldCard('decisions', 'What the launcher decided for this PC', `${n} notes`, x.warnings.length ? 'warn' : '',
       `<ul class="tl-notes">${x.notes.map((t) => `<li>${esc(t)}</li>`).join('')}${x.warnings.map((t) => `<li class="warn">${icon('warn', 13)} ${esc(t)}</li>`).join('')}</ul>`);
-    return `<div class="grid2 collapse" data-key="pcgrid">${hw}${pf}</div>${sc}${dec}`;
+    return `${opt}<div class="grid2 collapse" data-key="pcgrid">${hw}${pf}</div>${sc}${dec}`;
   };
 
   // ---- Advanced ----------------------------------------------------------------------------
@@ -376,9 +487,32 @@ export function mount(el, api, opts = {}) {
       case 'tab': setTab(d.tab); break;
       case 'fold':
         if (folds.has(d.fold)) folds.delete(d.fold); else folds.add(d.fold);
-        b.closest('.fold')?.classList.toggle('open', folds.has(d.fold));
+        ui.setFold(b.closest('.fold'), folds.has(d.fold));
         break;
       case 'fixes-off': act('tools_fixes_off'); break;
+      case 'go-warmup': api.go('warmup'); break;
+      case 'copy-nvprofile': {
+        const cmd = v?.pc?.optimizations?.nv_profile?.command || v?.fix?.optimizations?.nv_profile?.command;
+        if (cmd) api.copy(cmd, 'nv-profile command copied.');
+        break;
+      }
+      case 'fix-nvprofile': {
+        if (fixingNvHeap) break;
+        const opt = v?.pc?.optimizations || v?.fix?.optimizations;
+        const mb = Number(d.mb) || opt?.nv_profile?.recommended_mb || 2048;
+        fixingNvHeap = true;
+        el.querySelectorAll('[data-act="fix-nvprofile"]').forEach((btn) => { btn.disabled = true; });
+        try {
+          await api.call('fix_nvidia_heap', { mb });
+        } finally {
+          fixingNvHeap = false;
+        }
+        await load();
+        break;
+      }
+      case 'power-settings':
+        api.call('open_power_settings').catch(() => {});
+        break;
       case 'zip': act('tools_zip_report'); break;
       case 'crash-fix': act('tools_crash_fix_on'); break;
       case 'community': api.call('help_open_link', { which: 'fluxer' }).catch(() => {}); break;

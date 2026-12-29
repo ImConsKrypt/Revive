@@ -152,9 +152,15 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Pause = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Pause];
+
+fn pause_origin(width: u32, height: u32, w: u32, h: u32) -> (u32, u32) {
+    // Leave room for the game's own bottom button legend.
+    (width.saturating_sub(w) / 2, height.saturating_sub(h).saturating_sub(height / 10))
+}
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -208,7 +214,7 @@ pub(crate) fn corner_scale_now() -> f32 {
     copy::corner_scale(OUTPUT_HEIGHT.load(Ordering::Relaxed))
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; PLACES.len()] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; PLACES.len()];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -250,6 +256,14 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Independent of the performance HUD, pipeline progress and settings panel.
+pub fn pause_entry(painter: Option<Painter>) {
+    match painter {
+        Some(painter) => put_content(Place::Pause, Content::Painted(painter)),
+        None => take_away(Place::Pause),
+    }
 }
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
@@ -814,7 +828,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
-        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
+        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045)) * (paper_white / 80.0);
     }
     if (pq != 0) {
         c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
@@ -931,7 +945,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let white = if linear != 0 { crate::hdr::linear_ui_white() } else { crate::hdr::paper_white() };
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, white.to_bits()];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
@@ -1003,7 +1018,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; PLACES.len()] = [const { Mutex::new(None) }; PLACES.len()];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1065,7 +1080,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Pause => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1135,6 +1150,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Pause => super::pause_origin(width, height, f.Width, f.Height),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1177,6 +1193,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             Place::Top => ((width - f.Width) / 2, d.inset),
+            Place::Pause => super::pause_origin(width, height, f.Width, f.Height),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
@@ -1187,6 +1204,12 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn pause_entry_is_centered_above_the_native_legend() {
+        assert_eq!(super::pause_origin(2560, 1440, 320, 60), (1120, 1236));
+        assert_eq!(super::pause_origin(320, 180, 320, 180), (0, 0));
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {

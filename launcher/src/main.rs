@@ -24,6 +24,9 @@ mod mark;
 mod mods;
 mod problems;
 mod process;
+#[cfg(test)]
+#[allow(dead_code)]
+mod performance;
 mod profile;
 mod recommend;
 mod report;

@@ -27,9 +27,13 @@ vx-tracy = { path = "crates/vx-tracy" }
 fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
-clap = { version = "4.6.9", features = ["derive"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# No `color`: help and errors are plain text (docs/footprint.md).
+clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+# No `attributes`: nothing uses `#[instrument]`.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# No `ansi` (the log ends up in files; the launcher strips colour) and no `tracing-log`
+# (no dependency logs through `log`).
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "smallvec"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
 windows-sys = "0.61.2"
 windows = "0.62.2"

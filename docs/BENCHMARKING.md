@@ -22,7 +22,12 @@ ReVIve holds performance claims to a strict bar: **every number states its evide
 
 Check the build with `revive-runtime.exe build-info` (`version`, `commit`, `profile`, `features`, `rustc`).
 
-Run through the launcher, or set what it sets ([RUNTIME_SWITCHES.md](RUNTIME_SWITCHES.md)); in particular `VICTORYX_WARM_FROM_BLOBS=1`, so no pipeline is compiled during a measurement. Measure only after the first-start compile has finished.
+Use the launcher or match its [runtime settings](RUNTIME_SWITCHES.md). For a
+warm comparison, run **Prepare now** first. Offline preparation forces
+`VICTORYX_WARM_FROM_BLOBS=1`. Normal play can skip unused pipelines that are
+already on disk. Keep the same cache, driver and launch options across repeats
+and report any pipeline stalls in the measured sections. New areas may still
+need pipelines that were absent from the recording.
 
 ### Required context for any report
 
@@ -55,6 +60,24 @@ BENCH_FRAMES spot=<name> frames=<n> avg_fps=<x> low1_fps=<x> low01_fps=<x> p50_m
 - **Ray tracing on and off:** `VICTORYX_RT=0` turns host ray tracing off for comparison.
 - **No cap:** the launcher sets `VICTORYX_FRAME_RATE=60` by default; add `VICTORYX_FRAME_RATE=1000` as a test switch for uncapped numbers.
 - With both harness variables unset, nothing of the harness runs and the title is not patched for it.
+
+### Recognizing incomplete recordings
+
+For a continuous test using controller input, see the
+[58-second walking route](../runtime/tools/frame-report/README.md#check-a-controller-walk).
+
+When using `VICTORYX_BENCH_CSV`, give each run a fresh destination. Check
+for a successful exit, `BENCH_COMPLETE:` and `BENCH_RECORD_WRITTEN` with
+`overflowed=0`. Match the recorded frame count to the number of CSV data rows
+before comparing runs.
+
+On a fatal GPU error the recorder tries to save up to the last 300 captured
+frames beside the requested CSV. For example, `walk.csv` can produce
+`walk.1234.partial.csv`, where 1234 is the process ID. The log marks a saved
+tail with `BENCH_RECORD_PARTIAL`. Use it for crash diagnosis only. An
+unavailable recorder lock, an existing file or a write failure can prevent
+capture. The failure path skips the wait sampler and leaves earlier results
+alone.
 
 ---
 

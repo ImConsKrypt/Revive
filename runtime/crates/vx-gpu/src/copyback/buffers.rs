@@ -66,7 +66,7 @@
 //! reads, which names it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -193,6 +193,9 @@ pub(crate) struct Kept {
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
     ran_sent: AtomicU64,
+    /// Its texture was released ([`forget`]): no copy is owed to it. Set
+    /// under the write lock of [`KEPT`], as it leaves the map.
+    released: AtomicBool,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
@@ -315,7 +318,8 @@ pub(crate) type Held = HoldBox<Kept, Arc<HostTexture>>;
 
 /// Filters `work` across the split-submission parts in `runs`: earlier parts
 /// stash their readback textures into `Held` and return empty; the last part
-/// merges and returns all stashed textures alongside its own. Unsplit
+/// merges and returns the stashed textures alongside its own, but for those
+/// the title released since their part (their buffers have no reader). Unsplit
 /// submissions (`parts` empty) return `work` untouched with zero overhead.
 pub(super) fn through(
     runs: &[&HostList],
@@ -333,15 +337,19 @@ pub(super) fn through(
     if parts.is_empty() {
         return work;
     }
-    through_parts(&parts, &mut work)
+    through_parts(&parts, &mut work, |k| !k.released.load(Relaxed))
 }
 
-fn through_parts<K, T>(parts: &[(Arc<HoldBox<K, T>>, bool)], work: &mut Vec<(Arc<K>, T)>) -> Vec<(Arc<K>, T)> {
+fn through_parts<K, T>(
+    parts: &[(Arc<HoldBox<K, T>>, bool)],
+    work: &mut Vec<(Arc<K>, T)>,
+    live: impl Fn(&K) -> bool,
+) -> Vec<(Arc<K>, T)> {
     let mut textures = std::mem::take(work);
     for (held, _) in parts.iter().filter(|(_, last)| *last) {
         let taken = std::mem::take(&mut *held.pending.lock().unwrap_or_else(|e| e.into_inner()));
         for item in taken {
-            if !textures.iter().any(|(own, _)| Arc::ptr_eq(own, &item.0)) {
+            if live(&item.0) && !textures.iter().any(|(own, _)| Arc::ptr_eq(own, &item.0)) {
                 add(TAKEN_AT_LAST, 1);
                 textures.push(item);
             }
@@ -354,7 +362,11 @@ fn through_parts<K, T>(parts: &[(Arc<HoldBox<K, T>>, bool)], work: &mut Vec<(Arc
         return textures;
     };
     let mut kept = held.pending.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(k, _)| live(k));
     for item in textures {
+        if !live(&item.0) {
+            continue;
+        }
         add(HELD_FOR_LAST, 1);
         match kept.iter().position(|(known, _)| Arc::ptr_eq(known, &item.0)) {
             Some(at) => kept[at] = item,
@@ -388,6 +400,19 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
         add(REFUSED, 1);
     }
     made
+}
+
+/// Returns the mapped address of `resource`'s readback buffer when it holds a
+/// single `DXGI_FORMAT_R32G32B32A32_FLOAT` (`1x1x1`) texel at offset 0.
+pub(super) fn one_float4(resource: usize) -> Option<usize> {
+    let kepts = kept();
+    let k = kepts.by_resource.get(&resource)?;
+    let f = &k.footprint.Footprint;
+    (f.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT
+        && (f.Width, f.Height, f.Depth) == (1, 1, 1)
+        && k.footprint.Offset == 0
+        && k.size >= 16)
+        .then_some(k.data)
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
@@ -474,6 +499,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
+        released: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
     });
@@ -517,6 +543,7 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
+        k.released.store(true, Relaxed);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
@@ -525,23 +552,39 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+pub(crate) type TextureReadback = (Arc<Kept>, Arc<HostTexture>);
+
+/// Called with the registry and list already locked. Preserve the first
+/// write encountered for each watched buffer, including across lists.
+pub(crate) fn collect_watched<K, T>(
+    writes: &crate::host::FastMap<usize, Arc<T>>,
+    watched: &crate::host::FastMap<usize, Arc<K>>,
+    work: &mut Vec<(Arc<K>, Arc<T>)>,
+) {
+    for (resource, copy) in writes {
+        if let Some(k) = watched.get(resource)
+            && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+        {
+            work.push((k.clone(), copy.clone()));
+        }
+    }
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<TextureReadback> {
+    let mut work = Vec::new();
     let any_first = {
         let kepts = kept();
-        if kepts.by_resource.is_empty() {
+        // Skip all per-list locks until a split has held a readback. Once
+        // it has, even an empty registry must drain released textures.
+        if kepts.by_resource.is_empty() && kepts.first.is_empty() && EVER[HELD_FOR_LAST].load(Relaxed) == 0 {
             return work;
         }
-        for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
+        if !kepts.by_resource.is_empty() {
+            for run in runs {
+                run.collect_readback_textures(&kepts.by_resource, &mut work);
             }
         }
         !kepts.first.is_empty()
@@ -861,7 +904,39 @@ pub(super) fn report(frames: f64) {
 mod whole_tests {
     use std::sync::Arc;
 
-    use super::{HoldBox, parse_whole_enabled, through_parts};
+    use super::{HoldBox, collect_watched, parse_whole_enabled, through_parts};
+
+    #[test]
+    fn readbacks_collect_only_watched_writes_once_per_buffer() {
+        use crate::host::FastMap;
+        // Equal contents, distinct readback buffers.
+        let a = Arc::new(1);
+        let b = Arc::new(1);
+        let mut watched = FastMap::default();
+        watched.insert(1, a.clone());
+        watched.insert(2, b.clone());
+        let mut writes = FastMap::default();
+        writes.insert(3, Arc::new(30));
+        let mut work = Vec::new();
+        collect_watched(&writes, &watched, &mut work);
+        assert_eq!(work.capacity(), 0);
+
+        writes.insert(1, Arc::new(10));
+        collect_watched(&writes, &watched, &mut work);
+        writes.insert(1, Arc::new(11));
+        writes.insert(2, Arc::new(20));
+        collect_watched(&writes, &watched, &mut work);
+        assert_eq!(work.len(), 2);
+        assert!(Arc::ptr_eq(&work[0].0, &a));
+        assert_eq!(*work[0].1, 10);
+        assert!(Arc::ptr_eq(&work[1].0, &b));
+        assert_eq!(*work[1].1, 20);
+        assert_eq!(Arc::strong_count(&writes[&3]), 1);
+        assert_eq!(Arc::strong_count(&writes[&1]), 1);
+        assert_eq!(Arc::strong_count(&writes[&2]), 2);
+        drop(work);
+        assert_eq!(Arc::strong_count(&writes[&2]), 1);
+    }
 
     #[test]
     fn split_submission_holds_readbacks_for_last_part_and_deduplicates() {
@@ -875,18 +950,53 @@ mod whole_tests {
         let held = Arc::new(HoldBox::<u32, u32>::default());
 
         let mut p1 = vec![(Arc::clone(&tex_a), 10), (Arc::clone(&tex_b), 20)];
-        let out1 = through_parts(&[(Arc::clone(&held), false)], &mut p1);
+        let out1 = through_parts(&[(Arc::clone(&held), false)], &mut p1, |_| true);
         assert!(out1.is_empty());
 
         let mut p2 = vec![(Arc::clone(&tex_a), 11)];
-        let out2 = through_parts(&[(Arc::clone(&held), false)], &mut p2);
+        let out2 = through_parts(&[(Arc::clone(&held), false)], &mut p2, |_| true);
         assert!(out2.is_empty());
 
         let mut p3 = vec![(Arc::clone(&tex_a), 12)];
-        let out3 = through_parts(&[(Arc::clone(&held), true)], &mut p3);
+        let out3 = through_parts(&[(Arc::clone(&held), true)], &mut p3, |_| true);
         assert_eq!(out3.len(), 2);
         assert!(out3.iter().any(|(k, v)| Arc::ptr_eq(k, &tex_a) && *v == 12));
         assert!(out3.iter().any(|(k, v)| Arc::ptr_eq(k, &tex_b) && *v == 20));
+        assert!(held.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn textures_released_between_split_parts_are_not_copied_at_the_last() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        let live = |released: &AtomicBool| !released.load(Relaxed);
+        let gone = Arc::new(AtomicBool::new(false));
+        let stays = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(HoldBox::<AtomicBool, u32>::default());
+
+        let mut first = vec![(Arc::clone(&gone), 10), (Arc::clone(&stays), 20)];
+        assert!(through_parts(&[(Arc::clone(&held), false)], &mut first, live).is_empty());
+
+        gone.store(true, Relaxed);
+        let mut middle = vec![(Arc::clone(&gone), 30)];
+        assert!(through_parts(&[(Arc::clone(&held), false)], &mut middle, live).is_empty());
+        assert_eq!(Arc::strong_count(&gone), 1);
+        assert_eq!(held.pending.lock().unwrap().len(), 1);
+        let out = through_parts(&[(Arc::clone(&held), true)], &mut Vec::new(), live);
+        assert_eq!(out.len(), 1);
+        assert!(Arc::ptr_eq(&out[0].0, &stays));
+        assert_eq!(out[0].1, 20);
+        // Neither the box nor the work keeps the released one's buffer.
+        assert_eq!(Arc::strong_count(&gone), 1);
+        assert!(held.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_last_part_with_only_released_textures_has_no_copies() {
+        let held = Arc::new(HoldBox::<u32, u32>::default());
+        let mut first = vec![(Arc::new(1), 10)];
+        assert!(through_parts(&[(Arc::clone(&held), false)], &mut first, |_| true).is_empty());
+        assert!(through_parts(&[(Arc::clone(&held), true)], &mut Vec::new(), |_| false).is_empty());
         assert!(held.pending.lock().unwrap().is_empty());
     }
 }

@@ -33,7 +33,7 @@ fn check(c: &Check) -> Value {
 
 fn end_kind(e: crate::runs::End) -> (&'static str, &'static str) {
     match e {
-        crate::runs::End::Crash(_) => ("crash", "Crashed"),
+        crate::runs::End::Crash(_) | crate::runs::End::HostGpu { .. } => ("crash", "Crashed"),
         crate::runs::End::Clean => ("clean", "Clean exit"),
         crate::runs::End::Stopped => ("stopped", "Stopped"),
         crate::runs::End::Unknown => ("unknown", "End not recorded"),
@@ -57,22 +57,25 @@ fn fix_row(c: &Core, f: &'static crate::problems::Fix) -> Value {
     })
 }
 
-fn fix_tab(c: &Core) -> Value {
+fn fix_tab(c: &mut Core) -> Value {
     let common: Vec<Value> = crate::problems::FIXES.iter().filter(|f| !f.expert).map(|f| fix_row(c, f)).collect();
     let expert: Vec<Value> = crate::problems::FIXES.iter().filter(|f| f.expert).map(|f| fix_row(c, f)).collect();
     let expert_on = crate::problems::FIXES
         .iter()
         .filter(|f| f.expert && crate::problems::picked(&c.user, f).is_some())
         .count();
-    json!({"common": common, "expert": expert, "expert_on": expert_on})
+    let seeds = super::warmup::session_seeds_view(c);
+    let optimizations = super::warmup::hardware_and_optimizations(c);
+    json!({"common": common, "expert": expert, "expert_on": expert_on, "seeds": seeds, "optimizations": optimizations})
 }
 
-/// The fix that often helps after a crash: the HUD-less frame generation fix while frame
-/// generation is on, else the DRED one (as the egui window picks).
+/// Only offer GPU diagnostics for a GPU failure. The frame generation
+/// setting alone does not identify a cutscene crash.
 fn crash_fix(c: &mut Core) -> Option<&'static crate::problems::Fix> {
-    let fg = c.game_page.current(&c.d.facts.paths.data_dir, "frame_generation");
-    let helps = if fg != "off" && fg != "default" { "fg_hudless" } else { "dred" };
-    crate::problems::FIXES.iter().find(|f| f.key == helps)
+    if c.game.is_some() || !c.runs().first()?.end.gpu_failure() {
+        return None;
+    }
+    crate::problems::FIXES.iter().find(|f| f.key == "dred")
 }
 
 // --- Crashes & logs --------------------------------------------------------------------------
@@ -89,6 +92,7 @@ fn logs_tab(c: &mut Core) -> Value {
             "ago": crate::runs::ago(last.started, now),
             "duration": crate::runs::duration_text(last.duration().unwrap_or(0)),
             "end": last.end.text(),
+            "guidance": last.end.guidance(),
             "fix": fix,
         })
     });
@@ -152,21 +156,27 @@ fn saves_tab(c: &mut Core) -> Value {
 
 // --- This PC ---------------------------------------------------------------------------------
 
-fn pc_tab(c: &Core) -> Value {
+fn pc_tab(c: &mut Core) -> Value {
     let small = crate::recommend::pc_warnings(&c.hw)
         .into_iter()
         .any(|w| w.starts_with("Windows' page file"));
     let blockers = c.blockers();
     let rows: Vec<Value> = hw::summary(&c.hw).into_iter().map(|(k, v)| json!([k.trim(), v])).collect();
+    let notes = c.d.plan.notes.clone();
+    let warnings = c.d.plan.warnings.clone();
+    let ram = hw::gib(c.hw.memory.total_bytes);
+    let commit = hw::gib(c.hw.memory.commit_limit_bytes);
+    let optimizations = super::warmup::hardware_and_optimizations(c);
     json!({
         "hw": rows,
-        "ram": hw::gib(c.hw.memory.total_bytes),
-        "commit": hw::gib(c.hw.memory.commit_limit_bytes),
+        "ram": ram,
+        "commit": commit,
         "page_small": small,
         "can_shortcut": blockers.is_empty(),
         "shortcut_why": blockers.join("; "),
-        "notes": c.d.plan.notes,
-        "warnings": c.d.plan.warnings,
+        "notes": notes,
+        "warnings": warnings,
+        "optimizations": optimizations,
     })
 }
 
@@ -209,9 +219,17 @@ fn paths(c: &Core) -> Vec<Value> {
     out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (VICTORYX_DATA_DIR)",
         "value": show(u.game_data_dir.as_ref()), "auto": show(Some(&settings::default_data_dir())), "folder": true,
         "check": check(&check_dir(&p.data_dir))}));
+    let legacy_shared_cache = settings::default_cache_dir();
+    let uses_legacy_shared = p.cache_dir == legacy_shared_cache;
+    let cache_check = if uses_legacy_shared {
+        Check::Warn("shared with other forks — click auto to isolate ReVIve's cache".into())
+    } else {
+        check_dir(&p.cache_dir)
+    };
     out.push(json!({"id": "game_cache_dir", "label": "Cache folder (VICTORYX_CACHE_DIR)",
-        "value": show(u.game_cache_dir.as_ref()), "auto": show(Some(&settings::default_cache_dir())), "folder": true,
-        "check": check(&check_dir(&p.cache_dir))}));
+        "value": show(u.game_cache_dir.as_ref()), "auto": show(Some(&crate::core::default_cache_dir())), "folder": true,
+        "check": check(&cache_check),
+        "note": "Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve's pipeline or shader caches, while saves remain shared in VictoryX\\game\\data."}));
     out
 }
 
@@ -398,15 +416,91 @@ pub fn tools_crash_fix_on(app: State<App>, h: AppHandle) {
             && let Some((_, v)) = f.choices.first()
         {
             c.user.fixes.insert(f.key.to_owned(), (*v).to_owned());
-            c.say(format!("Fix on: {}. It applies at the next start.", f.symptom), "ok");
+            c.say("GPU diagnostics will start with the game. Turn them off in Fix problems after recording.".to_owned(), "ok");
         }
     })
 }
 
-/// "Make a crash report" / "Zip logs for a report": the name-scrubbed zip, shown in Explorer.
+/// "Make a crash report" / "Zip logs for a report": the name-scrubbed zip, shown in Explorer,
+/// including Effective Hardware & Optimizations and newly captured PSO stall seeds.
 #[tauri::command(async)]
 pub fn tools_zip_report(app: State<App>, h: AppHandle) {
-    with(&app, &h, |c| c.zip_report())
+    with(&app, &h, write_enriched_zip_report)
+}
+
+fn write_enriched_zip_report(c: &mut Core) {
+    let mut about = String::from("ReVIve report\n\n");
+    about.push_str(&format!("launcher: {}\n\n", settings::build_text()));
+    for (k, v) in hw::summary(&c.hw) {
+        about.push_str(&format!("{k}: {v}\n"));
+    }
+    let opt = super::warmup::hardware_and_optimizations(c);
+    about.push_str("\nEffective hardware & active optimizations:\n");
+    if let (Some(arch), Some(gpu)) = (opt["arch_tier"].as_str(), opt["gpu_name"].as_str()) {
+        about.push_str(&format!("  architecture: {arch} ({gpu})\n"));
+    }
+    if let (Some(vram), Some(budget)) = (opt["vram"].as_str(), opt["vram_budget"].as_str()) {
+        about.push_str(&format!("  vram & budget: {vram} · {budget}\n"));
+    }
+    if let (Some(active), Some(dll)) = (opt["upscaler"]["active"].as_str(), opt["upscaler"]["dll"].as_str()) {
+        about.push_str(&format!("  upscaler: {active} ({dll})\n"));
+    }
+    if let (Some(st), Some(det)) = (opt["cache"]["status"].as_str(), opt["cache"]["detail"].as_str()) {
+        about.push_str(&format!("  pipeline cache: {st} ({det})\n"));
+    }
+    if let (Some(lbl), Some(det)) = (opt["nv_profile"]["label"].as_str(), opt["nv_profile"]["detail"].as_str()) {
+        about.push_str(&format!("  nv-profile shader heap: {lbl} — {det}\n"));
+    }
+    if opt["nv_profile"]["shader_cache_disabled"].as_bool() == Some(true) {
+        about.push_str("  nvidia shader disk cache: DISABLED in NVIDIA Control Panel\n");
+    }
+    if let (Some(lbl), Some(det)) = (opt["power"]["label"].as_str(), opt["power"]["detail"].as_str()) {
+        about.push_str(&format!("  windows power mode: {lbl} — {det}\n"));
+    }
+    if opt["vram_usage"]["available"].as_bool() == Some(true) {
+        let used_mb = opt["vram_usage"]["used_mb"].as_u64().unwrap_or(0);
+        let total_mb = opt["vram_usage"]["total_mb"].as_u64().unwrap_or(0);
+        let bg_mb = opt["vram_usage"]["background_mb"].as_u64().unwrap_or(0);
+        let bg_count = opt["vram_usage"]["apps"].as_array().map_or(0, Vec::len);
+        about.push_str(&format!(
+            "  pre-flight vram usage: {used_mb} MiB / {total_mb} MiB ({bg_count} background GPU app(s) holding {bg_mb} MiB)\n"
+        ));
+    }
+
+    let seeds = super::warmup::latest_session_seeds(c);
+    about.push_str("\nPipeline seeds & live stalls (latest session):\n");
+    match &seeds {
+        Some(s) => {
+            about.push_str(&format!(
+                "  run: {}\n  new_pipelines: {}\n  waited_pipelines (> 25 ms): {}\n  longest_wait_ms: {}\n  catalogue_pipelines: {}\n",
+                s.run_file, s.new_pipelines, s.waited_pipelines, s.longest_wait_ms, s.catalogue_pipelines
+            ));
+            for (pso, ms) in &s.samples {
+                about.push_str(&format!("  stall {pso} {ms} ms\n"));
+            }
+        }
+        None => about.push_str("  no session logs recorded yet\n"),
+    }
+
+    about.push_str("\nThe start:\n");
+    about.push_str(&c.d.plan.preview());
+    let runtime_dir = c.d.facts.paths.runtime_exe.as_deref().and_then(|p| p.parent());
+    match crate::report::write(&c.d.facts.paths.data_dir, runtime_dir, &about) {
+        Ok(p) => {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", p.display()))
+                .spawn();
+            let note = match &seeds {
+                Some(s) if s.new_pipelines > 0 || s.waited_pipelines > 0 => format!(
+                    " (includes {} new pipelines, {} stalls > 25 ms)",
+                    s.new_pipelines, s.waited_pipelines
+                ),
+                _ => String::new(),
+            };
+            c.say(format!("Report zip written: {}{note}", p.display()), "ok");
+        }
+        Err(e) => c.say(format!("Report zip not written: {e}"), "err"),
+    }
 }
 
 // --- Crashes & logs: commands ----------------------------------------------------------------
@@ -501,6 +595,7 @@ pub fn tools_import_saves(app: State<App>, h: AppHandle) {
 
 #[tauri::command(async)]
 pub fn tools_detect_again(app: State<App>, h: AppHandle) {
+    super::warmup::preflight::invalidate_caches();
     with(&app, &h, |c| {
         c.hw = hw::detect();
         c.game_page.vendor = c.hw.gpu().map_or(0, |g| g.vendor_id);
@@ -557,7 +652,7 @@ pub fn tools_pick_path(app: State<App>, h: AppHandle, id: String) -> Result<bool
             "dlss_dir" => settings::discover_dlss(c.d.facts.paths.workdir().as_deref()),
             "xess_dir" => settings::discover_xess(c.d.facts.paths.workdir().as_deref()),
             "game_data_dir" => Some(settings::default_data_dir()),
-            "game_cache_dir" => Some(settings::default_cache_dir()),
+            "game_cache_dir" => Some(crate::core::default_cache_dir()),
             _ => return Err(format!("no path {id}")),
         };
         let value = path_slot(c, &id).and_then(|s| s.clone());

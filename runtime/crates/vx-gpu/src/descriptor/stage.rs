@@ -662,12 +662,12 @@ fn mip_version(handle: u64) -> &'static AtomicU64 {
 /// [`view_seq`], which counts them too.
 static MIPS_TOLD: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORYX_MIP_VERSIONS` (default off: an exchange is told as any
+/// `VICTORYX_MIP_VERSIONS` (default on; `=0` tells an exchange as any
 /// texture's change). Read once.
 fn mip_versions_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_MIP_VERSIONS");
+        let on = vx_core::switch::on_unless_off("VICTORYX_MIP_VERSIONS");
         if on {
             tracing::info!("descriptor: VICTORYX_MIP_VERSIONS=1, mip handle exchanges told by the handle's version");
         }
@@ -864,12 +864,12 @@ fn buffer_count(isolated: bool, seq: &AtomicU64, buffers: &AtomicU64) -> u64 {
     if isolated { buffers.load(SeqCst) } else { seq.load(SeqCst) }
 }
 
-/// `VICTORYX_BUFFER_SEQ_ISOLATE` (default off: today's [`seq`] for every
+/// `VICTORYX_BUFFER_SEQ_ISOLATE` (default on; `=0` uses [`seq`] for every
 /// answer). Read once.
 fn buffer_seq_isolated() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_BUFFER_SEQ_ISOLATE");
+        let on = vx_core::switch::on_unless_off("VICTORYX_BUFFER_SEQ_ISOLATE");
         if on {
             tracing::info!(
                 "descriptor: VICTORYX_BUFFER_SEQ_ISOLATE=1, buffer memos stand under buffer changes alone \
@@ -2902,11 +2902,20 @@ mod tests {
         assert!(seq() > stamp);
         assert!(met_since(stamp, (at, at + 1)));
         assert!(!met_since(stamp, (at + 0x100, at + 0x200)));
+        assert!(changes_in(stamp, seq()).is_some_and(|c| c.contains(&(at, at + 1))));
         let handle = crate::mips::HANDLE | 0x0BAD_0042;
         let stamp = seq();
+        let before = mip_stamp(Some((handle, handle + 1)));
+        let views = view_seq();
         placed_mip_changed(handle);
-        assert!(met_since(stamp, (handle, handle + 1)));
-        assert!(changes_in(stamp, seq()).is_some_and(|c| c.contains(&(handle, handle + 1))));
+        if mip_versions_on() {
+            assert!(view_seq() > views);
+            assert!(!met_since(stamp, (handle, handle + 1)));
+            assert!(met_while_made((handle, handle + 1), stamp, before));
+        } else {
+            assert!(met_since(stamp, (handle, handle + 1)));
+            assert!(changes_in(stamp, seq()).is_some_and(|c| c.contains(&(handle, handle + 1))));
+        }
     }
 
     // After skuza-oss/vodka bc10254 (GPL-3.0-or-later),

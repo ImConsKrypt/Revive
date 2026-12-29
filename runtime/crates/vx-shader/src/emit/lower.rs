@@ -2952,38 +2952,46 @@ pub fn host_amd_rdna4() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: override [`mesh_wave32_asked`] on this thread (`None`: as set).
+    /// Tests: override [`mesh_wave32_override`] on this thread (`None`: use env/default).
     pub(crate) static TEST_MESH_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether `VICTORYX_MESH_WAVE32` is `1` (also `on`, `true` or `yes`): mesh programs that ran
-/// in waves of 32 on the console declare SM 6.6 `[WaveSize(32)]` on an AMD RDNA 4 card
-/// ([`mesh_wave_size`]). Off when unset. Part of the shader cache's key (`crate::SWITCHES`).
-pub fn mesh_wave32_asked() -> bool {
+/// Explicit override from `VICTORYX_MESH_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
+/// `Some(false)` for `0`/`off`/`false`/`no`, `None` when unset).
+pub fn mesh_wave32_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(on) = TEST_MESH_WAVE32.get() {
-        return on;
+        return Some(on);
     }
-    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var_os("VICTORYX_MESH_WAVE32").is_some_and(|v| {
-            matches!(
-                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        })
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var_os("VICTORYX_MESH_WAVE32")?;
+        match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
     })
 }
 
-/// The wave size a mesh program declares: none, as before, unless [`mesh_wave32_asked`] on an
+/// Whether `VICTORYX_MESH_WAVE32` is active on this host: on by default on native Windows
+/// AMD RDNA 4 (`host_amd_rdna4() && !on_wine()`), opt-out with `VICTORYX_MESH_WAVE32=0`,
+/// opt-in on Wine RDNA 4 with `VICTORYX_MESH_WAVE32=1`, always off on non-RDNA 4 cards.
+/// Part of the shader cache and warm-manifest identity (`crate::SWITCHES`).
+pub fn mesh_wave32_asked() -> bool {
+    mesh_wave32_resolved(mesh_wave32_override(), host_amd_rdna4(), super::on_wine())
+}
+
+pub(crate) fn mesh_wave32_resolved(override_env: Option<bool>, rdna4: bool, wine: bool) -> bool {
+    rdna4 && override_env.unwrap_or(!wine)
+}
+
+/// The wave size a mesh program declares: none, unless [`mesh_wave32_asked`] on an
 /// RDNA 4 card ([`host_amd_rdna4`]), where a program the console ran in waves of 32 declares
 /// 32. AMD's RDNA 4 compiler makes an undeclared mesh shader run in waves of 64, which leaves
 /// mesh pipelines with much shared memory and many registers at few waves per SIMD (jaxe
 /// measured about 75% occupancy, above 93% with the size declared). With it the host's wave
 /// is the console's, and the mesh code reads no other lane, so it computes the same.
-/// Past the letter of DXIL: Microsoft's validator (SDK 10.0.26100) allows `WaveSize` only on
-/// compute and node shaders. The container's own hash (`super::container`) lets it through,
-/// and AMD's driver takes it (jaxe ships it on RDNA cards), which is why it is a switch.
 /// Ported from MrEikka/jaxe 22318a8 (GPL-3.0-or-later).
 fn mesh_wave_size(console_wave64: bool) -> Option<u32> {
     mesh_wave_size_for(mesh_wave32_asked(), host_amd_rdna4(), console_wave64)
@@ -2995,41 +3003,69 @@ fn mesh_wave_size_for(asked: bool, rdna4: bool, console_wave64: bool) -> Option<
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: override [`cs_wave32_asked`] on this thread (`None`: as set).
-    pub(crate) static TEST_CS_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: override [`cs_wave32_override`] on this thread (`None`: use env/default;
+    /// `Some(None)`: unset/auto; `Some(Some(true))`: `=1`; `Some(Some(false))`: `=0`).
+    pub(crate) static TEST_CS_WAVE32: std::cell::Cell<Option<Option<bool>>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Whether `VICTORYX_CS_WAVE32` is `1` (also `on`, `true` or `yes`): compute programs that need
-/// no particular wave size declare waves of 32 on an AMD card ([`undeclared_cs_wave`]). Off when
-/// unset. Part of the shader cache's key (`crate::SWITCHES`).
-pub fn cs_wave32_asked() -> bool {
+/// Explicit override from `VICTORYX_CS_WAVE32` (`Some(true)` for `1`/`on`/`true`/`yes`,
+/// `Some(false)` for `0`/`off`/`false`/`no`, `None` when unset).
+/// Part of the shader cache's key (`crate::SWITCHES`).
+pub(crate) fn cs_wave32_override() -> Option<bool> {
     #[cfg(test)]
-    if let Some(on) = TEST_CS_WAVE32.get() {
-        return on;
+    if let Some(ov) = TEST_CS_WAVE32.get() {
+        return ov;
     }
-    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var_os("VICTORYX_CS_WAVE32").is_some_and(|v| {
-            matches!(
-                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        })
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var_os("VICTORYX_CS_WAVE32")?;
+        match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
     })
 }
 
+/// Whether the host GPU is known to support 64-lane waves (and therefore 32-lane waves on AMD
+/// RDNA; `0` means unknown/WARP in unit tests, where `WaveSize(32)` cannot run on 4-lane WARP).
+fn host_supports_wave64() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return !wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
+}
+
 /// The wave size a compute program declares when nothing in it asks for one (no other lane
-/// read, no LDS shared inside one console wave, no lone first-lane read): none, as before,
-/// unless [`cs_wave32_asked`] on an AMD card, where a program with no LDS, or one the console
-/// ran in waves of 32, declares 32. Such a program computes the same at any width, so this is
-/// a matter of speed only: AMD's compiler gives an undeclared compute shader waves of 64, and
-/// waves of 32 can issue two VALU operations at once (`v_dual_*`) and hold more waves per SIMD
-/// on RDNA 3 and 4. A console wave64 program with LDS stays undeclared: the console compiler
-/// may leave out barriers between LDS accesses within one of its waves, which waves of 64
-/// still keep together. Not on NVIDIA, whose waves are 32 anyway.
+/// read, no LDS shared inside one console wave, no lone first-lane read):
+/// - `VICTORYX_CS_WAVE32=0` (`Some(false)`): none (full rollback).
+/// - `VICTORYX_CS_WAVE32=1` (`Some(true)`): `32` on AMD for all `lds_dwords == 0 || !console_wave64`.
+/// - Unset (`None`): on native Windows AMD (`amd && !wine`), declares `32` only when
+///   `group_threads <= 32 && (lds_dwords == 0 || !console_wave64)` (avoiding 32 wasted dead lanes
+///   in a 64-lane wave on a `<= 32`-thread single-wave workgroup while leaving `>= 64`-thread
+///   workgroups to AMD's backend compiler).
+/// A console wave64 program with LDS stays undeclared: the console compiler may leave out
+/// barriers between LDS accesses within one of its waves, which waves of 64 still keep together.
 /// Ported from larp-more-better/larp-more-better 309fb14 (R10 `fd58300`, GPL-3.0-or-later).
-fn undeclared_cs_wave(asked: bool, amd: bool, lds_dwords: u32, console_wave64: bool) -> Option<u32> {
-    (asked && amd && (lds_dwords == 0 || !console_wave64)).then_some(32)
+fn undeclared_cs_wave(
+    override_env: Option<bool>,
+    amd: bool,
+    wine: bool,
+    group_threads: u32,
+    lds_dwords: u32,
+    console_wave64: bool,
+) -> Option<u32> {
+    if !amd || !(lds_dwords == 0 || !console_wave64) {
+        return None;
+    }
+    let on = match override_env {
+        Some(true) => true,
+        Some(false) => false,
+        None => !wine && group_threads <= 32,
+    };
+    on.then_some(32)
 }
 
 /// Whether the AMD repeated-test fold (`bitcode::opt` `Module::thread`, an
@@ -4012,6 +4048,7 @@ impl<'a> Lower<'a> {
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.m.set_native_vgprs(u32::from(x.native.vgprs));
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -4250,12 +4287,16 @@ impl<'a> Lower<'a> {
                 });
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
-            } else if let Some(size) = undeclared_cs_wave(
-                cs_wave32_asked() && !LANE_PAIRS.get(),
-                host_is_amd(),
-                s.lds_dwords,
-                x.native.wave64,
-            ) {
+            } else if !LANE_PAIRS.get()
+                && let Some(size) = undeclared_cs_wave(
+                    cs_wave32_override(),
+                    host_is_amd() && host_supports_wave64(),
+                    super::on_wine(),
+                    group,
+                    s.lds_dwords,
+                    x.native.wave64,
+                )
+            {
                 s.wave_size = Some(size);
             }
         }
@@ -20693,14 +20734,33 @@ pub(super) mod int_image_load_tests {
     }
 
     #[test]
-    fn undeclared_compute_waves_are_32_on_amd_only_when_asked() {
+    fn undeclared_compute_waves_are_32_on_amd_by_heuristic_or_override() {
         use super::undeclared_cs_wave as size;
-        // (asked, amd, lds dwords, console wave64)
-        assert_eq!(size(false, true, 0, true), None, "off unless asked");
-        assert_eq!(size(true, false, 0, true), None, "AMD only");
-        assert_eq!(size(true, true, 0, true), Some(32), "no LDS");
-        assert_eq!(size(true, true, 64, false), Some(32), "the console's own waves of 32");
-        assert_eq!(size(true, true, 64, true), None, "LDS a console wave of 64 may share");
+        // (override_env, amd, wine, group_threads, lds_dwords, console_wave64)
+        assert_eq!(size(None, true, false, 64, 0, true), None, "64-thread stays undeclared by default");
+        assert_eq!(size(Some(true), false, false, 32, 0, false), None, "AMD only");
+        assert_eq!(size(Some(true), true, false, 64, 0, true), Some(32), "=1 forces Wave32 with no LDS");
+        assert_eq!(size(Some(true), true, true, 64, 64, false), Some(32), "=1 works on Wine for console wave32");
+        assert_eq!(size(Some(true), true, false, 64, 64, true), None, "wave64 with LDS never narrows");
+
+        // Auto (`None`): `<= 32` threads on native Windows AMD when `lds == 0 || !wave64`.
+        assert_eq!(size(None, true, false, 32, 0, true), Some(32), "[32,1,1] lds==0 auto Wave32 on AMD");
+        assert_eq!(size(None, true, false, 32, 64, false), Some(32), "[32,1,1] console wave32 with LDS auto Wave32");
+        assert_eq!(size(None, true, false, 32, 64, true), None, "[32,1,1] wave64 with LDS stays off");
+        assert_eq!(size(None, true, true, 32, 0, false), None, "auto stays off under Wine");
+
+        // `VICTORYX_CS_WAVE32=0` (`Some(false)`): full rollback across all auto cases.
+        assert_eq!(size(Some(false), true, false, 32, 0, false), None, "=0 disables [32,1,1] auto");
+        assert_eq!(size(Some(false), true, false, 64, 0, true), None, "=0 stays off on 64-thread");
+
+        // Verify the 3 newly pinned CS_Gather_Classified_* NoHoistWide profile entries.
+        for h in [0xe5008781_a83e9e6d, 0x5d31643f_fcd84085, 0x8a7b6807_6089f7a8] {
+            assert_eq!(
+                crate::emit::by_hash::opt_profile_of(h),
+                crate::emit::by_hash::OptProfile::NoHoistWide,
+                "expected NoHoistWide for {h:016x}"
+            );
+        }
         assert!(crate::SWITCHES.contains(&"VICTORYX_CS_WAVE32"));
     }
 
@@ -20712,39 +20772,40 @@ pub(super) mod int_image_load_tests {
         words.push(vop1(0x001, 1, 256)); // v_mov_b32 v1, v0
         words.extend_from_slice(&buffer_store_dword(1, 8, 0));
         words.push(S_ENDPGM);
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64: true,
-            vgprs: 10,
-            layout: vec![RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 4,
-                slot: 1,
-            }],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 1,
-            }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
-                threads: [64, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let range = |asked: bool| {
+        let range = |threads: [u32; 3], wave64: bool, vgprs: u16, rdna4: bool, ov: Option<bool>| {
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
             let was = (
                 super::TEST_HOST_WAVE32.replace(Some(false)),
                 super::TEST_HOST_AMD.replace(Some(true)),
-                super::TEST_CS_WAVE32.replace(Some(asked)),
+                super::TEST_HOST_AMD_RDNA4.replace(Some(rdna4)),
+                super::TEST_CS_WAVE32.replace(Some(ov)),
             );
             let res = (|| {
                 let p = ir::build(&native.code, native.wave64, native.vgprs)?;
@@ -20765,7 +20826,8 @@ pub(super) mod int_image_load_tests {
             })();
             super::TEST_HOST_WAVE32.set(was.0);
             super::TEST_HOST_AMD.set(was.1);
-            super::TEST_CS_WAVE32.set(was.2);
+            super::TEST_HOST_AMD_RDNA4.set(was.2);
+            super::TEST_CS_WAVE32.set(was.3);
             let lowered = res.expect("lowers");
             let psv = Container::parse(&lowered.dxil).expect("DXBC").part(FourCC::PSV0).expect("PSV0").data;
             (
@@ -20773,8 +20835,13 @@ pub(super) mod int_image_load_tests {
                 u32::from_le_bytes(psv[24..28].try_into().unwrap()),
             )
         };
-        assert_eq!(range(true), (32, 32));
-        assert_ne!(range(false), (32, 32), "undeclared, as before");
+        assert_eq!(range([64, 1, 1], true, 10, false, Some(true)), (32, 32), "VICTORYX_CS_WAVE32=1");
+        assert_ne!(range([64, 1, 1], true, 10, false, None), (32, 32), "64-thread undeclared");
+        assert_ne!(range([64, 1, 1], false, 96, true, None), (32, 32), "64-thread RDNA4 left to driver");
+        if !super::super::on_wine() {
+            assert_eq!(range([32, 1, 1], true, 10, false, None), (32, 32), "[32,1,1] lds==0 auto WaveSize(32)");
+            assert_ne!(range([32, 1, 1], true, 10, false, Some(false)), (32, 32), "=0 rolls back [32,1,1]");
+        }
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {

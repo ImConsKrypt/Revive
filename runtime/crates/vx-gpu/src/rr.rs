@@ -76,13 +76,16 @@ pub fn asked() -> bool {
         2 => true,
         _ => {
             static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("VICTORYX_RR").unwrap_or(false))
+            // `VICTORYX_RR` first; `VICTORYX_NATIVE_DENOISER=dlss-rr` only where it names nothing.
+            *ENV.get_or_init(|| env_flag("VICTORYX_RR").or_else(crate::native_denoiser::rr_request).unwrap_or(false))
         }
     }
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    // Shared by G-buffer tracking and gather(). Returning false here goes
+    // directly to SR without recording a failed RR attempt or changing settings.
+    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed) && !crate::rt::explicitly_off()
 }
 
 pub fn status() -> String {
@@ -94,6 +97,9 @@ pub fn status() -> String {
     }
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
+    }
+    if crate::rt::explicitly_off() {
+        return "Ray tracing is off. Using DLSS Super Resolution.".to_owned();
     }
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
@@ -299,65 +305,201 @@ pub(crate) fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90 | 92 | 94 | 97)
 }
 
+/// The camera NGX is told of (`WorldToViewMatrix`) and the convert pass reads
+/// N·V by: row vectors with the matrix to their right, translation in the
+/// fourth row, the camera looking down its negative third axis, as
+/// `crate::dlss`'s `ViewToClipMatrix` (and the DLSS-RR guide: "row major
+/// order, left multiplication").
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct View {
     pub world_to_view: [[f32; 4]; 4],
+    /// Rows right, up and back of the camera in the world, then its position.
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
+    /// The projection's `[0][0]` and `[1][1]`: 1 / (tan(fov / 2) * aspect)
+    /// and 1 / tan(fov / 2), the render target's aspect.
     pub scale: [f32; 2],
 }
 
 impl View {
-    pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
-        if words.len() < 51 {
+    /// The title's camera for the frame (its viewport record, as frame
+    /// generation reads it: `crate::dlssfg::Camera`'s rows right, up, back
+    /// and position in the world), if it is one: finite, its axes of length
+    /// one and at right angles, its field of view plausible and its aspect
+    /// the render target's within a hundredth.
+    pub(crate) fn of_camera(camera: &crate::dlssfg::Camera, render: [u32; 2]) -> Option<View> {
+        let m = camera.matrix;
+        let axis = |i: usize| [m[i][0], m[i][1], m[i][2]];
+        let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
             return None;
         }
-        let w = |i: usize| f32::from_bits(words[i]);
-        let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c))) };
-        let (rotation, inverse) = (block(0), block(32));
-        let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let rotation_rows = (0..3).all(|i| {
-            (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
-        });
-        let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
-        let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
-        let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
-        if !(rotation_rows && no_translation && transposed) {
+        let unit = |a: [f32; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+        let square = |a: [f32; 3], b: [f32; 3]| dot(a, b).abs() < 0.02;
+        if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
-        if !position.iter().all(|p| p.is_finite()) {
+        let fov = camera.fov_degrees.to_radians();
+        if !(fov > 0.01 && fov < 3.1) || render[0] == 0 || render[1] == 0 {
             return None;
         }
-        let mut world_to_view = rotation;
-        for j in 0..3 {
-            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+        let aspect = render[0] as f32 / render[1] as f32;
+        let off = (camera.aspect - aspect).abs();
+        if off.is_nan() || off > 0.01 * aspect {
+            return None;
         }
-        world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        let sy = 1.0 / (fov * 0.5).tan();
+        let world_to_view = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
+        let view_to_world = [
+            [right[0], right[1], right[2], 0.0],
+            [up[0], up[1], up[2], 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [at[0], at[1], at[2], 1.0],
+        ];
+        Some(View { world_to_view, view_to_world, position: at, scale: [sy / aspect, sy] })
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn note_view(words: &[u32]) {
-    if let Some(view) = View::of_constants(words) {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
-        }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn note_hit_distance(resource: usize) {
-    let this = resource as This;
-    if resource == 0 || !crate::resource::is_resource(this) {
+/// Notes the camera of the frame whose upscaler dispatch is recorded on this
+/// thread ([`View::of_camera`] of `crate::dlssfg::title_camera`), for
+/// [`gather`]: without it NGX gets no `WorldToViewMatrix` and the specular
+/// guide a constant N·V. Read here, where frame generation reads it, since the
+/// title picks the record by the drawing thread's flags.
+pub(crate) fn note_view(render: [u32; 2]) {
+    if camera_off() {
         return;
     }
-    if let Some(tex) = crate::resource::host_copy_made(this) {
-        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((tex, crate::queue::presented() + 1));
+    let Some(camera) = crate::dlssfg::title_camera() else {
+        return;
+    };
+    let Some(view) = View::of_camera(&camera, render) else {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        if !REFUSED.swap(true, Relaxed) {
+            tracing::info!(
+                fov = camera.fov_degrees,
+                aspect = camera.aspect,
+                render = format_args!("{}x{}", render[0], render[1]),
+                "Ray Reconstruction: the title's camera is not one of this render size; no camera matrix this frame (said once)"
+            );
+        }
+        return;
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
     }
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+}
+
+/// Where the title keeps its reflections' specular hit distance: the
+/// reflections' trace (`shaders/replace/41d9434155880e8a.compute.hlsl`,
+/// `RaytraceVBuffer_RayBinning_ShaderBinning_Mixed`) stores each traced ray's
+/// committed distance from the surface it left, or -1 where it hit nothing
+/// (`h_RWTexture2D_float4_169_576`), in the texture of the view at byte
+/// `offset` of the table its user-data dword `user` names (`_169`, dword 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HitTrace {
+    pub hash: &'static str,
+    pub user: u32,
+    pub offset: u64,
+}
+
+const HIT_TRACE: HitTrace = HitTrace { hash: "41d9434155880e8a", user: 5, offset: 576 };
+
+/// Whether a dispatch is looked at for [`note_hit_distance`]: Ray
+/// Reconstruction ready and its hit-distance guide on. Two loads where it is off.
+pub(crate) fn wants_hit() -> bool {
+    ready() && !hit_off()
+}
+
+/// The [`HitTrace`] of the program `hash`, if it is the reflections' trace.
+pub(crate) fn hit_trace(hash: &str) -> Option<HitTrace> {
+    (hash == HIT_TRACE.hash).then_some(HIT_TRACE)
+}
+
+/// Notes the title texture `resource` the reflections' trace stores its hit
+/// distances in ([`HitTrace`]), at its dispatch; 0: the view there names none.
+pub(crate) fn note_hit_distance(resource: usize) {
+    let this = resource as This;
+    let tex = (resource != 0 && crate::resource::is_resource(this)).then(|| crate::resource::host_copy_made(this)).flatten();
+    let Some(tex) = tex else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                resource = format_args!("{resource:#x}"),
+                "Ray Reconstruction: the reflections' trace names no hit-distance texture with a host copy; none this frame (said once)"
+            );
+        }
+        return;
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        // SAFETY: a live D3D12 texture the `HostTexture` owns.
+        let desc = unsafe { tex.texture.GetDesc() };
+        tracing::info!(
+            size = format_args!("{}x{}", desc.Width, desc.Height),
+            format = desc.Format.0,
+            "Ray Reconstruction: captured the reflections' specular hit distance"
+        );
+    }
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((tex, crate::queue::presented() + 1));
+}
+
+/// Hit-distance formats the convert pass reads (`convert::hit_srv_format`):
+/// R32 and R16, float or typeless.
+fn hit_format_taken(format: u32) -> bool {
+    matches!(format, 39 | 41 | 53 | 54)
+}
+
+/// Whether a specular hit distance ([`note_hit_distance`]) and a camera view
+/// ([`note_view`]) are held now, for `VICTORYX_NATIVE_DENOISER`'s report.
+pub(crate) fn captured() -> (bool, bool) {
+    (
+        HIT.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+    )
+}
+
+/// For `VICTORYX_NATIVE_DENOISER`'s report: the G-buffer map in force and,
+/// per colour slot, the guides read from it and the target bound there when
+/// the pass was last seen (at `render`, else the newest size seen).
+pub(crate) fn guide_facts(render: [u32; 2]) -> Result<crate::native_denoiser::plan::GBufferFacts, String> {
+    use crate::native_denoiser::plan::{GBufferFacts, SlotFact};
+    let map = match map() {
+        None => return Err("VICTORYX_RR_GBUFFER=none: no G-buffer pass is tracked".to_owned()),
+        Some(Err(why)) => return Err(format!("VICTORYX_RR_GBUFFER invalid: {why}")),
+        Some(Ok(map)) => map,
+    };
+    let pass_key = gbuffer::pass_key(&map.pass);
+    let Some(bound) = gbuffer::latest_for(render).or_else(gbuffer::latest) else {
+        return Err(format!("{pass_key} not seen yet (VICTORYX_RR_PROBE=<frames> dumps every pass's bindings)"));
+    };
+    let roles: Vec<(&'static str, usize)> = map.slots().collect();
+    let slots = map
+        .pass
+        .iter()
+        .enumerate()
+        .map(|(slot, &view_format)| {
+            let texture = bound.textures.get(slot).and_then(Option::as_ref).map(|t| {
+                // SAFETY: a live D3D12 resource the `HostTexture` owns.
+                let desc = unsafe { t.texture.GetDesc() };
+                (desc.Width, desc.Height, desc.Format.0 as u32)
+            });
+            SlotFact {
+                slot,
+                roles: roles.iter().filter(|(_, s)| *s == slot).map(|(role, _)| *role).collect(),
+                view_format,
+                texture,
+            }
+        })
+        .collect();
+    Ok(GBufferFacts { pass_key, size: bound.size, frame: bound.frame, now: crate::queue::presented() + 1, slots })
 }
 
 fn turned_off(cell: &OnceLock<bool>, var: &str) -> bool {
@@ -521,19 +663,38 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
+    // The title's hit distance, and the layout it is in at this point of the
+    // list (`HostList::layout_of_now_sourced`: accepted only when a barrier in
+    // this command list established the layout so `LayoutBefore` cannot come
+    // from an unsubmitted sibling list). Only the convert pass reads it: it
+    // resamples the half-size texture to the render size and gives the trace's
+    // misses (-1) the guide's "no hit".
+    let mut hit = None;
+    if !hit_off() && map.converts() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((res, frame)) = noted
             && fresh.contains(&frame)
-            && let Ok(tex) = prepared_host_texture(list, &res, "specular hit distance", &mut held, [1, 1])
-            && matches!(
-                // SAFETY: live D3D12 texture returned by `prepared_host_texture`.
-                unsafe { tex.GetDesc() }.Format.0 as u32,
-                41 | 54
-            )
+            && res.shape() == [1, 1, 1]
+            // SAFETY: a live D3D12 texture the `HostTexture` owns.
+            && hit_format_taken(unsafe { res.texture.GetDesc() }.Format.0 as u32)
         {
-            hit_tex = Some(tex);
+            list.flush_pending_barriers();
+            match list.layout_of_now_sourced(&res, 0) {
+                Some((layout, true)) if layout != crate::barriers::LAYOUT_UNDEFINED => {
+                    if let Ok(tex) = prepared_host_texture(list, &res, "specular hit distance", &mut held, [1, 1]) {
+                        hit = Some((tex, layout));
+                    }
+                }
+                Some((_, false)) => {
+                    static CROSS_LIST_HIT_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !CROSS_LIST_HIT_LOGGED.swap(true, Relaxed) {
+                        tracing::info!(
+                            "Ray Reconstruction: specular hit distance layout was not set in the upscaler list; skipping hit-distance guide"
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -544,6 +705,7 @@ pub(crate) fn gather(
             .ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_host_texture(list, host_tex, name, &mut held, render)
     };
+    note_view(render);
     let view = view(&fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
@@ -587,7 +749,8 @@ pub(crate) fn gather(
                 // SAFETY: live D3D12 texture returned by `slot_tex`.
                 matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34)
             });
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let hit_in = hit.as_ref().map(|(texture, layout)| convert::Hit { texture, layout: *layout });
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_in, color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -626,17 +789,12 @@ pub(crate) fn gather(
         },
     };
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
-        // SAFETY: live texture.
-        let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
-    });
     Some(Guides {
         albedo,
         specular,
         normals,
         roughness,
-        hit,
+        hit: None,
         reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
@@ -703,42 +861,94 @@ mod tests {
         assert_eq!(preset(), 6);
     }
 
+    /// A camera turned a quarter round its up axis, at `at`: right is the
+    /// world's -z, back its +x.
+    fn camera(at: [f32; 3], fov_degrees: f32, aspect: f32) -> crate::dlssfg::Camera {
+        crate::dlssfg::Camera {
+            matrix: [
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            near: 0.1,
+            far: 5000.0,
+            fov_degrees,
+            aspect,
+        }
+    }
+
+    fn times(p: [f32; 4], m: &[[f32; 4]; 4]) -> [f32; 4] {
+        std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i][j]).sum())
+    }
+
     #[test]
     fn view_world_to_view_maps_camera_position_to_origin() {
-        let r = [
-            [0.0f32, -1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let inv = [
-            [0.0f32, 1.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let pos = [12.5f32, -34.25, 7.75];
-        let mut words = vec![0u32; 51];
-        for row in 0..4 {
-            for col in 0..4 {
-                words[row * 4 + col] = r[row][col].to_bits();
-                words[32 + row * 4 + col] = inv[row][col].to_bits();
-            }
+        let at = [12.5f32, -34.25, 7.75];
+        let view = View::of_camera(&camera(at, 60.0, 16.0 / 9.0), [2560, 1440]).expect("a camera");
+        let origin = times([at[0], at[1], at[2], 1.0], &view.world_to_view);
+        for (actual, expected) in origin.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "got {origin:?}");
         }
-        words[16] = 1.0f32.to_bits();
-        words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        // A point ahead of the camera (along -back, the world's -x) is at -z in its space,
+        // one to its right at +x.
+        let ahead = times([at[0] - 10.0, at[1], at[2], 1.0], &view.world_to_view);
+        assert!((ahead[2] + 10.0).abs() < 1e-4 && ahead[0].abs() < 1e-4, "{ahead:?}");
+        let right = times([at[0], at[1], at[2] - 3.0, 1.0], &view.world_to_view);
+        assert!((right[0] - 3.0).abs() < 1e-4, "{right:?}");
+        // The way back to the world.
+        let back = times(ahead, &view.view_to_world);
+        assert!((back[0] - (at[0] - 10.0)).abs() < 1e-3 && (back[1] - at[1]).abs() < 1e-3, "{back:?}");
+        assert_eq!(view.position, at);
+    }
 
-        let view = View::of_constants(&words).expect("valid camera constants");
-        let p = [pos[0], pos[1], pos[2], 1.0f32];
-        let mut transformed = [0.0f32; 4];
-        for j in 0..4 {
-            transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
+    #[test]
+    fn view_scale_is_the_projection_of_crate_dlss() {
+        let view = View::of_camera(&camera([0.0; 3], 90.0, 2.0), [2000, 1000]).expect("a camera");
+        // tan(45°) = 1: [0][0] = 1 / aspect, [1][1] = 1, as `dlss::view_to_clip`.
+        assert!((view.scale[0] - 0.5).abs() < 1e-5 && (view.scale[1] - 1.0).abs() < 1e-5, "{:?}", view.scale);
+    }
+
+    #[test]
+    fn a_camera_that_is_none_or_of_another_picture_gives_no_view() {
+        let render = [2560, 1440];
+        assert!(View::of_camera(&camera([0.0; 3], 60.0, 16.0 / 9.0), render).is_some());
+        // Another aspect (a picture-in-picture viewport, a mirror).
+        assert!(View::of_camera(&camera([0.0; 3], 60.0, 4.0 / 3.0), render).is_none());
+        assert!(View::of_camera(&camera([0.0; 3], 60.0, f32::NAN), render).is_none());
+        assert!(View::of_camera(&camera([0.0; 3], f32::NAN, 16.0 / 9.0), render).is_none());
+        assert!(View::of_camera(&camera([0.0; 3], 0.0, 16.0 / 9.0), render).is_none());
+        assert!(View::of_camera(&camera([0.0; 3], 60.0, 16.0 / 9.0), [0, 1440]).is_none());
+        let mut scaled = camera([0.0; 3], 60.0, 16.0 / 9.0);
+        scaled.matrix[0] = [0.0, 0.0, -2.0, 0.0];
+        assert!(View::of_camera(&scaled, render).is_none(), "an axis of length two");
+        let mut skew = camera([0.0; 3], 60.0, 16.0 / 9.0);
+        skew.matrix[1] = [0.0, 0.8, -0.6, 0.0];
+        assert!(View::of_camera(&skew, render).is_none(), "axes not at right angles");
+        let mut lost = camera([0.0; 3], 60.0, 16.0 / 9.0);
+        lost.matrix[3][1] = f32::NAN;
+        assert!(View::of_camera(&lost, render).is_none(), "a position not finite");
+    }
+
+    #[test]
+    fn only_the_reflections_trace_feeds_the_hit_distance() {
+        let trace = hit_trace("41d9434155880e8a").expect("the reflections' trace");
+        // `_169 = _65_m0[1].y` (user-data dword 5); the store at `_169 + 576u`.
+        assert_eq!((trace.user, trace.offset), (5, 576));
+        assert_eq!(trace.offset % 32, 0, "a whole table entry");
+        assert!(hit_trace("6d7fe7745ab9c6d8").is_none());
+        assert!(hit_trace("41d9434155880e8b").is_none());
+    }
+
+    #[test]
+    fn hit_distance_formats_are_the_r32_and_r16_scalars_the_convert_pass_reads() {
+        // R32_TYPELESS, R32_FLOAT, R16_TYPELESS, R16_FLOAT.
+        for format in [39, 41, 53, 54] {
+            assert!(hit_format_taken(format), "{format}");
         }
-        for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
-            assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        // RGBA32F, RGBA16F, RG32F, RGBA8, RG16F, D32, R16_UNORM, R16_UINT.
+        for format in [2, 10, 16, 28, 34, 40, 56, 57] {
+            assert!(!hit_format_taken(format), "{format}");
         }
     }
 }

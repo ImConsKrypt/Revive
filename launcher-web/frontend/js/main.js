@@ -5,6 +5,7 @@ import { icon } from './icons.js';
 import { morph } from './morph.js';
 import * as ui from './ui.js';
 import * as fx from './fx.js';
+import { t, tb, LANGUAGES, language, setLanguage } from './i18n.js';
 import { openPalette, addProvider, paletteOpen } from './palette.js';
 import { PAGES } from '../pages/registry.js';
 import { installDialogs } from './dialogs.js';
@@ -50,6 +51,10 @@ export const api = {
   prefs: {
     get reduce() { return localStorage.getItem('revive.reduce') === '1'; },
     set reduce(on) { localStorage.setItem('revive.reduce', on ? '1' : '0'); fx.setReduce(on); },
+    /** The launcher's own language (i18n.js); the game's is a setting of the game. */
+    get language() { return language(); },
+    set language(id) { setLanguage(id); redraw(); },
+    languages: LANGUAGES.map((l) => ({ v: l.id, label: l.name })),
   },
 };
 
@@ -67,43 +72,72 @@ function frame() {
     </aside>
     <div id="main">
       <div id="titlebar"><div class="drag" data-tauri-drag-region></div>
-        <button class="wbtn" data-win="min" title="Minimise">${icon('min', 15)}</button>
-        <button class="wbtn" data-win="max" title="Maximise">${icon('max', 13)}</button>
-        <button class="wbtn close" data-win="close" title="Close">${icon('cross', 15)}</button></div>
+        <button class="wbtn" data-win="min">${icon('min', 15)}</button>
+        <button class="wbtn" data-win="max">${icon('max', 13)}</button>
+        <button class="wbtn close" data-win="close">${icon('cross', 15)}</button></div>
       <div id="topbar"></div>
       <div id="scroller"><div id="page"></div></div>
       <div id="dock"></div>
     </div>
   </div>
   <div id="toasts"></div>`);
+  labelWindow();
   const img = $('.brand .emblem');
   img.addEventListener('error', () => {
     img.outerHTML = '<div class="wordmark sm">RE<i>VI</i>VE</div>';
   });
 }
 
+function labelWindow() {
+  for (const [id, label] of [['min', 'Minimise'], ['max', 'Maximise'], ['close', 'Close']]) {
+    const b = $(`[data-win="${id}"]`);
+    b.title = t(label);
+    b.setAttribute('aria-label', t(label));
+  }
+}
+
+/** Pages whose texts are not translated yet are marked English, so screen readers say them right. */
+const TRANSLATED = new Set(['settings']);
+function markPage() {
+  if (!current) return;
+  if (TRANSLATED.has(current.id)) current.el.removeAttribute('lang');
+  else current.el.lang = 'en';
+}
+
+/** Everything again in the language just picked. */
+function redraw() {
+  labelWindow();
+  drawNav();
+  drawSideFoot();
+  drawTop();
+  drawDock();
+  markPage();
+  refreshPage();
+}
+
 function drawNav() {
   const s = shell || {};
   const html = PAGES.map((p, i) => {
     let b = '';
-    if (p.id === 'warmup' && s.first_start) b = ui.badge('First start', 'yellow');
+    if (p.id === 'warmup' && s.preparing) b = ui.badge(t('Preparing'), 'yellow');
+    else if (p.id === 'warmup' && s.first_start) b = ui.badge(t('First start'), 'yellow');
     if (p.id === 'mods' && s.mods_on > 0) b = ui.badge(String(s.mods_on));
     if (p.id === 'settings' && s.unsaved > 0) b = ui.badge(String(s.unsaved), 'yellow');
-    if (p.id === 'tools' && s.crashed) b = ui.badge('Crash', 'red');
-    return `<button class="nav-item${current?.id === p.id ? ' on' : ''}" data-key="nav-${p.id}" data-go="${p.id}" title="${esc(p.tip)} (key ${i + 1})">${icon(p.icon, 18)}<span>${esc(p.name)}</span>${b ? `<span class="nbadge">${b}</span>` : ''}<span class="key">${i + 1}</span></button>`;
+    if (p.id === 'tools' && s.crashed) b = ui.badge(t('Crash'), 'red');
+    return `<button class="nav-item${current?.id === p.id ? ' on' : ''}" data-key="nav-${p.id}" data-go="${p.id}" title="${esc(t(p.tip))} (${esc(t('key {n}', { n: i + 1 }))})">${icon(p.icon, 18)}<span>${esc(t(p.name))}</span>${b ? `<span class="nbadge">${b}</span>` : ''}<span class="key">${i + 1}</span></button>`;
   }).join('');
   morph($('#nav'), html);
 }
 
 function updateLine(u) {
   switch (u?.state) {
-    case 'available': return `<div class="kv"><span class="warn">● ${esc(u.tag)} ready</span>${ui.link('Install', { act: 'update-install', title: 'Downloads it, updates in place and reopens. Settings, saves and pipelines stay.' })}</div>`;
-    case 'downloading': return `<div class="kv"><span>Downloading ${Math.round(u.pct)}%</span></div>`;
-    case 'checking': return '<div class="kv faint">Checking for updates…</div>';
-    case 'uptodate': return `<div class="kv">${ui.link('Up to date', { act: 'update-check', title: 'Click to check again.' })}</div>`;
-    case 'failed': return `<div class="kv">${ui.link('Update check failed', { act: 'update-check', title: `${u.why}\nClick to try again.` })}</div>`;
-    case 'developer': return '<div class="kv faint">Developer build</div>';
-    case 'started': return '<div class="kv ok">Updating: reopening…</div>';
+    case 'available': return `<div class="kv"><span class="warn">● ${esc(t('{tag} ready', { tag: u.tag }))}</span>${ui.link(t('Install'), { act: 'update-install', title: t('Downloads it, updates in place and reopens. Settings, saves and pipelines stay.') })}</div>`;
+    case 'downloading': return `<div class="kv"><span>${esc(t('Downloading {n}%', { n: Math.round(u.pct) }))}</span></div>`;
+    case 'checking': return `<div class="kv faint">${esc(t('Checking for updates…'))}</div>`;
+    case 'uptodate': return `<div class="kv">${ui.link(t('Up to date'), { act: 'update-check', title: t('Click to check again.') })}</div>`;
+    case 'failed': return `<div class="kv">${ui.link(t('Update check failed'), { act: 'update-check', title: `${u.why}\n${t('Click to try again.')}` })}</div>`;
+    case 'developer': return `<div class="kv faint">${esc(t('Developer build'))}</div>`;
+    case 'started': return `<div class="kv ok">${esc(t('Updating: reopening…'))}</div>`;
     default: return '';
   }
 }
@@ -112,22 +146,22 @@ function drawSideFoot() {
   const s = shell;
   if (!s) return;
   const notice = s.first_start
-    ? `<div class="glass notice" data-go="warmup" data-key="notice" title="Open Warm-up"><div class="h3">${s.running ? 'Building pipelines' : 'First start ahead'}</div><div class="sub">${s.running ? 'In the game, before you can play. Leave it running.' : 'The game builds its pipelines once: 5-15 min.'}</div>${s.running ? '<div class="bar-indet"></div>' : ''}</div>`
+    ? `<div class="glass notice" data-go="warmup" data-key="notice" title="${esc(t('Open Warm-up'))}"><div class="h3">${esc(t(s.running ? 'Building pipelines' : 'First start ahead'))}</div><div class="sub">${esc(t(s.running ? 'The game records new effects as you play.' : 'Import a cache or play once to record pipelines.'))}</div>${s.running ? '<div class="bar-indet"></div>' : ''}</div>`
     : '';
   morph($('#side-foot'), `${notice}
-    <div class="glass status card accent" data-key="status"><div class="eyebrow">Status</div>
-      <div class="kv"><span>Runtime</span><b>${esc(s.runtime)}</b></div>
-      <div class="kv"><span>Launcher</span><b>${esc(s.launcher)}</b></div>${updateLine(s.update)}</div>
-    <div class="side-note">ReVIve ships no game files</div>`);
+    <div class="glass status card accent" data-key="status"><div class="eyebrow">${esc(t('Status'))}</div>
+      <div class="kv"><span>${esc(t('Runtime'))}</span><b>${esc(s.runtime)}</b></div>
+      <div class="kv"><span>${esc(t('Launcher'))}</span><b>${esc(tb(s.launcher))}</b></div>${updateLine(s.update)}</div>
+    <div class="side-note">${esc(t('ReVIve ships no game files'))}</div>`);
 }
 
 function drawTop() {
   const u = shell?.update;
   const upd = u?.state === 'available'
-    ? ui.btn(`Install update ${u.tag}`, { kind: 'slant sm', act: 'update-install', icon: 'download', disabled: shell.running, title: shell.running ? 'Close the game first.' : `ReVIve ${u.full} is out. Downloads it, updates in place and reopens. Settings, saves and pipelines stay.` })
-    : u?.state === 'downloading' ? `<span class="muted semi">Downloading update ${Math.round(u.pct)}%</span>` : '';
-  morph($('#topbar'), `<div class="glass searchbox" data-act="search" data-key="search" title="Search every setting (Ctrl+K)">${icon('search', 16)}<span>Search every setting…</span>${ui.kbd('Ctrl K')}</div>
-    <div class="spacer"></div>${upd}${ui.btn('Help', { act: 'go-help', title: 'Help, versions and shortcuts (key 6)' })}`);
+    ? ui.btn(t('Install update {tag}', { tag: u.tag }), { kind: 'slant sm', act: 'update-install', icon: 'download', disabled: shell.running || shell.preparing, title: shell.preparing ? t('Preparing pipelines') : shell.running ? t('Close the game first.') : `${t('ReVIve {version} is out.', { version: u.full })} ${t('Downloads it, updates in place and reopens. Settings, saves and pipelines stay.')}` })
+    : u?.state === 'downloading' ? `<span class="muted semi">${esc(t('Downloading update {n}%', { n: Math.round(u.pct) }))}</span>` : '';
+  morph($('#topbar'), `<button class="glass searchbox" data-act="search" data-key="search" title="${esc(t('Search every setting'))} (Ctrl+K)" aria-keyshortcuts="Control+K">${icon('search', 16)}<span>${esc(t('Search every setting…'))}</span>${ui.kbd('Ctrl K')}</button>
+    <div class="spacer"></div>${upd}<div data-key="language" title="${esc(t('The launcher\'s menus, launch bar and Settings. Other pages are in English for now. The game\'s language is its own setting.'))}">${ui.select('language', language(), api.prefs.languages, { width: 116, aria: t('Launcher language') })}</div>${ui.btn(t('Help'), { act: 'go-help', title: t('Help, versions and shortcuts (key {n})', { n: PAGES.findIndex((p) => p.id === 'help') + 1 }) })}`);
 }
 
 function drawDock() {
@@ -135,14 +169,14 @@ function drawDock() {
   if (!s) return;
   const st = s.running ? 'run' : s.can_play ? '' : 'bad';
   const ic = s.running ? 'play' : s.can_play ? 'check' : 'cross';
-  const eyebrow = s.running ? 'Game running' : s.can_play ? 'Starts with' : "Can't start yet";
-  const unsaved = s.unsaved > 0 ? `<button class="unsaved-pill" data-act="save" data-key="unsaved" title="Save the changed settings now (Ctrl+S). Play saves them too.">${s.unsaved} unsaved · Save</button>` : '';
+  const eyebrow = t(s.running ? 'Game running' : s.can_play ? 'Starts with' : "Can't start yet");
+  const unsaved = s.unsaved > 0 ? `<button class="unsaved-pill" data-act="save" data-key="unsaved" title="${esc(t('Save the changed settings now (Ctrl+S). Play saves them too.'))}">${esc(t('{n} unsaved · Save', { n: s.unsaved }))}</button>` : '';
   const line = s.can_play || s.running
-    ? `<div class="summary">${s.summary.map(esc).join('<span class="sep">·</span>')}</div>`
-    : `<div class="blocker">${ui.link('Fix it', { act: 'fix-it' })}<span>${esc(s.blocker || '')}</span></div>`;
-  const label = s.running ? (s.closing ? 'CLOSING…' : 'CLOSE GAME') : 'PLAY';
-  const title = s.running ? 'Close the running game.' : s.can_play ? 'Start the game with these settings (F5). Unsaved settings are saved first.' : `Can't start yet: ${s.blockers.join('; ')}`;
-  const inner = s.running ? `<span class="sq"></span><span class="word">${label}</span>` : `<span class="tri"></span><span class="word">PLAY</span><span class="kbd">F5</span>`;
+    ? `<div class="summary">${s.summary.map((x) => esc(tb(x))).join('<span class="sep">·</span>')}</div>`
+    : `<div class="blocker">${ui.link(t('Fix it'), { act: 'fix-it' })}<span>${esc(tb(s.blocker || ''))}</span></div>`;
+  const label = s.running ? t(s.closing ? 'CLOSING…' : 'CLOSE GAME') : t('PLAY');
+  const title = s.running ? t('Close the running game.') : s.can_play ? t('Start the game with these settings (F5). Unsaved settings are saved first.') : `${t("Can't start yet")}: ${s.blockers.join('; ')}`;
+  const inner = s.running ? `<span class="sq"></span><span class="word">${esc(label)}</span>` : `<span class="tri"></span><span class="word">${esc(label)}</span><span class="kbd">F5</span>`;
   morph($('#dock'), `<div class="glass dock card accent" data-key="dock">
     <div class="state ${st}">${icon(ic, 22)}</div>
     <div class="mid"><div class="top"><span class="eyebrow">${eyebrow}</span>${unsaved}</div>${line}</div>
@@ -199,6 +233,7 @@ export function go(id, opts = {}) {
     page.appendChild(el);
     $('#scroller').scrollTop = 0;
     current = { id, el, handle: null };
+    markPage();
     if (location.hash.slice(1) !== id) history.replaceState(null, '', '#' + id);
     drawNav();
     void page.offsetWidth;
@@ -231,6 +266,7 @@ async function save() {
 }
 
 function wire() {
+  $('#topbar').addEventListener('ui-change', (e) => { if (e.detail.name === 'language') api.prefs.language = e.detail.value; });
   document.addEventListener('click', (e) => {
     const g = e.target.closest('[data-go]');
     if (g && !e.target.closest('[data-act]')) { go(g.dataset.go); return; }
@@ -286,10 +322,11 @@ async function onWake() {
 
 // ---- Palette: the pages and the shell's actions --------------------------------------------
 addProvider(() => [
-  ...PAGES.map((p, i) => ({ title: p.name, desc: p.tip, where: `Page · ${i + 1}`, icon: p.icon, group: 'Pages', top: true, run: () => go(p.id) })),
-  { title: shell?.running ? 'Close the game' : 'Play', desc: 'Start the game with these settings (F5).', where: 'Action', icon: 'play', group: 'Actions', top: true, run: play },
-  { title: 'Save settings', desc: 'Write the changed game settings (Ctrl+S).', where: 'Action', icon: 'check', group: 'Actions', run: save },
-  { title: 'Check for updates', desc: 'Ask GitHub for the newest release.', where: 'Action', icon: 'download', group: 'Actions', run: () => api.call('update_check').then(applyShell) },
+  ...PAGES.map((p, i) => ({ title: t(p.name), desc: t(p.tip), where: `${t('Page')} · ${i + 1}`, icon: p.icon, words: p.name, group: t('Pages'), top: true, run: () => go(p.id) })),
+  { title: t(shell?.running ? 'Close the game' : 'Play'), desc: t(shell?.running ? 'Close the running game.' : 'Start the game with these settings (F5).'), where: t('Action'), icon: 'play', words: 'play close', group: t('Actions'), top: true, run: play },
+  { title: t('Save settings'), desc: t('Write the changed game settings (Ctrl+S).'), where: t('Action'), icon: 'check', words: 'save settings', group: t('Actions'), run: save },
+  { title: t('Check for updates'), desc: t('Ask GitHub for the newest release.'), where: t('Action'), icon: 'download', words: 'check updates', group: t('Actions'), run: () => api.call('update_check').then(applyShell) },
+  ...LANGUAGES.filter((l) => l.id !== language()).map((l) => ({ title: `${t('Launcher language')}: ${l.name}`, where: t('Action'), icon: 'window', words: 'launcher language', group: t('Actions'), run: () => { api.prefs.language = l.id; } })),
 ]);
 
 // ---- Start ----------------------------------------------------------------------------------

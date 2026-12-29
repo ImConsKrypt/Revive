@@ -258,6 +258,44 @@ fn frame_on(now: Instant) {
     s.rows.push(row);
 }
 
+/// Save a short diagnostic tail on a fatal GPU error. A failing thread may
+/// already own the recorder lock. Never block on it or join the wait sampler.
+/// Claim the recording just like finish() so only one path can publish it.
+pub fn save_failure_tail() {
+    if !ON.swap(false, Relaxed) {
+        return;
+    }
+    let (rows, segments) = {
+        let Ok(mut s) = STATE.try_lock() else { return };
+        if s.rows.is_empty() {
+            return;
+        }
+        (std::mem::take(&mut s.rows), std::mem::take(&mut s.segments))
+    };
+    let Some(path) = target() else { return };
+    let partial = path.with_extension(format!("{}.partial.csv", std::process::id()));
+    match write_failure_tail(&partial, &rows, &segments) {
+        Ok(n) => tracing::warn!(
+            path = %partial.display(),
+            frames = n,
+            overflowed = OVERFLOWED.load(Relaxed),
+            "BENCH_RECORD_PARTIAL: GPU failure, incomplete run"
+        ),
+        Err(e) => tracing::warn!(error = %e, "BENCH_RECORD_FAILED (GPU failure tail)"),
+    }
+}
+
+fn write_failure_tail(path: &std::path::Path, rows: &[Row], segments: &[String]) -> std::io::Result<usize> {
+    const LIMIT: usize = 300;
+    let tail = &rows[rows.len().saturating_sub(LIMIT)..];
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create_new(path)?;
+    write_rows(std::io::BufWriter::new(file), tail, segments)?;
+    Ok(tail.len())
+}
+
 /// Stops recording and writes the rows (the harness: at the end of the run).
 pub fn finish() {
     if !ON.swap(false, Relaxed) {
@@ -311,7 +349,10 @@ fn write_csv(path: &std::path::Path, rows: &[Row], segments: &[String]) -> std::
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write_rows(std::io::BufWriter::new(std::fs::File::create(path)?), rows, segments)
+}
+
+fn write_rows(mut out: impl Write, rows: &[Row], segments: &[String]) -> std::io::Result<()> {
     write!(out, "t_ms,frame_ms,segment,title_frame")?;
     for (name, _) in COLUMNS {
         write!(out, ",{name}")?;
@@ -350,6 +391,28 @@ mod tests {
         let first = lines.next().unwrap();
         assert_eq!(header.split(',').count(), first.split(',').count());
         assert!(first.starts_with("1.500,16.667,cruise,42,"), "{first}");
+    }
+
+    #[test]
+    fn failure_tail_keeps_last_frames_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("vx-failed-frames-{}", std::process::id()));
+        let path = dir.join("test.partial.csv");
+        let rows: Vec<_> = (0..303)
+            .map(|title_frame| Row { title_frame, ..Row::default() })
+            .collect();
+        let segments = ["walk".to_string()];
+        assert_eq!(write_failure_tail(&path, &rows, &segments).unwrap(), 300);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().starts_with("t_ms,frame_ms,segment,title_frame,"));
+        assert!(lines.next().unwrap().contains(",walk,3,"));
+        assert!(lines.last().unwrap().contains(",walk,302,"));
+        assert_eq!(text.lines().count(), 301);
+        let error = write_failure_tail(&path, &rows[..2], &segments).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub fn remove_set_aside(cache: &Path) {
 
 /// Whether the runtime's cache holds pipelines (from an earlier start, or imported).
 pub fn cache_filled(cache: &Path) -> bool {
-    std::fs::read_dir(cache.join("pipelines")).is_ok_and(|mut d| d.next().is_some())
+    std::fs::read_dir(cache.join("pipelines")).is_ok_and(|d| d.flatten().any(|e| e.file_name() != ".revive-writer.lock"))
 }
 
 /// What the cache holds: the files of its compiled pipelines and shader translations, and the
@@ -93,27 +93,49 @@ pub struct CacheStats {
 
 /// Counts the cache (walks every file: call it off the UI thread for a large cache).
 pub fn cache_stats(cache: &Path) -> CacheStats {
-    fn walk(dir: &Path, files: &mut u64, bytes: &mut u64) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
+    #[derive(Default)]
+    struct Counts {
+        bytes: u64,
+        pipelines: Option<u64>,
+        shaders: Option<u64>,
+    }
+
+    fn walk(dir: &Path, counts: &mut Counts, root: bool) -> u64 {
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        let mut files = 0;
         for e in rd.flatten() {
             match e.file_type() {
-                Ok(t) if t.is_dir() => walk(&e.path(), files, bytes),
+                Ok(t) if t.is_dir() => {
+                    let n = walk(&e.path(), counts, false);
+                    files += n;
+                    if root {
+                        match e.file_name().to_str() {
+                            Some("pipelines") => counts.pipelines = Some(n),
+                            Some("shaders") => counts.shaders = Some(n),
+                            _ => {}
+                        }
+                    }
+                }
                 Ok(_) => {
-                    *files += 1;
-                    *bytes += e.metadata().map_or(0, |m| m.len());
+                    files += 1;
+                    counts.bytes += e.metadata().map_or(0, |m| m.len());
                 }
                 Err(_) => {}
             }
         }
+        files
     }
-    let mut s = CacheStats::default();
-    let (mut total_files, mut total_bytes) = (0, 0);
-    walk(cache, &mut total_files, &mut total_bytes);
-    s.bytes = total_bytes;
-    let mut b = 0;
-    walk(&cache.join("pipelines"), &mut s.pipeline_files, &mut b);
-    walk(&cache.join("shaders"), &mut s.shader_files, &mut b);
-    s
+
+    let mut counts = Counts::default();
+    walk(cache, &mut counts, true);
+    // Keep the direct file count for links and folders missed by the parent listing.
+    // Only the walk from the cache root contributes to the byte total.
+    let direct = |name: &str| walk(&cache.join(name), &mut Counts::default(), false);
+    CacheStats {
+        pipeline_files: counts.pipelines.unwrap_or_else(|| direct("pipelines")),
+        shader_files: counts.shaders.unwrap_or_else(|| direct("shaders")),
+        bytes: counts.bytes,
+    }
 }
 
 /// `key = value` lines of an ini without sections (`;` and `#` start a
@@ -183,13 +205,15 @@ const NOT_AN_INSTALL: [&str; 7] = [
 /// The root of an earlier install for a folder the user picked: the folder
 /// itself, or its `INSTALL_FOLDER` folder (the zip's layout). Err: why it is not one.
 pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
-    let ours = [
-        crate::settings::app_dir(),
-        crate::settings::local_appdata().join("victory"),
-    ];
-    if ours.iter().any(|o| picked.starts_with(o)) {
-        return Err("a folder of ReVIve's own: pick the folder of the earlier install".into());
-    }
+    install_root_in(picked, &crate::settings::local_appdata())
+}
+
+/// [`install_root`] with `%LOCALAPPDATA%` given. Being under the launcher's folder does not alone
+/// make a folder ReVIve's: an earlier install unpacked there is told by its own exe. The
+/// runtime's folders (`VictoryX\game`) are always refused.
+fn install_root_in(picked: &Path, local: &Path) -> Result<PathBuf, String> {
+    let app = local.join("VictoryX");
+    let (game, old) = (app.join("game"), local.join("victory"));
     for root in [picked.join(INSTALL_FOLDER), picked.to_path_buf()] {
         if !root.is_dir() {
             continue;
@@ -201,7 +225,14 @@ pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
                 root.display()
             ));
         }
-        if root.join("bin").join(INSTALL_EXE).is_file() || title_dir(&root.join("data")).is_dir() {
+        let has_exe = root.join("bin").join(INSTALL_EXE).is_file();
+        if is_under(&root, &game) || (!has_exe && (is_under(&root, &app) || is_under(&root, &old))) {
+            return Err(format!(
+                "{} is a folder of ReVIve's own: pick the folder of the earlier install (the one with bin\\{INSTALL_EXE})",
+                root.display()
+            ));
+        }
+        if has_exe || title_dir(&root.join("data")).is_dir() {
             return Ok(root);
         }
     }
@@ -209,6 +240,41 @@ pub fn install_root(picked: &Path) -> Result<PathBuf, String> {
         "{} is not an earlier install (no runtime in bin\\, no data\\{TITLE_ID})",
         picked.display()
     ))
+}
+
+/// A path as Windows compares it: links and `..` resolved as far as the path exists, in lower case.
+fn comparable(p: &Path) -> PathBuf {
+    let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let resolved = full
+        .ancestors()
+        .find_map(|a| {
+            let real = std::fs::canonicalize(a).ok()?;
+            let rest = full.strip_prefix(a).ok()?;
+            Some(if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            })
+        })
+        .unwrap_or(full);
+    PathBuf::from(resolved.to_string_lossy().to_lowercase())
+}
+
+/// Whether `p` is `dir` or below it, however either is written.
+fn is_under(p: &Path, dir: &Path) -> bool {
+    comparable(p).starts_with(comparable(dir))
+}
+
+/// Refuses a copy into its own source (the launcher set to use the earlier install's folders):
+/// creating the destination would empty the very file being read.
+fn refuse_shared(items: &[CopyItem]) -> Result<(), String> {
+    match items.iter().find(|i| is_under(&i.to, &i.from) || is_under(&i.from, &i.to)) {
+        Some(i) => Err(format!(
+            "ReVIve already uses {}: it is the earlier install's own, so there is nothing to copy",
+            i.from.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,11 +320,21 @@ pub struct CopyJob {
 
 impl CopyJob {
     pub fn start(what: impl Into<String>, items: Vec<CopyItem>, wake: crate::process::Wake) -> Self {
+        Self::with_worker(what, wake, move |p, c, wake| copy_items(&items, p, c, wake))
+    }
+
+    /// Keep a multi-file import's final validation and publication on the copy thread.
+    pub(crate) fn with_worker(
+        what: impl Into<String>,
+        wake: crate::process::Wake,
+        worker: impl FnOnce(&Mutex<Progress>, &AtomicBool, &crate::process::Wake) -> Result<String, String>
+            + Send + 'static,
+    ) -> Self {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (p, c) = (progress.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let r = copy_items(&items, &p, &c, &wake);
+            let r = worker(&p, &c, &wake);
             p.lock().unwrap_or_else(|e| e.into_inner()).done = Some(r);
             wake();
         });
@@ -292,6 +368,10 @@ fn files_of(items: &[CopyItem]) -> Vec<(PathBuf, PathBuf, u64)> {
             && let Ok(entries) = std::fs::read_dir(from)
         {
             for e in entries.flatten() {
+                // Do not follow nested links back into the tree being copied.
+                if e.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                    continue;
+                }
                 walk(&e.path(), &to.join(e.file_name()), out);
             }
         }
@@ -303,14 +383,44 @@ fn files_of(items: &[CopyItem]) -> Vec<(PathBuf, PathBuf, u64)> {
     out
 }
 
+/// Write beside the destination, then replace it only when the file is
+/// complete. A cancelled read, a full disk or a hard link to the source
+/// must never truncate the destination or the original save.
+fn replace_after_copy(
+    to: &Path,
+    copy: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let part = to.with_file_name(format!(".revive-copy-{}-{id}.tmp", std::process::id()));
+    let mut dst = std::fs::File::create_new(&part).map_err(|e| format!("creating {}: {e}", part.display()))?;
+    let result = copy(&mut dst);
+    drop(dst);
+    let result = result.and_then(|()| std::fs::rename(&part, to).map_err(|e| format!("replacing {}: {e}", to.display())));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
 fn copy_items(
     items: &[CopyItem],
     p: &Mutex<Progress>,
     cancel: &AtomicBool,
     wake: &crate::process::Wake,
 ) -> Result<String, String> {
+    refuse_shared(items)?;
+    copy_files(&files_of(items), p, cancel, wake)
+}
+
+/// Copy a fixed list. A recording import must never walk a directory or skip a missing file.
+pub(crate) fn copy_files(
+    files: &[(PathBuf, PathBuf, u64)],
+    p: &Mutex<Progress>,
+    cancel: &AtomicBool,
+    wake: &crate::process::Wake,
+) -> Result<String, String> {
     use std::io::{Read, Write};
-    let files = files_of(items);
     let total: u64 = files.iter().map(|f| f.2).sum();
     {
         let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,33 +429,32 @@ fn copy_items(
     }
     let mut buf = vec![0u8; 4 << 20];
     let mut last_wake = std::time::Instant::now();
-    for (from, to, _) in &files {
+    for (from, to, _) in files {
         p.lock().unwrap_or_else(|e| e.into_inner()).current = from.display().to_string();
         if let Some(d) = to.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("creating {}: {e}", d.display()))?;
         }
         let mut src = std::fs::File::open(from).map_err(|e| format!("reading {}: {e}", from.display()))?;
-        let mut dst = std::fs::File::create(to).map_err(|e| format!("writing {}: {e}", to.display()))?;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                drop(dst);
-                let _ = std::fs::remove_file(to);
-                return Err("cancelled: the files copied so far stay".into());
+        replace_after_copy(to, |dst| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled: the files copied so far stay".into());
+                }
+                let n = src
+                    .read(&mut buf)
+                    .map_err(|e| format!("reading {}: {e}", from.display()))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                dst.write_all(&buf[..n])
+                    .map_err(|e| format!("writing {}: {e}", to.display()))?;
+                p.lock().unwrap_or_else(|e| e.into_inner()).bytes_done += n as u64;
+                if last_wake.elapsed() > std::time::Duration::from_millis(100) {
+                    last_wake = std::time::Instant::now();
+                    wake();
+                }
             }
-            let n = src
-                .read(&mut buf)
-                .map_err(|e| format!("reading {}: {e}", from.display()))?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n])
-                .map_err(|e| format!("writing {}: {e}", to.display()))?;
-            p.lock().unwrap_or_else(|e| e.into_inner()).bytes_done += n as u64;
-            if last_wake.elapsed() > std::time::Duration::from_millis(100) {
-                last_wake = std::time::Instant::now();
-                wake();
-            }
-        }
+        })?;
         p.lock().unwrap_or_else(|e| e.into_inner()).files_done += 1;
     }
     Ok(format!(
@@ -361,10 +470,12 @@ pub fn cache_import(install: &Path, cache: &Path) -> Result<Vec<CopyItem>, Strin
     if !from.is_dir() {
         return Err(format!("{} has no cache folder", install.display()));
     }
-    Ok(vec![CopyItem {
+    let items = vec![CopyItem {
         from,
         to: cache.to_path_buf(),
-    }])
+    }];
+    refuse_shared(&items)?;
+    Ok(items)
 }
 
 /// What the first run takes from an earlier install: the game's saves, storage,
@@ -403,6 +514,7 @@ pub fn saves_import(
     }
     // Only what is there.
     items.retain(|i| i.from.exists());
+    refuse_shared(&items)?;
     Ok(items)
 }
 
@@ -415,6 +527,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn cache_stats_count_compiled_subtrees_and_all_cache_bytes() {
+        let d = temp("stats");
+        assert_eq!(cache_stats(&d), CacheStats::default());
+        for (path, contents) in [
+            ("pipelines/a.bin", "a"),
+            ("pipelines/sub/b.bin", "bb"),
+            ("shaders/sub/c.bin", "ccc"),
+            ("images/pipelines/d.bin", "dddd"),
+            ("shaders.removing-1/e.bin", "eeeee"),
+            ("root.bin", "ffffff"),
+        ] {
+            let file = d.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, contents).unwrap();
+        }
+        assert_eq!(
+            cache_stats(&d),
+            CacheStats {
+                pipeline_files: 2,
+                shader_files: 1,
+                bytes: 21,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_writer_lock_alone_does_not_make_the_cache_ready() {
+        let d = temp("writer-lock");
+        let pipelines = d.join("pipelines");
+        std::fs::create_dir_all(&pipelines).unwrap();
+        std::fs::write(pipelines.join(".revive-writer.lock"), b"x").unwrap();
+        assert!(!cache_filled(&d));
+        assert_eq!(cache_stats(&d).pipeline_files, 1);
+        std::fs::write(pipelines.join("a.bin"), b"a").unwrap();
+        assert!(cache_filled(&d));
+        assert_eq!(cache_stats(&d).pipeline_files, 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -477,6 +630,89 @@ mod tests {
         assert!(install_root(&rv).is_err());
         assert!(install_root(&d).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_separate_install_under_the_launchers_folder_is_taken() {
+        let local = temp("nested");
+        let app = local.join("VictoryX");
+        let install = |root: PathBuf| {
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::create_dir_all(title_dir(&root.join("data"))).unwrap();
+            std::fs::write(root.join("bin").join(INSTALL_EXE), b"x").unwrap();
+            root
+        };
+        let earlier = install(app.join("earlier"));
+        assert_eq!(install_root_in(&earlier, &local), Ok(earlier.clone()));
+        // The runtime's own data, however it is written, and the launcher's other folders.
+        let game = app.join("game");
+        std::fs::create_dir_all(title_dir(&game.join("data"))).unwrap();
+        std::fs::create_dir_all(app.join("logs")).unwrap();
+        let mut own = vec![game.clone(), game.join("data"), app.clone(), app.join("logs")];
+        own.push(earlier.join("..").join("game"));
+        #[cfg(windows)]
+        own.push(PathBuf::from(game.to_string_lossy().to_uppercase()));
+        for p in own {
+            let e = install_root_in(&p, &local).unwrap_err();
+            assert!(e.contains("ReVIve's own"), "{}: {e}", p.display());
+        }
+        // Even with an install's exe in it.
+        install(game.clone());
+        assert!(install_root_in(&game, &local).is_err());
+        // A name that only begins the same is another folder.
+        let beside = install(local.join("VictoryX-old"));
+        assert_eq!(install_root_in(&beside, &local), Ok(beside.clone()));
+        // A ReVIve package under it stays refused.
+        std::fs::write(earlier.join("revive.exe"), b"x").unwrap();
+        assert!(install_root_in(&earlier, &local).is_err());
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn folders_shared_with_the_install_are_never_copied_onto_themselves() {
+        let d = temp("shared");
+        let install = d.join(INSTALL_FOLDER);
+        let (data, cache) = (install.join("data"), install.join("cache"));
+        let save = title_dir(&data).join("saves").join("slot0");
+        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&save, b"save").unwrap();
+        assert!(
+            saves_import(&install, &data, None, None)
+                .unwrap_err()
+                .contains("already uses")
+        );
+        assert!(saves_import(&install, &install.join("bin").join("..").join("data"), None, None).is_err());
+        assert!(cache_import(&install, &cache).is_err());
+        assert!(cache_import(&install, &cache.join("sub")).is_err());
+        assert!(cache_import(&install, &install).is_err());
+        // Only the cache shared: the saves alone can still be taken.
+        let other = d.join("ours");
+        assert!(saves_import(&install, &other, None, Some(&cache)).is_err());
+        assert_eq!(saves_import(&install, &other, None, None).unwrap().len(), 1);
+        assert_eq!(std::fs::read(&save).unwrap(), b"save");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn interrupted_import_leaves_the_previous_file_and_its_links_intact() {
+        use std::io::Write;
+        let dir = temp("interrupted");
+        let save = dir.join("save");
+        let link = dir.join("previous");
+        std::fs::write(&save, b"original").unwrap();
+        std::fs::hard_link(&save, &link).unwrap();
+        let result = replace_after_copy(&save, |out| {
+            out.write_all(b"partial").unwrap();
+            Err("cancelled".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&save).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        replace_after_copy(&save, |out| out.write_all(b"new").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"original");
+        assert_eq!(std::fs::read(&save).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

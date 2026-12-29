@@ -36,7 +36,7 @@ use std::sync::Weak;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
-use crate::shadow::{Shadow, joined};
+use crate::shadow::Shadow;
 
 #[cfg(test)]
 mod tests;
@@ -354,6 +354,19 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+/// Lists are individually sorted, but their writes can interleave. Keep
+/// the submission's existing allocation and leave unwritten gaps intact.
+fn join_offsets(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
+        }
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
@@ -385,7 +398,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         add(WRITER_SUBMISSIONS, 1);
     }
     let mut out = Vec::with_capacity(writes.len());
-    for (rb, shadow, ranges) in writes {
+    for (rb, shadow, mut ranges) in writes {
         if !*rb.lock_alive() {
             continue;
         }
@@ -393,11 +406,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             add(NO_BUFFER, 1);
             continue;
         };
+        join_offsets(&mut ranges);
         out.push(Copy {
             rb,
             shadow,
             buffer,
-            ranges: joined(ranges),
+            ranges,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });

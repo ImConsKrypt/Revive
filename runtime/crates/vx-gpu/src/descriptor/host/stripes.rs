@@ -1,6 +1,6 @@
-//! VICTORYX_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! VICTORYX_DESCRIPTOR_STRIPES selects the mapping once per heap. Mode 1 (the default when
+//! unset) and mode 2 hash the slot into at most 1024 and 16384 cache-line-sized locks respectively
+//! (64 KiB and 1 MiB per large heap). Mode 0 keeps the original 64 low-bit locks.
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every

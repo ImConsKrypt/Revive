@@ -23,6 +23,7 @@ use vx_game::settings::{Page, When};
 use crate::modules::gameinput::mouse;
 
 use super::State;
+pub(super) mod pause;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is in the new look.
@@ -92,7 +93,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_speaker_volume", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -327,10 +328,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
+        let volume = matches!(list[at], Item::Start(i) if i == super::extra::speaker_row());
         if act & UP != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
+            s.menu.look.choosing = Some(if volume { k.saturating_sub(1) } else { (k + n - 1) % n });
         } else if act & DOWN != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
+            s.menu.look.choosing = Some(if volume { (k + 1).min(n - 1) } else { (k + 1) % n });
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
             set_to(s, list[at], k);
@@ -416,7 +418,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { super::extra::default_index(i) } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 {
+                    super::extra::default_index(i)
+                } else if i == super::extra::speaker_row() {
+                    super::extra::speaker_step(now, back, crate::modules::gameinput::dualsense_speaker_volume())
+                } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -457,7 +463,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        menu::leave_section(s);
     }
 }
 
@@ -645,7 +651,7 @@ fn view(s: &State) -> View {
                         value: values[at].clone(),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || (o.key == "ds_speaker_volume" && !crate::modules::gameinput::dualsense_speaker_available()),
                         pending: false,
                     }
                 }
@@ -768,6 +774,7 @@ fn view(s: &State) -> View {
                     | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
+                    | "ds_speaker_volume"
                     | "haptics_gain"
             ) || o.key.starts_with("hud_")
                 || o.key == "panel_shown"
@@ -777,6 +784,9 @@ fn view(s: &State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            if o.key == "ds_speaker_volume" && !crate::modules::gameinput::dualsense_speaker_available() {
+                notes.push(t("look.start.ds_speaker_volume.inactive").to_owned());
+            }
             if super::extra::fixed(i) {
                 notes.push(vx_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }

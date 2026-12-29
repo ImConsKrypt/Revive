@@ -44,12 +44,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_BARRIER_LAYOUT, D3D12_FEATURE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
     D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Device10,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -163,16 +164,19 @@ unsafe extern "C" {
     ) -> HRESULT;
     #[cfg(test)]
     fn vx_d3d12ma_search_differs(seed: u64, steps: u32) -> i64;
+    #[cfg(test)]
+    fn vx_d3d12ma_destroy_for_test(heaps: *mut c_void);
     fn vx_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
+        device10: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         whole_size: u64,
         whole_align: u64,
         small_size: u64,
         small_align: u64,
         small_tight: i32,
-        state: i32,
+        initial: i32,
         grow: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
@@ -181,12 +185,22 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn vx_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn vx_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn vx_d3d12ma_trim(
+        heaps: *mut c_void,
+        frame_index: u32,
+        trim_now: i32,
+        freed_blocks: *mut u64,
+        freed_bytes: *mut u64,
+    );
 }
 
 /// The most a texture takes at the default alignment for 4 KiB placement to be
 /// probed (`d3d12ma/shim.cpp` `on_4k`).
 const SMALL_MOST: u64 = 128 << 10;
-/// Upper bound on cached `(D3D12_RESOURCE_DESC -> allocation info)` shapes.
+/// Upper bound on cached `(D3D12_RESOURCE_DESC -> allocation info)` shapes. At
+/// it the cache starts over: kept as it is, every shape first seen later would
+/// cost its device queries and the exclusive lock at each placement for the
+/// rest of the run.
 const ALLOC_CACHE_CAP: usize = 16_384;
 
 /// Canonical value key of all fields in [`D3D12_RESOURCE_DESC`] that determine
@@ -244,15 +258,19 @@ struct AllocCache {
 
 impl AllocCache {
     fn get_or_query(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
-        let key = DescKey::from_desc(desc);
+        self.get_or(DescKey::from_desc(desc), || query_alloc_info(device, desc))
+    }
+
+    fn get_or(&self, key: DescKey, query: impl FnOnce() -> Option<CachedAlloc>) -> Option<CachedAlloc> {
         if let Some(&cached) = self.map.read().get(&key) {
             return Some(cached);
         }
-        let queried = query_alloc_info(device, desc)?;
+        let queried = query()?;
         let mut map = self.map.write();
-        if map.len() < ALLOC_CACHE_CAP {
-            map.insert(key, queried);
+        if map.len() >= ALLOC_CACHE_CAP && !map.contains_key(&key) {
+            map.clear();
         }
+        map.insert(key, queried);
         Some(queried)
     }
 }
@@ -317,12 +335,13 @@ fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option
 /// selection tuned on real RX 9070 XT D3D12MA fragmentation benchmarks):
 /// - `BLOCK_STREAMING` (128 MiB) on 20+ GiB cards (`budget >= 18 GiB` and
 ///   `>= 8 GiB` headroom) where stranded fragmentation is harmless.
-/// - `BLOCK` (64 MiB) on 8–16 GiB discrete cards (`budget >= 6 GiB` and
+/// - `BLOCK` (64 MiB) on 16 GiB discrete cards (`budget >= 12 GiB` and
 ///   `>= 4 GiB` headroom, or when DXGI figures are unavailable): measured on
 ///   RX 9070 XT to cut stranded heap fragmentation by ~32% vs 128 MiB at
 ///   comparable placement latency (~23 us/texture).
-/// - `BLOCK_COMPACT` (32 MiB) on tighter VRAM budgets so transient streamed
-///   mips empty and return heaps to WDDM sooner.
+/// - `BLOCK_COMPACT` (32 MiB, with 16 MiB small-texture heaps) on 8–12 GB
+///   GPUs (`budget < 12 GiB`) and tighter VRAM headroom so transient streamed
+///   mips empty and return heaps to WDDM twice as fast.
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -348,7 +367,7 @@ fn select_block_size(
         Some(f) if f.budget >= 18 << 30 && f.target().saturating_sub(f.used) >= 8 << 30 => {
             BLOCK_STREAMING
         }
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK,
+        Some(f) if f.budget >= 12 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }
@@ -500,7 +519,8 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut heaps = std::ptr::null_mut();
-            vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, i32::from(fast_search()), &mut heaps).ok()?;
+            let flags = i32::from(fast_search()) | (i32::from(crate::residency::enabled()) << 1);
+            vx_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut heaps).ok()?;
             Ok(Allocator { heaps, block, alloc_cache: AllocCache::default() })
         })()
     };
@@ -535,28 +555,63 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
+    // SAFETY: the existing callers supply a complete host descriptor.
+    let desc = unsafe { desc.as_ref()? };
+    allocate_texture(host, desc, state.0, None)
+}
+
+/// A title texture whose submitted layouts are tracked by HostTexture.
+#[track_caller]
+pub(crate) fn title_texture(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    layout: D3D12_BARRIER_LAYOUT,
+) -> Option<(ID3D12Resource, u64)> {
+    let device10 = host.device10()?;
+    allocate_texture(host, desc, layout.0, Some(device10))
+}
+
+#[track_caller]
+fn allocate_texture(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    initial: i32,
+    device10: Option<&ID3D12Device10>,
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
-    // SAFETY: `desc` is a whole description the caller holds.
-    let desc_ref = unsafe { &*desc };
-    let Some(info) = allocator.alloc_cache.get_or_query(&host.device, desc_ref) else {
+    let info = allocator.alloc_cache.get_or_query(&host.device, desc)?;
+
+    // A dedicated heap cannot provide the intended reuse benefit.
+    // Leave oversized title resources on their original path.
+    if device10.is_some() && info.whole_size > allocator.block {
         return None;
-    };
+    }
+
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
+    let grow = if device10.is_some() {
+        // Title textures have an exact-sized committed fallback: stop growing
+        // 32-128 MiB pool blocks once VRAM crosses the proactive watermark
+        // while still reusing existing free space via `NEVER_ALLOCATE`.
+        crate::cardmem::may_grow(allocator.block) && !crate::cardmem::above_watermark()
+    } else {
+        crate::cardmem::may_grow(allocator.block)
+    };
+
+    // SAFETY: both device interfaces belong to the same live device.
+    // The optional Device10 pointer selects enhanced-layout creation.
     let made = unsafe {
         vx_d3d12ma_texture(
             allocator.heaps,
             host.device.as_raw(),
+            device10.map_or(std::ptr::null_mut(), |d| d.as_raw()),
             desc,
             info.whole_size,
             info.whole_align,
             info.small_size,
             info.small_align,
             info.small_tight.into(),
-            state.0,
+            initial,
             grow.into(),
             &mut texture,
             &mut bytes,
@@ -564,17 +619,36 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+
+    // A failed resource creation can still have grown a heap.
+    crate::cardmem::invalidate_texture_heap_bytes();
+
     if made.is_err() || texture.is_null() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::error!(
-                error = %windows::core::Error::from(made),
-                bytes,
-                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
-            );
-        });
+        if device10.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::error!(
+                    error = %windows::core::Error::from(made),
+                    bytes,
+                    "placed textures: a host texture could not be placed in a heap: none is made (said once)"
+                );
+            });
+        } else if !grow {
+            crate::cardmem::add(crate::cardmem::TITLE_FALLBACK_BUDGET, 1);
+        } else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %windows::core::Error::from(made),
+                    bytes,
+                    initial,
+                    "title texture placement refused, using committed fallback"
+                );
+            });
+        }
         return None;
     }
+
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -602,6 +676,32 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { vx_d3d12ma_bytes(allocator.heaps, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// Updates D3D12MA's frame/DXGI budget tracking and, when VRAM usage exceeds
+/// the proactive residency watermark (`VICTORYX_VRAM_WATERMARK_PCT`, default 88%),
+/// immediately releases all empty D3D12MA pool blocks back to WDDM.
+pub(crate) fn trim_empty_blocks() {
+    let Some(allocator) = ALLOCATOR.get() else {
+        return;
+    };
+    let trim = crate::cardmem::above_watermark();
+    let frame = crate::frame::current() as u32;
+    let (mut freed_blocks, mut freed_bytes) = (0u64, 0u64);
+    // SAFETY: `allocator` lives for the run; out pointers are ours.
+    unsafe {
+        vx_d3d12ma_trim(allocator.heaps, frame, i32::from(trim), &mut freed_blocks, &mut freed_bytes);
+    }
+    if freed_bytes > 0 {
+        crate::cardmem::invalidate_texture_heap_bytes();
+        crate::cardmem::add(crate::cardmem::TEXHEAP_TRIMMED_BLOCKS, freed_blocks);
+        crate::cardmem::add(crate::cardmem::TEXHEAP_TRIMMED_BYTES, freed_bytes);
+        tracing::debug!(
+            freed_blocks,
+            freed_mb = freed_bytes >> 20,
+            "placed textures: proactively trimmed empty D3D12MA blocks above VRAM watermark"
+        );
+    }
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -682,6 +782,29 @@ mod tests {
     }
 
     #[test]
+    fn a_full_alloc_cache_still_caches_new_shapes() {
+        let cache = AllocCache::default();
+        let key = |width: u64| DescKey::from_desc(&sample_tex_desc(width, 4, 1, DXGI_FORMAT_BC7_UNORM));
+        let info = |width: u64| CachedAlloc {
+            whole_size: width,
+            whole_align: 65536,
+            small_size: 0,
+            small_align: 0,
+            small_tight: false,
+        };
+        let shapes = ALLOC_CACHE_CAP as u64 + 1;
+        for width in 1..=shapes {
+            assert_eq!(cache.get_or(key(width), || Some(info(width))), Some(info(width)));
+            assert!(cache.map.read().len() <= ALLOC_CACHE_CAP);
+        }
+        // The one past the bound is answered with no query.
+        assert_eq!(cache.get_or(key(shapes), || panic!("queried again")), Some(info(shapes)));
+        // One dropped is asked for again, and a refusal is not kept.
+        assert_eq!(cache.get_or(key(1), || None), None);
+        assert_eq!(cache.get_or(key(1), || Some(info(1))), Some(info(1)));
+    }
+
+    #[test]
     fn allocator_cell_retries_after_backoff_and_publishes_once() {
         use std::cell::Cell;
         use std::sync::atomic::AtomicUsize;
@@ -734,11 +857,15 @@ mod tests {
         let roomy = card(20 << 30, 2 << 30);
         assert_eq!(select_block_size(None, None, false), BLOCK);
         assert_eq!(select_block_size(None, small, false), BLOCK_COMPACT);
-        // 8-16 GiB discrete cards with >= 4 GiB headroom use 64 MiB blocks to cut stranded fragmentation.
-        assert_eq!(select_block_size(None, mid, false), BLOCK);
-        assert_eq!(select_block_size(None, card(7 << 30, 1 << 30), false), BLOCK);
+        // 8-12 GB discrete cards (DXGI budget < 12 GiB) use 32 MiB compact blocks so
+        // empty heaps return to WDDM sooner and stranded fragmentation is halved.
+        assert_eq!(select_block_size(None, card(7 << 30, 1 << 30), false), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(11 << 30, 2 << 30), false), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30), false), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30), false), BLOCK_COMPACT);
+        // 16 GB discrete cards (`budget >= 12 GiB` and >= 4 GiB headroom) use 64 MiB blocks.
+        assert_eq!(select_block_size(None, mid, false), BLOCK);
+        assert_eq!(select_block_size(None, card(15 << 30, 2 << 30), false), BLOCK);
         // 20+ GiB cards with >= 8 GiB headroom use 128 MiB streaming blocks.
         assert_eq!(select_block_size(None, roomy, false), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(20 << 30, 13 << 30), false), BLOCK);
@@ -938,6 +1065,7 @@ mod tests {
                         vx_d3d12ma_texture(
                             heaps,
                             device.as_raw(),
+                            std::ptr::null_mut(),
                             d,
                             info.whole_size,
                             info.whole_align,
@@ -977,6 +1105,136 @@ mod tests {
                 free as f64 / 1048576.0,
             );
             drop(live);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 enhanced-barrier device"]
+    fn enhanced_placement_returns_piece_after_last_com_reference() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_FEATURE_D3D12_OPTIONS12,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12CreateDevice, ID3D12Device10,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        struct TestHeaps(*mut c_void);
+
+        impl Drop for TestHeaps {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the isolated allocator.
+                unsafe {
+                    vx_d3d12ma_destroy_for_test(self.0);
+                }
+            }
+        }
+
+        let mut device: Option<ID3D12Device> = None;
+
+        // SAFETY: ordinary D3D12 device creation.
+        unsafe {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        }
+
+        let device = device.unwrap();
+        let device10 = device.cast::<ID3D12Device10>().unwrap();
+
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+
+        // SAFETY: options has the required feature-data layout.
+        unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .unwrap();
+        }
+
+        assert!(options.EnhancedBarriersSupported.as_bool());
+
+        // SAFETY: obtain the adapter belonging to this device.
+        let adapter: IDXGIAdapter = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .unwrap()
+                .EnumAdapterByLuid(device.GetAdapterLuid())
+                .unwrap()
+        };
+
+        let mut raw = std::ptr::null_mut();
+
+        // SAFETY: live device and matching adapter.
+        unsafe {
+            vx_d3d12ma_create(device.as_raw(), adapter.as_raw(), 32 << 20, 1, &mut raw)
+                .ok()
+                .unwrap();
+        }
+
+        assert!(!raw.is_null());
+        let heaps = TestHeaps(raw);
+
+        let taken = || {
+            let mut all = 0u64;
+            let mut used = 0u64;
+
+            // SAFETY: the isolated allocator remains live.
+            unsafe {
+                vx_d3d12ma_bytes(heaps.0, &mut all, &mut used);
+            }
+
+            used
+        };
+
+        let baseline = taken();
+
+        for width in [32u64, 128, 512, 1024] {
+            let d = sample_tex_desc(width, width as u32, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let info = query_alloc_info(&device, &d).unwrap();
+
+            for _ in 0..64 {
+                let mut raw_texture = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+
+                // SAFETY: valid descriptor and live COM interfaces.
+                unsafe {
+                    vx_d3d12ma_texture(
+                        heaps.0,
+                        device.as_raw(),
+                        device10.as_raw(),
+                        &d,
+                        info.whole_size,
+                        info.whole_align,
+                        info.small_size,
+                        info.small_align,
+                        info.small_tight.into(),
+                        D3D12_BARRIER_LAYOUT_COPY_DEST.0,
+                        1,
+                        &mut raw_texture,
+                        &mut bytes,
+                        &mut how,
+                        &mut saved,
+                    )
+                    .ok()
+                    .unwrap();
+                }
+
+                assert!(!raw_texture.is_null());
+
+                // SAFETY: successful placement transferred one reference.
+                let texture = unsafe { ID3D12Resource::from_raw(raw_texture) };
+                let last = texture.clone();
+
+                assert!(bytes > 0);
+                assert_eq!(taken(), baseline + bytes);
+                assert!(!crate::poolheap::pooled(&texture));
+
+                drop(texture);
+                assert_eq!(taken(), baseline + bytes);
+
+                drop(last);
+                assert_eq!(taken(), baseline, "allocation survived the final COM Release");
+            }
         }
     }
 }

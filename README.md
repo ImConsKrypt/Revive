@@ -58,7 +58,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 
 > **Fewer streaming hitches:** 🟢 texture and buffer uploads on the copy queue no longer wait behind the host queues' work by default (`VICTORYX_PIECES_COPY_UNORDERED=0` restores the ordering). In A/B runs on the reference system this gave 8–12% higher average frame rates and cut the total hitch time of the benchmark route from about 3.6 s to 0.6 s.
 
-> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves, settings and shader cache stay where they were (`%LOCALAPPDATA%\VictoryX`), every `VICTORYX_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
+> **VictoryX is now Project ReVIve:** new name, logo and look across the launcher (`revive.exe`), the runtime (`revive-runtime.exe`), the installer (`ReVIve-AMD-….msi`) and the in-game menus. Your saves and settings stay shared in `%LOCALAPPDATA%\VictoryX\game\data`, ReVIve isolates its shader and pipeline cache to `%LOCALAPPDATA%\VictoryX\game\revive-cache` so other forks never contaminate it, every `VICTORYX_*` switch keeps working, and installing the ReVIve `.msi` upgrades an installed VictoryX in place.
 
 > **New performance HUD (F9):** the in-game panel rebuilt in the same black-and-red look, with presets (minimal, compact, standard, detailed, benchmark, custom; Shift+F9 cycles them), nine screen positions with offset and scale, themes, a frame-time bar graph that marks hitches, hitches per minute, frame-pacing quality, memory changes over the last minute and warning badges (VRAM near budget, pipelines compiling). Every option is in F10 and in the launcher's Game settings.
 
@@ -92,7 +92,7 @@ ReVIve is under active development. It is not a general-purpose Xbox emulator, a
 | **GPU** | Direct3D 12 with **Shader Model 6.6** and **mesh shaders** (DXR 1.1 for ray tracing) |
 | **RAM** | 16 GB minimum (with SSD page file enabled); **32 GB** recommended |
 | **VRAM** | 16 GB+ for Series X profile; 8–12 GB for Series S profile (auto-selected by the launcher) |
-| **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\VictoryX\game\cache` |
+| **Storage** | Game dump on an SSD + ~6 GB free on `C:` for `%LOCALAPPDATA%\VictoryX\game\revive-cache` |
 | **Launcher** | Microsoft Edge WebView2 runtime (built into Windows 11; on Windows 10 the launcher links to the download if it is missing) |
 
 ### Install steps

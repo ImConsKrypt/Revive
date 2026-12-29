@@ -99,11 +99,15 @@
 mod abi;
 mod alike;
 mod bitcode;
+pub use bitcode::opt::pixel_wave_skip_enabled;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, code_rules_digest, rules_for, static_rules_for};
+pub use by_hash::{
+    classifier_uint, code_key, code_rules_digest, profile_overrides_digest, rules_for,
+    static_rules_for,
+};
 pub mod sites;
 mod container;
 mod counted;
@@ -127,7 +131,10 @@ mod sampler;
 mod shader;
 mod threading;
 pub mod dxc_opt;
-pub use dxc_opt::dxc_opt_enabled;
+pub use dxc_opt::{
+    DxcOptCacheIdentity, DxcOptMode, dxc_opt_available, dxc_opt_cache_identity, dxc_opt_cache_key,
+    dxc_opt_effective_mode, dxc_opt_enabled, dxc_opt_mode,
+};
 pub mod validator;
 mod wave;
 
@@ -149,7 +156,8 @@ pub use lower::{
     coherent_views_enabled, f16_carry_free, heap_first_lane_enabled, host_amd_fast_fp,
     host_amd_rdna4, host_is_amd, host_is_rdna2, host_native_amd, host_native_f16_override,
     host_nvidia, host_point_loads, host_uses_native_f16, host_uses_wave32, limit_exit,
-    limit_exit_pixel, mesh_wave32_asked, nvidia_turing_device, parse_amd_fast_fp_env,
+    limit_exit_pixel, mesh_wave32_asked, mesh_wave32_override, nvidia_turing_device,
+    parse_amd_fast_fp_env,
     parse_host_native_f16_env, point_loads_from, promote_bindings_enabled, rdna2_device,
     rdna4_device, repeated_tests_enabled, resolve_amd_fast_fp, resolve_host_native_f16,
     resolve_host_native_f16_device,
@@ -400,6 +408,51 @@ pub fn with_exact_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&EXACT_OPT, Some(on), f)
 }
 
+thread_local! {
+    /// See [`with_mesh_outputs_once`]: this thread's choice over `VICTORYX_MESH_OUTPUTS_ONCE`,
+    /// if any.
+    static MESH_OUTPUTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORYX_MESH_OUTPUTS_ONCE`: a mesh program writes each of its outputs in one place
+/// (`bitcode/mesh_once.rs`, which says why and when a program is left as it is). AMD's
+/// compiler keeps an output written in several places in the group's memory and one written
+/// once in the lane's registers, which lets an RDNA card run more waves of the program at a
+/// time; the outputs are the same bit for bit. On unless the switch is off ([`on_unless_off`]),
+/// on an AMD card only ([`host_is_amd`]): `0` leaves every mesh program as the lowering made it,
+/// and `here` turns the pass on for any card, to look at the picture. Part of the
+/// translation: the shader cache keys on the switch ([`crate::SWITCHES`]) and on the card
+/// being AMD's. A thread inside [`with_mesh_outputs_once`] takes that choice instead.
+/// Ported from Xiaohu (GPL-3.0-or-later): cokko22's find, gamingwithhomie's pass.
+pub fn mesh_outputs_once() -> bool {
+    if let Some(on) = MESH_OUTPUTS_ONCE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let asked = *ASKED
+        .get_or_init(|| parse_mesh_outputs_once(std::env::var("VICTORYX_MESH_OUTPUTS_ONCE").ok().as_deref()));
+    mesh_outputs_once_on(asked, host_is_amd())
+}
+
+/// [`mesh_outputs_once`] for what the switch says ([`parse_mesh_outputs_once`]) on a card that
+/// is AMD's or not.
+fn mesh_outputs_once_on((on, here): (bool, bool), amd: bool) -> bool {
+    on && (here || amd)
+}
+
+/// Runs `f` with [`mesh_outputs_once`] as `on` on this thread, whatever
+/// `VICTORYX_MESH_OUTPUTS_ONCE` and the card say: so one process translates a mesh program
+/// both ways (to compare them), without the environment, which a process reads once.
+pub fn with_mesh_outputs_once<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&MESH_OUTPUTS_ONCE, Some(on), f)
+}
+
+/// The mesh programs of this process's translations that [`mesh_outputs_once`] changed, and
+/// the output writes it took out of them.
+pub fn mesh_outputs_once_summary() -> (u64, u64) {
+    shader::mesh_once_counts()
+}
+
 /// The handles the last translation finished on this thread made of the tables' list words
 /// ([`SLOT_TABLES`]), taken (the next call gives those of the next one): the table's root
 /// parameter, the entry ([`EVERY_ENTRY`]: one the code computes) and the handle's DXIL
@@ -451,6 +504,19 @@ pub fn pinned_heap_pick_slot(base: u32, props: (u32, u32)) -> u32 {
 /// An unreadable value keeps the default rather than turning rewrites off by accident.
 fn parse_exact_opt(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// A switch whose default is on, as `vx-core`'s `switch::on_unless_off` reads one: on when
+/// unset, off for `0`, `off`, `false`, `no` and an empty value, on for anything else (any case,
+/// whitespace around it ignored, which cmd keeps: `set X=0 && ...` stores `"0 "`).
+fn on_unless_off(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
+}
+
+/// `VICTORYX_MESH_OUTPUTS_ONCE`'s value: whether it is on ([`on_unless_off`]), and whether it
+/// says `here` (on for every card, not AMD's alone).
+fn parse_mesh_outputs_once(value: Option<&str>) -> (bool, bool) {
+    (on_unless_off(value), value.is_some_and(|v| v.trim().eq_ignore_ascii_case("here")))
 }
 
 /// `VICTORYX_SHADER_OPT`'s explicit bitmask, if set and parseable.
@@ -764,7 +830,13 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 /// [`HostShader::direct_constants`]. The interface a replacement written for
 /// the translation's (`vx-gpu`'s `shader_replace`) reads its views by.
 pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::with_lists(|| lower::with_promote_cbvs_disabled(|| translate(container)))
+    with_list_bindings(|| translate(container))
+}
+
+/// Use the same binding layout when emitting a linked variant as in
+/// [`translate_with_lists`]. Both settings are scoped to this translation.
+pub fn with_list_bindings<R>(emit: impl FnOnce() -> R) -> R {
+    lower::with_lists(|| lower::with_promote_cbvs_disabled(emit))
 }
 
 /// A pixel variant paired only with a reduced mesh output signature.
@@ -795,6 +867,23 @@ pub fn link_mesh(
     pixel: &[u8],
     lean: bool,
 ) -> Result<Option<HostShader>, ShaderError> {
+    mesh_link(original, cached, pixel)?.map(|link| link.emit(lean, true)).transpose()
+}
+
+/// The only inputs consumed by the linker. The pixel program body and
+/// unrelated container metadata must never influence the linked mesh.
+pub struct MeshLink<'a> {
+    original: &'a [u8],
+    pixel_inputs: Option<&'a [u8]>,
+}
+
+/// Skip full signatures before examining the pixel stage, including on
+/// cache hits. Borrow the exact ISG1 part, preserving component usage masks.
+pub fn mesh_link<'a>(
+    original: &'a [u8],
+    cached: &[u8],
+    pixel: &'a [u8],
+) -> Result<Option<MeshLink<'a>>, ShaderError> {
     let element_count = |bytes: &[u8]| -> Result<u32, ShaderError> {
         let c = Container::parse(bytes)?;
         c.part(FourCC::OSG1)
@@ -804,27 +893,63 @@ pub fn link_mesh(
         return Ok(None);
     }
     let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part
-                .data
-                .get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))?
-                >> input.col;
-        }
+    Ok(Some(MeshLink {
+        original,
+        pixel_inputs: ps.part(FourCC::ISG1).map(|p| p.data),
+    }))
+}
+
+impl MeshLink<'_> {
+    /// Distinguish an absent part from a malformed, empty one.
+    pub fn pixel_inputs(&self) -> Option<&[u8]> {
+        self.pixel_inputs
     }
-    lower::with_mesh_inputs(inputs, || {
-        let emit = || translate(original);
-        if lean {
-            with_promote_cbvs_disabled(emit)
-        } else {
-            emit()
+
+    fn inputs(&self, relink_pixel: bool) -> Result<Vec<container::SigElement>, ShaderError> {
+        // Only link_pixel narrows the consumer to what it reads. Unmodified
+        // DXC replacements and generated pixel shaders retain every declared
+        // component, even for semantics the optimizer left entirely unused.
+        let mask_offset = if relink_pixel { 25 } else { 24 };
+        let mut inputs = Vec::new();
+        if let Some(data) = self.pixel_inputs {
+            inputs = signature(data)?;
+            let base = crate::dxbc::u32_at(data, 4)? as usize;
+            for (i, input) in inputs.iter_mut().enumerate() {
+                input.usage = data
+                    .get(base + 32 * i + mask_offset)
+                    .ok_or(ShaderError::Malformed("missing pixel component mask"))?
+                    >> input.col;
+            }
         }
-    })
-    .map(Some)
+        Ok(inputs)
+    }
+
+    /// Translate with the original binding layout. Only pass true when the
+    /// paired pixel stage is also re-emitted by [`link_pixel`].
+    pub fn emit(&self, lean: bool, relink_pixel: bool) -> Result<HostShader, ShaderError> {
+        let inputs = self.inputs(relink_pixel)?;
+        lower::with_mesh_inputs(inputs, || {
+            let emit = || translate(self.original);
+            if lean {
+                with_promote_cbvs_disabled(emit)
+            } else {
+                emit()
+            }
+        })
+    }
+}
+
+#[test]
+fn unchanged_pixel_stages_keep_their_declared_components() {
+    let element = |index, col, cols, usage| container::SigElement {
+        name: "COLOR".into(), index, kind: 0, comp: 9, interp: 0,
+        row: Some(index), col, cols, usage, half: false,
+    };
+    let data = container::signature(&[element(0, 0, 4, 1), element(1, 2, 2, 0)], true);
+    let link = MeshLink { original: &[], pixel_inputs: Some(&data) };
+    let masks = |relink| link.inputs(relink).unwrap().iter().map(|e| e.usage).collect::<Vec<_>>();
+    assert_eq!(masks(true), [1, 0]);
+    assert_eq!(masks(false), [15, 3]);
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -2430,5 +2555,51 @@ mod exact_opt_tests {
     #[test]
     fn exact_opt_is_a_keyed_switch() {
         assert!(crate::SWITCHES.contains(&"VICTORYX_EXACT_OPT"));
+    }
+}
+
+#[cfg(test)]
+mod mesh_outputs_once_tests {
+    use super::{mesh_outputs_once, mesh_outputs_once_on, parse_mesh_outputs_once, with_mesh_outputs_once};
+
+    /// `VICTORYX_MESH_OUTPUTS_ONCE`: on unless it says off, on an AMD card only; `here` on any.
+    #[test]
+    fn mesh_outputs_once_is_on_for_amd_unless_the_switch_says_off() {
+        for on in [None, Some("1"), Some(" 1 "), Some("on"), Some("yes"), Some("2")] {
+            assert_eq!(parse_mesh_outputs_once(on), (true, false), "{on:?}");
+        }
+        for off in [Some(""), Some("0"), Some("0 "), Some("off"), Some("OFF"), Some("false"), Some("No")] {
+            assert_eq!(parse_mesh_outputs_once(off), (false, false), "{off:?}");
+        }
+        for here in [Some("here"), Some(" HERE\n")] {
+            assert_eq!(parse_mesh_outputs_once(here), (true, true), "{here:?}");
+        }
+        for (asked, amd, on) in [
+            ((true, false), true, true),
+            ((true, false), false, false),
+            ((true, true), false, true),
+            ((true, true), true, true),
+            ((false, false), true, false),
+            ((false, false), false, false),
+        ] {
+            assert_eq!(mesh_outputs_once_on(asked, amd), on, "{asked:?} on an AMD card: {amd}");
+        }
+        assert!(crate::SWITCHES.contains(&"VICTORYX_MESH_OUTPUTS_ONCE"));
+    }
+
+    #[test]
+    fn with_mesh_outputs_once_overrides_this_thread_and_restores_it() {
+        let before = mesh_outputs_once();
+        assert!(!with_mesh_outputs_once(false, mesh_outputs_once));
+        assert!(with_mesh_outputs_once(true, mesh_outputs_once));
+        with_mesh_outputs_once(false, || {
+            assert!(with_mesh_outputs_once(true, mesh_outputs_once));
+            assert!(!mesh_outputs_once());
+        });
+        assert_eq!(mesh_outputs_once(), before);
+        // Restored on unwind too (a pipeline worker catches translation panics).
+        let caught = std::panic::catch_unwind(|| with_mesh_outputs_once(!before, || panic!("translation fault")));
+        assert!(caught.is_err());
+        assert_eq!(mesh_outputs_once(), before);
     }
 }

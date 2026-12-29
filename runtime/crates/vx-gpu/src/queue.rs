@@ -1744,6 +1744,11 @@ extern "system" fn present(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
+    // A menu's or loading screen's rest (`VICTORYX_LOADING_REST`), outside
+    // the present's own time and zone.
+    drop(_timed);
+    drop(_zones);
+    crate::loading_rest::presented();
     // The profiler's frame: from present to present.
     vx_tracy::frame_mark();
     S_OK

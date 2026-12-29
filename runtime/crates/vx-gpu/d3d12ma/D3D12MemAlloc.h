@@ -1013,6 +1013,9 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    /** \brief vx-gpu: Releases all empty memory blocks above MinBlockCount and returns freed bytes. */
+    UINT64 TrimEmptyBlocks();
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

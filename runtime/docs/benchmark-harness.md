@@ -79,6 +79,7 @@ Logs the player's position every 5 s (`BENCH_COORDS`) and appends a
 |---|---|---|---|
 | `VICTORYX_BENCH` | `<path.toml>`, `builtin:smoke`, `builtin:cruise` | unset (off) | Runs the automated benchmark (and the bookmark watcher), then ends the process. |
 | `VICTORYX_BENCH_COORDS` | `1` | unset (off) | The coordinate log and the Ctrl+F11 bookmarks only. |
+| `VICTORYX_BENCH_CSV` | `<file.csv>` or folder | unset (off) | Records per-frame measurements and wait samples. Exclude [partial recordings](../../docs/BENCHMARKING.md#recognizing-incomplete-recordings) from scoring. |
 | `VICTORYX_RT` | `0`, `off` | unset (automatic) | Host ray tracing off, as on a device below tier 1.1, for measurements with and without it. |
 
 For comparable numbers run every fork with the same upscaler, frame

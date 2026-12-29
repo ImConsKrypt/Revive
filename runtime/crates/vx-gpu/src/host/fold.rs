@@ -94,6 +94,22 @@ pub(crate) struct NextRun {
     pub(crate) fills: bool,
 }
 
+/// Look through runs that contribute neither a GPU list nor a prelude.
+/// A write mark always stops the lookahead, even on an empty run.
+pub(crate) fn next_work(
+    runs: impl Iterator<Item = (NextRun, bool, bool)>,
+) -> Option<NextRun> {
+    for (run, skipped, write_mark) in runs {
+        if run.sync || run.fills || !skipped {
+            return Some(run);
+        }
+        if write_mark {
+            break;
+        }
+    }
+    None
+}
+
 /// Whether a barrier-only run's barriers would share a list of ours with
 /// other work of the same fence group: work already collected, or (unless
 /// the run ends a group) a next run, not given back, that is barrier-only
@@ -380,12 +396,15 @@ mod tests {
             if fold {
                 queue_prelude(&mut work, run.sync, run.fills.clone());
                 let next = || {
-                    let next = runs.get(i + 1)?;
-                    (!next.facts.released).then(|| NextRun {
-                        work: if next.facts.barriers_only { LIST_BARRIERS } else { LIST_COMMANDS },
-                        sync: next.sync,
-                        fills: !next.fills.is_empty(),
-                    })
+                    next_work(runs[i + 1..].iter().map(|next| {
+                        let skip = next.facts.released || next.facts.elide;
+                        let info = NextRun {
+                            work: if next.facts.barriers_only { LIST_BARRIERS } else { LIST_COMMANDS },
+                            sync: next.sync,
+                            fills: !next.fills.is_empty(),
+                        };
+                        (info, skip, next.facts.write_mark)
+                    }))
                 };
                 let action = plan_run(run.facts, || can_fold_here(!work.is_empty(), run.facts.write_mark, next));
                 if action.folded {
@@ -460,6 +479,90 @@ mod tests {
         // Every folded barrier lands in the group its list was in.
         let (before, _) = model(&runs, false);
         assert_eq!(before.len(), 5);
+    }
+
+    #[test]
+    fn fold_across_unsent_runs_keeps_every_barrier_and_stops_at_marks_and_commands() {
+        let barrier = |name| Run {
+            facts: RunFacts { barriers_only: true, ..RunFacts::default() },
+            barriers: vec![name],
+            ..Run::default()
+        };
+        let mut runs = [
+            barrier("a"),
+            Run { facts: RunFacts { elide: true, ..RunFacts::default() }, ..Run::default() },
+            Run { facts: RunFacts { released: true, ..RunFacts::default() }, ..Run::default() },
+            barrier("b"),
+        ];
+        assert_eq!(model(&runs, false).0, [Sent::Title(0), Sent::Title(3)]);
+        assert_eq!(model(&runs, true).0, [ours(&["a", "b"])]);
+        runs[2].facts.write_mark = true;
+        assert_eq!(model(&runs, true), (vec![Sent::Title(0), Sent::Title(3)], vec![1]));
+        runs[2] = Run::default();
+        assert_eq!(model(&runs, true).0, [Sent::Title(0), Sent::Title(2), Sent::Title(3)]);
+        runs[1].sync = true;
+        runs[1].fills.push(1);
+        assert_eq!(model(&runs, true).0, [ours(&["a", "sync", "fill 1"]), Sent::Title(2), Sent::Title(3)]);
+    }
+
+    #[test]
+    fn folding_preserves_command_order_and_every_fence_in_mixed_batches() {
+        // Flatten the model's lists to their actual operations. A mark is
+        // observable even when no work at all precedes it.
+        fn trace(runs: &[Run], fold: bool) -> (Vec<String>, usize) {
+            let (lists, ends) = model(runs, fold);
+            let mut out = Vec::new();
+            let mut marks = ends.into_iter().peekable();
+            let count = lists.len();
+            for (i, list) in lists.into_iter().enumerate() {
+                while marks.next_if_eq(&i).is_some() {
+                    out.push("mark".into());
+                }
+                match list {
+                    Sent::Ours(items) => out.extend(items),
+                    Sent::Title(j) if runs[j].facts.barriers_only => {
+                        out.extend(runs[j].barriers.iter().map(|name| name.to_string()));
+                    }
+                    Sent::Title(j) => out.push(format!("draw {j}")),
+                }
+            }
+            for end in marks {
+                assert_eq!(end, count);
+                out.push("mark".into());
+            }
+            (out, count)
+        }
+
+        for case in 0..8usize.pow(4) {
+            let runs: [Run; 4] = std::array::from_fn(|i| {
+                let mut run = Run::default();
+                match (case >> (3 * i)) & 7 {
+                    0 => {}
+                    1 => run.facts.released = true,
+                    2 => run.facts.elide = true,
+                    3 => {
+                        run.facts.barriers_only = true;
+                        run.barriers.push(["a", "b", "c", "d"][i]);
+                    }
+                    4 => run.facts.write_mark = true,
+                    5 => {
+                        run.facts.elide = true;
+                        run.facts.write_mark = true;
+                    }
+                    6 => run.fills.push(i as u32),
+                    _ => {
+                        run.sync = true;
+                        run.fills.push(i as u32);
+                        run.facts.released = true;
+                    }
+                }
+                run
+            });
+            let (expected, before) = trace(&runs, false);
+            let (actual, after) = trace(&runs, true);
+            assert_eq!(actual, expected, "case {case:o}");
+            assert!(after <= before, "case {case:o}");
+        }
     }
 
     #[test]

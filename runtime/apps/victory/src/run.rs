@@ -4,6 +4,148 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(windows)]
+type CacheWriters = (std::fs::File, Option<std::fs::File>);
+
+/// Both cache writers resume from offsets read at startup. Hold the files
+/// through worker shutdown so another process cannot reuse stale offsets.
+#[cfg(windows)]
+fn cache_writers(shaders: &Path, pipelines: &Path) -> Result<CacheWriters> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let claim = |dir: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(".revive-writer.lock"))
+            .with_context(|| format!("Cannot claim the cache in {}. Close other game or preparation processes and check folder permissions.", dir.display()))
+    };
+    let shader_lock = claim(shaders)?;
+    // A pipeline override can name the shader folder (including via a junction).
+    // Only check aliases on a failed second claim. Never ignore a conflict in
+    // a distinct directory or a failure to identify either directory.
+    match claim(pipelines) {
+        Ok(lock) => Ok((shader_lock, Some(lock))),
+        Err(error) => match (shaders.canonicalize(), pipelines.canonicalize()) {
+            (Ok(a), Ok(b)) if a == b => Ok((shader_lock, None)),
+            _ => Err(error),
+        },
+    }
+}
+
+// The workers are process-wide and may still drain writes after a timeout.
+// Leave the handles to Windows, which closes them after thread shutdown.
+#[cfg(windows)]
+fn hold_writer_locks(shaders: &Path, pipelines: &Path) -> Result<()> {
+    static WRITERS: std::sync::OnceLock<CacheWriters> = std::sync::OnceLock::new();
+    WRITERS
+        .set(cache_writers(shaders, pipelines)?)
+        .map_err(|_| anyhow::anyhow!("Cache writers are already configured in this process."))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn shared_caches_allow_only_one_writer() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("revive-lock-test-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let [a, b, c] = ["shaders", "pipelines", "other"].map(|name| dir.join(name));
+    for d in [&a, &b, &c] {
+        std::fs::create_dir(d).unwrap();
+    }
+    let guard = cache_writers(&a, &b).unwrap();
+    assert!(cache_writers(&a, &c).is_err());
+    assert!(cache_writers(&c, &b).is_err());
+    drop(guard);
+    let alias = b.join("..").join("shaders");
+    let shared = cache_writers(&a, &alias).unwrap();
+    assert!(shared.1.is_none());
+    assert!(cache_writers(&c, &a).is_err());
+    drop(shared);
+    drop(cache_writers(&a, &a).unwrap());
+    drop(cache_writers(&a, &b).unwrap());
+    for d in [a, b, c] {
+        std::fs::remove_file(d.join(".revive-writer.lock")).unwrap();
+        std::fs::remove_dir(d).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+/// Replay the local catalogue in a dedicated process. No game code, mods,
+/// display window or saved game is needed for D3D12 pipeline creation.
+pub fn prepare_pipelines(exe: &Path, drawn_only: bool) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vx_hle::modules::d3d12x;
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    println!("PREPARE progress 0 0");
+    anyhow::ensure!(exe.is_file(), "Choose an existing game executable.");
+    vx_hle::modules::placement::opt_out_ecoqos();
+    // SAFETY: Windows serializes environment changes. No GPU workers yet.
+    // By default also visit the driver cache. An explicit opt-out
+    // permits the manifest to skip matching undrawn graphics.
+    #[cfg(windows)]
+    unsafe {
+        std::env::set_var("VICTORYX_PRELOAD", "1");
+        if !std::env::var("VICTORYX_WARM_FROM_BLOBS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+            std::env::set_var("VICTORYX_WARM_FROM_BLOBS", "1");
+        }
+        std::env::remove_var("VICTORYX_FG_BACKEND");
+    }
+    let cfg = vx_core::Config::load()?;
+    let folder = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(folder.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = vx_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let pipelines = pipelines_dir(&cfg, &settings)?;
+    if !pipelines.join("created-pipelines.bin").is_file() || !pipelines.join("created-shaders.bin").is_file() {
+        println!("PREPARE empty");
+        anyhow::bail!("No pipeline catalogue. Import an earlier cache or play once to record pipelines.");
+    }
+    let shaders = cfg.cache_subdir("shaders")?;
+    #[cfg(windows)]
+    hold_writer_locks(&shaders, &pipelines)?;
+    d3d12x::configure_graphics_pipeline_residency(false);
+    d3d12x::use_shader_cache(shaders, pipelines);
+    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    vx_gpu::on_failure(|why| {
+        let detail = why.lines().next().unwrap_or_default().chars().take(240).collect::<String>();
+        println!("PREPARE error Graphics device failure during preparation. {detail}");
+        vx_core::stdio::finish();
+        std::process::exit(1)
+    });
+    std::thread::Builder::new().name("prepare-cancel".into()).spawn(|| {
+        for line in std::io::stdin().lines() {
+            match line {
+                Ok(s) if s.trim() == "cancel" => {
+                    CANCEL.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })?;
+    let (done, skipped) = vx_gpu::pipeline::prepare_known(drawn_only, &CANCEL, |done, total| {
+        println!("PREPARE progress {done} {total}");
+    }).map_err(anyhow::Error::msg)?;
+    if done == 0 {
+        println!("PREPARE empty");
+        anyhow::bail!("No usable pipeline records. Import an earlier cache or play once.");
+    }
+    // Older launchers ignore this optional line. Only the unchanged done
+    // line and a successful child exit can complete a preparation job.
+    let elapsed_ms = started.elapsed().as_millis();
+    let [loaded, made, passed, hits, misses, shared] = vx_gpu::pipeline::preparation_counts();
+    println!("PREPARE stats {elapsed_ms} {loaded} {made} {passed} {hits} {misses} {shared}");
+    println!("PREPARE done {done} {done} {skipped}");
+    Ok(())
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -45,11 +187,17 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    vx_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    if execute {
+        let shaders = cfg.cache_subdir("shaders")?;
+        let pipelines = pipelines_dir(&cfg, &settings)?;
+        #[cfg(windows)]
+        hold_writer_locks(&shaders, &pipelines)?;
+        vx_hle::modules::d3d12x::use_shader_cache(shaders, pipelines);
+        // Opening the decoded store starts a writer and can reset an old index.
+        vx_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    }
     // Our replacement shaders, before the title starts.
     vx_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    // DirectStorage's decoded results, beside the translations.
-    vx_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = vx_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`vx_gpu::pipeline`, "wait for every pipeline").
@@ -233,6 +381,13 @@ pub fn run(
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
+    // SAFETY: original hash, mapped retail sites checked by each installer.
+    // No title thread runs yet. The builder's hook state is final.
+    unsafe {
+        let size = image.info().size_of_image as usize;
+        crate::hooks::ray_scene::install(&hash, image.base(), size)?;
+        crate::hooks::screen_textures::install(&hash, image.base(), size);
+    }
     crate::hooks::constant_uploads(&hash, image.base());
     crate::zeroing::install(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
@@ -287,6 +442,13 @@ pub fn run(
     crate::constheap::install(&hash, image.base());
     crate::vehpool::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::spinfix::install(&hash, image.base());
+    // Room for twice the things of the world made in full (`VICTORYX_OBJECT_ROOM`), and the
+    // places where the title ends or stands still over what its code does not look at
+    // (`VICTORYX_TITLE_ENDS`). Build 1.0.2.1 only; each compares the code it goes by first.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::object_room::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { crate::title_ends::install(&hash, image.base()) };
     // Direct 1:1 mouse camera (`VICTORYX_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { vx_hle::mousehook::install(image.base()) };

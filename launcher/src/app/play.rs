@@ -167,7 +167,7 @@ impl LauncherApp {
                 Some(r) => {
                     let (note, dot) = match r.end {
                         crate::runs::End::Clean => ("clean exit", None),
-                        crate::runs::End::Crash(_) => ("crashed", Some(RED)),
+                        crate::runs::End::Crash(_) | crate::runs::End::HostGpu { .. } => ("crashed", Some(RED)),
                         crate::runs::End::Stopped => ("stopped", None),
                         crate::runs::End::Unknown => ("", None),
                     };

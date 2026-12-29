@@ -391,6 +391,32 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Indices in [`CARD_REFUSED`] for the two memory limits.
+#[derive(Debug, PartialEq, Eq)]
+enum CopyRefusal {
+    LocalCap = 0,
+    CardBudget = 1,
+}
+
+/// Take the pool's room first. A successful card budget charge lasts until
+/// the next sample, so it must never be made for a copy the pool refuses.
+fn reserve_copy(
+    live: &AtomicU64,
+    cap: u64,
+    size: u64,
+    may_place: impl FnOnce(u64) -> bool,
+) -> Result<(), CopyRefusal> {
+    live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        used.checked_add(size).filter(|&next| next <= cap)
+    })
+    .map_err(|_| CopyRefusal::LocalCap)?;
+    if !may_place(size) {
+        live.fetch_sub(size, Ordering::Relaxed);
+        return Err(CopyRefusal::CardBudget);
+    }
+    Ok(())
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -411,15 +437,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_REFUSED[2].fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed);
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        CARD_REFUSED[0].fetch_add(size, Ordering::Relaxed);
+    if let Err(why) = reserve_copy(&CARD_BYTES[0], most, size, crate::cardmem::may_place) {
+        CARD_REFUSED[why as usize].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
@@ -514,11 +533,10 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    if !host.card_mapped_available() {
+        return None;
+    }
+    if reserve_copy(&MAPPED[0], WINDOW_MAPPED_MOST, size, crate::cardmem::may_place).is_err() {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -4425,6 +4443,9 @@ struct Kept {
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
     Shared(Arc<Shadow>),
+    /// The fed heap's one copy, made once and held for the run
+    /// (`crate::heapfeed::copy_holding`): nothing is counted.
+    Fed(&'static Arc<Shadow>),
 }
 
 impl std::ops::Deref for Found {
@@ -4434,6 +4455,7 @@ impl std::ops::Deref for Found {
         match self {
             Found::Kept(copy) => copy,
             Found::Shared(copy) => copy,
+            Found::Fed(copy) => copy,
         }
     }
 }
@@ -4444,6 +4466,7 @@ impl Found {
         match self {
             Found::Kept(copy) => Arc::clone(&copy),
             Found::Shared(copy) => copy,
+            Found::Fed(copy) => Arc::clone(copy),
         }
     }
 }
@@ -5449,6 +5472,14 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
         return crate::pieces::answer(address).map(Found::Shared);
+    }
+    // The fed heap: its one copy answers for every title buffer in it,
+    // whatever is registered or released (as `crate::draw`'s `Memo::find`),
+    // so a change of the table does not send the ask to the table's lock.
+    // Diagnostics builds look it up: their checks compare against that.
+    #[cfg(not(feature = "diagnostics"))]
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
+        return Some(Found::Fed(fed));
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
@@ -6509,7 +6540,7 @@ static MAKING_LOOSE: Mutex<()> = Mutex::new(());
 fn loose_unlocked_make() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = vx_core::switch::on("VICTORYX_LOOSE_UNLOCKED_MAKE");
+        let on = vx_core::switch::on_unless_off("VICTORYX_LOOSE_UNLOCKED_MAKE");
         if on {
             tracing::info!("host copies: windows of title memory made outside the table's lock (VICTORYX_LOOSE_UNLOCKED_MAKE=1)");
         }
@@ -6734,6 +6765,31 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_caps_refuse_before_charging_and_undo_budget_denials() {
+        for cap in [CARD_MOST, WINDOW_MAPPED_MOST] {
+            let live = AtomicU64::new(cap - 16);
+            for bytes in [17, u64::MAX] {
+                assert_eq!(
+                    reserve_copy(&live, cap, bytes, |_| panic!("no budget charge beyond local cap")),
+                    Err(CopyRefusal::LocalCap),
+                );
+                assert_eq!(live.load(Ordering::Relaxed), cap - 16);
+            }
+            assert_eq!(
+                reserve_copy(&live, cap, 16, |bytes| {
+                    assert_eq!(bytes, 16);
+                    assert_eq!(live.load(Ordering::Relaxed), cap);
+                    false
+                }),
+                Err(CopyRefusal::CardBudget),
+            );
+            assert_eq!(live.load(Ordering::Relaxed), cap - 16);
+            assert_eq!(reserve_copy(&live, cap, 16, |_| true), Ok(()));
+            assert_eq!(live.load(Ordering::Relaxed), cap);
+        }
+    }
 
     /// A make that fails is asked again, but not in the frame it failed in; one that succeeded
     /// is kept, and no later ask makes again.

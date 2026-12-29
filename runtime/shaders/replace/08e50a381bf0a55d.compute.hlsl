@@ -501,24 +501,9 @@ void comp_main()
                 uint _1014 = asuint(_1013);
                 float _1015 = 0.0f + _854;
                 uint _1016 = asuint(_1015);
-                uint _1019 = (_1012 >> 23u) & 255u;
-                bool _1024 = _1019 == 255u;
-                bool _1025 = (_1012 & 8388607u) == 0u;
-                uint _1033 = _1024 ? 9u : ((_1019 == 0u) ? (_1025 ? 6u : 7u) : 8u);
-                uint _1042 = ((!_1025) && _1024) ? uint((_1012 & 4194304u) != 0u) : (((_1012 >> 31u) != 0u) ? (11u - _1033) : _1033);
-                bool _1045 = ((3u >> _1042) & 1u) != 0u;
-                uint _1047 = (_1014 >> 23u) & 255u;
-                bool _1051 = _1047 == 255u;
-                bool _1052 = (_1014 & 8388607u) == 0u;
-                uint _1057 = _1051 ? 9u : ((_1047 == 0u) ? (_1052 ? 6u : 7u) : 8u);
-                uint _1064 = ((!_1052) && _1051) ? uint((_1014 & 4194304u) != 0u) : (((_1014 >> 31u) != 0u) ? (11u - _1057) : _1057);
-                bool _1067 = ((3u >> _1064) & 1u) != 0u;
-                uint _1069 = (_1016 >> 23u) & 255u;
-                bool _1073 = _1069 == 255u;
-                bool _1074 = (_1016 & 8388607u) == 0u;
-                uint _1079 = _1073 ? 9u : ((_1069 == 0u) ? (_1074 ? 6u : 7u) : 8u);
-                uint _1086 = ((!_1074) && _1073) ? uint((_1016 & 4194304u) != 0u) : (((_1016 >> 31u) != 0u) ? (11u - _1079) : _1079);
-                bool _1089 = ((3u >> _1086) & 1u) != 0u;
+                bool _1045 = ((_1012 & 2147483647u) > 2139095040u);
+                bool _1067 = ((_1014 & 2147483647u) > 2139095040u);
+                bool _1089 = ((_1016 & 2147483647u) > 2139095040u);
                 uint _12166;
                 uint _12167;
                 uint _12168;
@@ -602,7 +587,7 @@ void comp_main()
                         uint _20249;
                         bool _20615;
                         bool _20639;
-                        if ((((516u >> _1042) & 1u) != 0u) || ((((516u >> _1064) & 1u) != 0u) || (((516u >> _1086) & 1u) != 0u)))
+                        if ((((_1012 & 2147483647u) == 2139095040u)) || ((((_1014 & 2147483647u) == 2139095040u)) || (((_1016 & 2147483647u) == 2139095040u))))
                         {
                             _20057 = 0u;
                             _20069 = 31u;
@@ -626,21 +611,6 @@ void comp_main()
                         }
                         else
                         {
-                            uint _6565 = (_827 >> 23u) & 255u;
-                            bool _6569 = _6565 == 255u;
-                            bool _6570 = (_827 & 8388607u) == 0u;
-                            uint _6575 = _6569 ? 9u : ((_6565 == 0u) ? (_6570 ? 6u : 7u) : 8u);
-                            uint _6582 = ((!_6570) && _6569) ? uint((_827 & 4194304u) != 0u) : (((_827 >> 31u) != 0u) ? (11u - _6575) : _6575);
-                            uint _6587 = (_831 >> 23u) & 255u;
-                            bool _6591 = _6587 == 255u;
-                            bool _6592 = (_831 & 8388607u) == 0u;
-                            uint _6597 = _6591 ? 9u : ((_6587 == 0u) ? (_6592 ? 6u : 7u) : 8u);
-                            uint _6604 = ((!_6592) && _6591) ? uint((_831 & 4194304u) != 0u) : (((_831 >> 31u) != 0u) ? (11u - _6597) : _6597);
-                            uint _6609 = (_835 >> 23u) & 255u;
-                            bool _6613 = _6609 == 255u;
-                            bool _6614 = (_835 & 8388607u) == 0u;
-                            uint _6619 = _6613 ? 9u : ((_6609 == 0u) ? (_6614 ? 6u : 7u) : 8u);
-                            uint _6626 = ((!_6614) && _6613) ? uint((_835 & 4194304u) != 0u) : (((_835 >> 31u) != 0u) ? (11u - _6619) : _6619);
                             uint _20056;
                             uint _20068;
                             uint _20080;
@@ -660,7 +630,7 @@ void comp_main()
                             uint _20248;
                             bool _20614;
                             bool _20638;
-                            if ((((3u >> _6582) & 1u) != 0u) || ((((3u >> _6604) & 1u) != 0u) || (((3u >> _6626) & 1u) != 0u)))
+                            if ((((_827 & 2147483647u) > 2139095040u)) || ((((_831 & 2147483647u) > 2139095040u)) || (((_835 & 2147483647u) > 2139095040u))))
                             {
                                 _20056 = 0u;
                                 _20068 = 31u;
@@ -703,7 +673,7 @@ void comp_main()
                                 uint _20247;
                                 bool _20613;
                                 bool _20637;
-                                if ((((516u >> _6582) & 1u) != 0u) || ((((516u >> _6604) & 1u) != 0u) || (((516u >> _6626) & 1u) != 0u)))
+                                if ((((_827 & 2147483647u) == 2139095040u)) || ((((_831 & 2147483647u) == 2139095040u)) || (((_835 & 2147483647u) == 2139095040u))))
                                 {
                                     _20055 = 0u;
                                     _20067 = 31u;
@@ -1407,36 +1377,19 @@ void comp_main()
                                                             float _10511 = _10510 + _9919.z;
                                                             float _10512 = _9919.y * _10508;
                                                             float _10513 = _10512 + _9923;
-                                                            float _10514 = sqrt(_10502) * 0.0f;
+                                                            float _10514 = (isfinite(_10502) ? 0.0f : (sqrt(_10502) * 0.0f));
                                                             float _10515 = _10514 + 0.0f;
                                                             float _10516 = _10500 * _9223;
                                                             float _10517 = _10516 + _10515;
                                                             uint _10518 = asuint(asfloat(heap_ByteAddressBuffer(_10478).Load<uint>((min(((_10475 < _10474) ? _10461 : _10475), 2147483584u) >> 2u) * 4 + 0))) << 5u;
-                                                            uint _10522;
-                                                            // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                            {
-                                                                uint _10523 = _10518;
-                                                                uint _10530_dummy_parameter;
-                                                                uint2 _10530 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10523 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10530_dummy_parameter);
-                                                                uint _10533 = _10530.x - 1u;
-                                                                _10522 = ((_10533 << 30u) >> 30u) | ((((_10533 >> 2u) & 16383u) | ((_10530.y - 1u) << 14u)) << 2u);
-                                                            }
-                                                            uint _10567;
-                                                            // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                            {
-                                                                uint _10550 = _10518;
-                                                                uint _10557_dummy_parameter;
-                                                                uint2 _10557 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10550 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10557_dummy_parameter);
-                                                                _10567 = (((((_10557.x - 1u) >> 2u) & 16383u) | ((_10557.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                            }
-                                                            uint _10585;
-                                                            // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                            {
-                                                                uint _10573 = _10518;
-                                                                uint _10580;
-                                                                spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10573 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10580);
-                                                                _10585 = ((2415923116u | ((_10580 - 1u) << 16u)) >> 12u) & 15u;
-                                                            }
+                                                            // The lane's own texture (single NonUniformResourceIndex handle reused across size & SampleLevel).
+                                                            Texture2D<float4> _tex_10518 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10518 >> 5u), TITLE_LIMIT), NULL_SLOT)));
+                                                            uint _10530_dummy_parameter;
+                                                            uint2 _10530 = spvTextureSize(_tex_10518, 0u, _10530_dummy_parameter);
+                                                            uint _10533 = _10530.x - 1u;
+                                                            uint _10522 = ((_10533 << 30u) >> 30u) | ((((_10533 >> 2u) & 16383u) | ((_10530.y - 1u) << 14u)) << 2u);
+                                                            uint _10567 = ((((_10533 >> 2u) & 16383u) | ((_10530.y - 1u) << 14u)) >> 14u) & 65535u;
+                                                            uint _10585 = 0u;
                                                             uint _10588 = _10585 & 31u;
                                                             float _10591 = _10517 + _10517;
                                                             float _10593 = float(int((_10567 + 1u) >> _10588));
@@ -1450,7 +1403,7 @@ void comp_main()
                                                             float _10619 = ((asuint(_10614) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10614);
                                                             uint _10622 = _10612 | asuint(_10619);
                                                             bool _10632 = _9226 && (_9227 && (_9229 && (_9696 && (_9697 && (3u == (7u & asuint(asfloat(_hb_9863.Load<uint>((min(((_9860 < _9859) ? _9846 : _9860), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                            bool _10654 = _9226 && (_9227 && (_9229 && (_9696 && (_9697 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10518 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_68, float2(_10511, _10513), asfloat(_10632 ? 1077936128u : asuint(((_10622 & 2147483647u) == 0u) ? asfloat(_10622) : min(_10611, _10619)))).w)))));
+                                                            bool _10654 = _9226 && (_9227 && (_9229 && (_9696 && (_9697 && (0.100000001490116119384765625f <= _tex_10518.SampleLevel(_68, float2(_10511, _10513), asfloat(_10632 ? 1077936128u : asuint(((_10622 & 2147483647u) == 0u) ? asfloat(_10622) : min(_10611, _10619)))).w)))));
                                                             _10657 = _10654 ? _8248 : ((_10632 ? _879 : 1u) + _8248);
                                                             _10658 = uint(_10654);
                                                             _10659 = _10612;
@@ -2313,7 +2266,7 @@ void comp_main()
                         uint _20243;
                         bool _20608;
                         bool _20633;
-                        if ((((516u >> _1042) & 1u) != 0u) || ((((516u >> _1064) & 1u) != 0u) || (((516u >> _1086) & 1u) != 0u)))
+                        if ((((_1012 & 2147483647u) == 2139095040u)) || ((((_1014 & 2147483647u) == 2139095040u)) || (((_1016 & 2147483647u) == 2139095040u))))
                         {
                             _20051 = 0u;
                             _20063 = 31u;
@@ -2337,21 +2290,6 @@ void comp_main()
                         }
                         else
                         {
-                            uint _1105 = (_827 >> 23u) & 255u;
-                            bool _1109 = _1105 == 255u;
-                            bool _1110 = (_827 & 8388607u) == 0u;
-                            uint _1115 = _1109 ? 9u : ((_1105 == 0u) ? (_1110 ? 6u : 7u) : 8u);
-                            uint _1122 = ((!_1110) && _1109) ? uint((_827 & 4194304u) != 0u) : (((_827 >> 31u) != 0u) ? (11u - _1115) : _1115);
-                            uint _1127 = (_831 >> 23u) & 255u;
-                            bool _1131 = _1127 == 255u;
-                            bool _1132 = (_831 & 8388607u) == 0u;
-                            uint _1137 = _1131 ? 9u : ((_1127 == 0u) ? (_1132 ? 6u : 7u) : 8u);
-                            uint _1144 = ((!_1132) && _1131) ? uint((_831 & 4194304u) != 0u) : (((_831 >> 31u) != 0u) ? (11u - _1137) : _1137);
-                            uint _1149 = (_835 >> 23u) & 255u;
-                            bool _1153 = _1149 == 255u;
-                            bool _1154 = (_835 & 8388607u) == 0u;
-                            uint _1159 = _1153 ? 9u : ((_1149 == 0u) ? (_1154 ? 6u : 7u) : 8u);
-                            uint _1166 = ((!_1154) && _1153) ? uint((_835 & 4194304u) != 0u) : (((_835 >> 31u) != 0u) ? (11u - _1159) : _1159);
                             uint _20050;
                             uint _20062;
                             uint _20074;
@@ -2371,7 +2309,7 @@ void comp_main()
                             uint _20242;
                             bool _20607;
                             bool _20632;
-                            if ((((3u >> _1122) & 1u) != 0u) || ((((3u >> _1144) & 1u) != 0u) || (((3u >> _1166) & 1u) != 0u)))
+                            if ((((_827 & 2147483647u) > 2139095040u)) || ((((_831 & 2147483647u) > 2139095040u)) || (((_835 & 2147483647u) > 2139095040u))))
                             {
                                 _20050 = 0u;
                                 _20062 = 31u;
@@ -2414,7 +2352,7 @@ void comp_main()
                                 uint _20241;
                                 bool _20606;
                                 bool _20631;
-                                if ((((516u >> _1122) & 1u) != 0u) || ((((516u >> _1144) & 1u) != 0u) || (((516u >> _1166) & 1u) != 0u)))
+                                if ((((_827 & 2147483647u) == 2139095040u)) || ((((_831 & 2147483647u) == 2139095040u)) || (((_835 & 2147483647u) == 2139095040u))))
                                 {
                                     _20049 = 0u;
                                     _20061 = 31u;
@@ -2871,7 +2809,7 @@ void comp_main()
                                                                 float _4678 = _4677 + _4668;
                                                                 float _4680 = _3818 * asfloat(_4633);
                                                                 float _4681 = _4680 + _4671;
-                                                                float _4683 = sqrt(_4675) * 0.0f;
+                                                                float _4683 = (isfinite(_4675) ? 0.0f : (sqrt(_4675) * 0.0f));
                                                                 float _4684 = _4683 + 0.0f;
                                                                 float _4685 = _4074.x * _4678;
                                                                 float _4686 = _4685 + _4077;
@@ -2880,31 +2818,14 @@ void comp_main()
                                                                 float _4690 = _4673 * _3791;
                                                                 float _4691 = _4690 + _4684;
                                                                 uint _4692 = asuint(asfloat(heap_ByteAddressBuffer(_4651).Load<uint>((min(((_4648 < _4647) ? _4634 : _4648), 2147483584u) >> 2u) * 4 + 0))) << 5u;
-                                                                uint _4696;
-                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                {
-                                                                    uint _4697 = _4692;
-                                                                    uint _4704_dummy_parameter;
-                                                                    uint2 _4704 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4697 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4704_dummy_parameter);
-                                                                    uint _4707 = _4704.x - 1u;
-                                                                    _4696 = ((_4707 << 30u) >> 30u) | ((((_4707 >> 2u) & 16383u) | ((_4704.y - 1u) << 14u)) << 2u);
-                                                                }
-                                                                uint _4741;
-                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                {
-                                                                    uint _4724 = _4692;
-                                                                    uint _4731_dummy_parameter;
-                                                                    uint2 _4731 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4724 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4731_dummy_parameter);
-                                                                    _4741 = (((((_4731.x - 1u) >> 2u) & 16383u) | ((_4731.y - 1u) << 14u)) >> 14u) & 65535u;
-                                                                }
-                                                                uint _4760;
-                                                                // The lane's own texture (on the console a waterfall loop over the wave's textures).
-                                                                {
-                                                                    uint _4747 = _4692;
-                                                                    uint _4754;
-                                                                    spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4747 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4754);
-                                                                    _4760 = ((2415923116u | ((_4754 - 1u) << 16u)) >> 12u) & 15u;
-                                                                }
+                                                                // The lane's own texture (single NonUniformResourceIndex handle reused across size & SampleLevel).
+                                                                Texture2D<float4> _tex_4692 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4692 >> 5u), TITLE_LIMIT), NULL_SLOT)));
+                                                                uint _4704_dummy_parameter;
+                                                                uint2 _4704 = spvTextureSize(_tex_4692, 0u, _4704_dummy_parameter);
+                                                                uint _4707 = _4704.x - 1u;
+                                                                uint _4696 = ((_4707 << 30u) >> 30u) | ((((_4707 >> 2u) & 16383u) | ((_4704.y - 1u) << 14u)) << 2u);
+                                                                uint _4741 = ((((_4707 >> 2u) & 16383u) | ((_4704.y - 1u) << 14u)) >> 14u) & 65535u;
+                                                                uint _4760 = 0u;
                                                                 uint _4763 = _4760 & 31u;
                                                                 float _4766 = float(int((_4741 + 1u) >> _4763));
                                                                 float _4768 = float(int((((_4696 << 16u) >> 16u) + 1u) >> _4763));
@@ -2916,7 +2837,7 @@ void comp_main()
                                                                 float _4789 = ((asuint(_4780) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4780);
                                                                 float _4794 = ((asuint(_4783) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4783);
                                                                 uint _4797 = asuint(_4794) | asuint(_4789);
-                                                                float4 _4810 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4692 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_68, float2(_4686, _4689), ((_4797 & 2147483647u) == 0u) ? asfloat(_4797) : min(_4794, _4789));
+                                                                float4 _4810 = _tex_4692.SampleLevel(_68, float2(_4686, _4689), ((_4797 & 2147483647u) == 0u) ? asfloat(_4797) : min(_4794, _4789));
                                                                 float _4812 = _4810.w;
                                                                 _20583 = _2809;
                                                                 _20584 = asuint(_4686);

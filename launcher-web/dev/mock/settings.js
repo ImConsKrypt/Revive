@@ -1,10 +1,20 @@
 // Mock data for the Settings page's commands (src/commands/settings.rs): the same shape as the
 // Rust view, a few rows per category.
-import { shellState } from './shell.js';
+import shell, { shellState } from './shell.js';
 
 const o = (v, label) => ({ v, label });
 const marks = (changed = false, unsaved = false, restart = true) => ({ changed, unsaved, restart });
 const r = (key, title, help, control, extra = {}) => ({ key, title, help, tip: help, marks: marks(), control, rec: null, ...extra });
+
+function speakerVolume(value = 'auto') {
+  const options = [o('auto', 'Auto'), o('0', 'Mute')];
+  for (let n = 10; n <= 100; n += 10) options.push(o(String(n), n + '%'));
+  const level = options.some((item) => item.v === value) ? value : 'auto';
+  return {
+    control: { type: 'select', value: level, options },
+    rec: value === 'auto' ? null : { label: 'Auto', value: 'auto' },
+  };
+}
 
 const cats = [
   { name: 'Display', icon: 'monitor', about: 'The window, the size the game draws at, and the frame-rate cap.', main: [
@@ -17,10 +27,10 @@ const cats = [
     r('g:sync_interval', 'Wait for the screen (V-Sync)', 'Waits for the screen\'s refresh. Only used with no frame-rate cap.', { type: 'seg', value: 'default', options: [o('default', 'Auto'), o('0', 'Off'), o('1', 'On')] }),
   ], more_changed: 0 },
   { name: 'Upscaling & frames', icon: 'spark', about: 'How the picture is drawn and scaled up, and frames made between real ones.', main: [
-    r('g:upscaler', 'Upscaler', 'Draws smaller, then scales up sharply: more FPS, slightly softer.', { type: 'seg', value: 'fsr', options: [o('default', 'Auto'), o('off', 'Off'), o('fsr', 'FSR'), o('dittosr', 'DittoSR')] }, { marks: marks(true, true) }),
+    r('g:upscaler', 'Upscaler', 'Draws smaller, then scales up sharply: more FPS, slightly softer.', { type: 'seg', value: 'fsr', options: [o('default', 'Auto'), o('off', 'Off'), o('fsr', 'FSR'), o('dittosr', 'DittoSR')] }, { marks: marks(true) }),
     r('g:upscaler_mode', 'Upscaling quality', 'Quality is sharper; Balanced and Performance give more FPS.', { type: 'select', value: 'native', options: [o('default', 'Auto (quality)'), o('native', 'Native'), o('quality', 'Quality'), o('balanced', 'Balanced'), o('performance', 'Performance')] }, { marks: marks(true), rec: { label: 'Quality', value: 'quality' } }),
     r('g:upscaler_sharpening', 'Sharpening', 'Crispness after upscaling. Too much looks grainy.', { type: 'slider', value: '0.2', options: [o('default', 'Auto'), o('0', '0'), o('0.2', '0.2'), o('0.4', '0.4'), o('0.6', '0.6')] }),
-    r('g:frame_generation', 'Frame generation', 'Adds frames between real ones: smoother, a little more input delay.', { type: 'seg', value: '2x', options: [o('default', 'Auto'), o('off', 'Off'), o('2x', '2x')] }, { marks: marks(true) }),
+    r('g:frame_generation', 'Frame generation', 'Adds frames between real ones: smoother, a little more input delay.', { type: 'seg', value: 'off', options: [o('default', 'Auto'), o('off', 'Off'), o('2x', '2x')] }, { marks: marks(true) }),
   ], more: [], more_changed: 0 },
   { name: 'World & detail', icon: 'layers', about: 'What the game draws: the console it targets and its textures.', main: [
     r('o:console', 'Console', 'Which console the game thinks it runs on. Auto picks by your card\'s memory.', { type: 'seg', value: 'series-x', options: [o('auto', 'Auto'), o('series-x', 'Series X'), o('series-s', 'Series S')] }, { marks: marks(true), rec: { label: 'Auto', value: 'auto' } }),
@@ -32,6 +42,7 @@ const cats = [
     r('o:perf_overlay', 'FPS overlay at start', 'Shows FPS and frame times from the start. F9 shows or hides it in the game.', { type: 'seg', value: 'game', options: [o('game', 'Game menu'), o('on', 'On'), o('off', 'Off')] }),
   ], more: [], more_changed: 0, hud: true },
   { name: 'Controls', icon: 'pad', about: 'Pads, button pictures and the DualSense\'s extras.', main: [
+    r('s:ds_speaker_volume', 'Controller speaker volume', 'Set the volume of calls and police radio on DualSense. Zero mutes the speaker. Auto uses the connection default. Vibration stays independent.', speakerVolume().control),
     r('o:ds_triggers', 'DualSense triggers', 'Trigger resistance and rumble on a DualSense, over USB and Bluetooth.', { type: 'seg', value: 'on', options: [o('game', 'Game menu'), o('on', 'On'), o('off', 'Off')] }),
   ], more: [], more_changed: 0 },
   { name: 'In-game menu', icon: 'menu', about: 'The menu over the game (F10): its look and language.', main: [
@@ -58,8 +69,31 @@ const hud = {
   ],
 };
 
+// The preview offers a native 1440p setup and shows the reduced-scale
+// warning when trying the 4K example. Hardware detection lives in Rust.
+function tune() {
+  const res = find('g:resolution').control.value;
+  const lower = res === '3840x2160';
+  const values = {
+    ...(res === 'default' ? { 'g:resolution': '2560x1440' } : {}),
+    'o:console': 'series-x', 'o:frame_rate': '60', 'g:upscaler': 'fsr',
+    'g:upscaler_mode': lower ? 'balanced' : 'native', 'g:frame_generation': 'off',
+  };
+  const rows = Object.entries(values).map(([key, to]) => ({ row: find(key), to })).filter(({ row, to }) => row.control.value !== to);
+  const label = (row, v) => row.control.options.find((x) => x.v === v)?.label ?? v;
+  const conflicts = rows.filter(({ row }) => row.marks.unsaved).map(({ row }) => row.title);
+  return {
+    gpu: 'AMD Radeon RX 9070 XT',
+    blocked: shellState.running ? 'Close the game first.' : conflicts.length ? `Save or revert your unsaved changes first: ${conflicts.join(', ')}.` : null,
+    changes: rows.map(({ row, to }) => ({ key: row.key, value: to, title: row.title, instant: row.key.startsWith('o:'), from: label(row, row.control.value), to: label(row, to) })),
+    reasons: [lower ? 'Balanced upscaling leaves the card more room at this screen size.' : 'Native AA keeps the full output resolution.', 'Frame generation stays off for a lower input delay.'],
+    lower_scale: lower, lower_output: false,
+  };
+}
+
 const view = () => ({
   dirty: shellState.unsaved > 0, running: shellState.running,
+  native_controls: true, provider_ready: find('g:upscaler').control.value === 'fsr', tune: tune(),
   profiles: { recommended: 'Quality', matching: null, base: 'Quality', differ: 2, items: [
     { name: 'Quality', desc: 'The best picture with a good frame rate: Ultra Quality upscaling, light sharpening, no frame generation.' },
     { name: 'Performance', desc: 'More frames per second: upscaling quality by your card and screen, console and memory on auto, 60 fps.' }] },
@@ -71,21 +105,70 @@ function find(key) {
   return null;
 }
 
+function syncSummary() {
+  const value = (key) => find(key).control.value;
+  const label = (key) => find(key).control.options.find(o => o.v === value(key))?.label;
+  const res = value('g:resolution');
+  shellState.summary = [
+    label('o:console'), res === 'default' ? '1440p' : res,
+    value('g:upscaler') === 'fsr' ? 'FSR ' + label('g:upscaler_mode') : label('g:upscaler'),
+    value('g:frame_generation') === '2x' ? 'frame generation 2x' : '',
+    value('o:frame_rate') !== '0' ? value('o:frame_rate') + ' fps cap' : '', label('o:window'),
+  ].filter(Boolean);
+}
+syncSummary();
+
 export default {
   settings_view: view,
+  save_settings: (args, m) => {
+    cats.forEach(c => [...c.main, ...c.more].forEach(x => { x.marks.unsaved = false; }));
+    return shell.save_settings(args, m);
+  },
   search_index: () => cats.flatMap((c, i) => [...c.main.map((x) => [x, false]), ...c.more.map((x) => [x, true])].map(([x, more]) => ({ key: x.key, cat: i, where: c.name, more, title: x.title, help: x.help, words: x.help }))),
   set_setting: ({ key, value }) => {
     const x = find(key);
     if (x) {
-      if (x.control.type === 'toggle') x.control.value = value === 'true';
+      if (key === 's:ds_speaker_volume') Object.assign(x, speakerVolume(value));
+      else if (x.control.type === 'toggle') x.control.value = value === 'true';
       else x.control.value = value;
       if (key === 'o:plain_background') shellState.plain_background = value === 'true';
-      if (key.startsWith('g:') || key.startsWith('s:')) { x.marks.unsaved = true; shellState.unsaved += 1; }
+      if ((key.startsWith('g:') || key.startsWith('s:')) && !x.marks.unsaved) { x.marks.unsaved = true; shellState.unsaved += 1; }
+      syncSummary();
     }
     return view();
   },
-  apply_profile: ({ name }, m) => { m.toast(`Recommended for this PC: 3 game settings changed (see Game settings); saved at the next Play. (${name})`); shellState.unsaved = 3; return view(); },
-  revert_settings: () => { shellState.unsaved = 0; return view(); },
+  apply_profile: ({ name }, m) => {
+    if (name === 'auto-tune') {
+      const p = tune();
+      if (p.blocked) throw new Error(p.blocked);
+      for (const { key, value, instant } of p.changes) {
+        const row = find(key);
+        row.control.value = value;
+        if (!instant) { row.marks.changed = true; row.marks.unsaved = false; }
+      }
+      syncSummary();
+      m.toast('Saved the settings for this PC.');
+      return view();
+    }
+    if (name === 'native-1440p' || name === 'native-2160p') {
+      if (shellState.running || !view().provider_ready) throw new Error('Native AA unavailable');
+      for (const [k, value] of [['resolution', name === 'native-1440p' ? '2560x1440' : '3840x2160'], ['upscaler_mode', 'native'], ['frame_generation', 'off']]) {
+        const row = find('g:' + k);
+        if (row.control.value === value) continue;
+        row.control.value = value;
+        if (!row.marks.unsaved) shellState.unsaved += 1;
+        row.marks.changed = true;
+        row.marks.unsaved = true;
+      }
+      syncSummary();
+      cats.forEach((c) => { c.changes = [...c.main, ...c.more].filter((x) => x.marks.changed).length; });
+      return view();
+    }
+    m.toast(`Recommended for this PC: 3 game settings changed (see Game settings); saved at the next Play. (${name})`);
+    shellState.unsaved = 3;
+    return view();
+  },
+  revert_settings: () => { shellState.unsaved = 0; cats.forEach((c) => [...c.main, ...c.more].forEach((x) => { x.marks.unsaved = false; })); return view(); },
   reset_all_settings: (_, m) => { m.toast('Every setting is back to its default. Press Save to write the game settings.'); return view(); },
   export_settings: (_, m) => { m.toast('Settings exported to C:\\Users\\u\\revive-settings.toml.'); return view(); },
   import_settings: () => view(),

@@ -235,6 +235,77 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("device_removed", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -2005270523)
 
+    def test_windows_failure_codes_in_signed_unsigned_and_hex_form(self):
+        codes = {
+            "device_removed": (0x887A0005, 0x887A0006, 0x887A0007, 0x887A0020),
+            "crash": (0xC0000409, 0xC0000005, 0x80000003, 0xC0000374),
+        }
+        for flag, values in codes.items():
+            self.check_failure_codes(flag, values)
+
+    def check_failure_codes(self, flag, values):
+        for hr in values:
+            for value in (hr, hr - (1 << 32), f"0x{hr:08X}"):
+                with self.subTest(value=value):
+                    expected = hr if isinstance(value, str) else value
+                    for line in (f"title exited with code {value}", f"exit code: Some({value})"):
+                        signals = analyze.parse_log_text(line + "\r\n")
+                        self.assertTrue(signals[flag])
+                        self.assertEqual(signals["title_exit_code"], expected)
+                    code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=value))
+                    self.assertEqual(code, 1)
+                    self.assertIn(flag, report["flags"])
+                    self.assertEqual(report["capture"]["title_exit_code"], expected)
+
+    def test_exit_code_limits(self):
+        for value in (True, False, 1.5, -2147483649, 4294967296, "9999999999", "0x100000000"):
+            with self.subTest(value=value):
+                summary = support.make_summary(title_exit_code=value)
+                log = f"INFO title exited with {value}\n"
+                _, report, _, _ = self.run_case(summary=summary, log_text=log)
+                self.assertIsNone(report["capture"]["title_exit_code"])
+        for value in (-2147483648, 0, 4294967295):
+            signals = analyze.parse_log_text(f"exit code: Some({value})\nexit code: Some(4294967296)")
+            self.assertEqual(signals["title_exit_code"], value)
+
+    def test_relay_removal_uses_the_driver_reason(self):
+        log = ("ReVIve: host GPU failure: host GPU device removed: the relay found its fences at [1, 2]; "
+               "10 flights and 365 things in all left in the line, not landed; no breadcrumbs (0x887A0004); "
+               "device removed: A GPU nem válaszol (0x887A0006); debug layer: device removed: (0x887A0007)\n")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        self.assertEqual(analyze.parse_log_text(log)["device_matched"], ["0x887a0006"])
+
+    def test_wrapped_driver_reason_uses_only_the_immediate_continuation(self):
+        start = "VIctory: host GPU failure: queue failed; device removed: Hiba történt,"
+        log = start + "\r\na művelet leállt. (0x887A0020); debug layer: (0x887A0007)\n"
+        self.assertEqual(analyze.parse_log_text(log)["device_matched"], ["0x887a0020"])
+        for tail in ("\nDEBUG unrelated", "\ndebug layer:", "; closed\nother", "\n\nother"):
+            with self.subTest(tail=tail):
+                signals = analyze.parse_log_text(start + tail + " (0x887A0006)")
+                self.assertEqual(signals["device_matched"], ["device removed"])
+
+    def test_host_removal_without_exit_or_specific_reason(self):
+        log = "ReVIve: host GPU failure: submission failed; device removed: unknown; no breadcrumbs (0x887A0004)\n"
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        self.assertIsNone(report["capture"]["title_exit_code"])
+
+    def test_unsupported_and_diagnostic_codes_are_not_device_loss(self):
+        log = (support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270524")
+               + "INFO device removed diagnostics enabled for 0x887A0006 and DXGI_ERROR_DEVICE_REMOVED\n"
+               + "ReVIve: host GPU failure: device removed: unsupported (0x887A0004)\n"
+               + "ReVIve: host GPU failure: host GPU device removed: unsupported (0x887A0004)\n"
+               + "ERROR vx_gpu::host: device removed: unsupported\n(0x887A0004)\n"
+               + "ERROR vx_gpu::host: debug layer: detail; device removed: (0x887A0007)\n"
+               + "ERROR vx_gpu::host: no breadcrumbs (0x887A0004); debug layer: (0x887A0007)\n"
+               + r"C:\archive\0x887A0005\-2005270523.log" + "\n")
+        code, report, _, _ = self.run_case(log_text=log, summary=support.make_summary(title_exit_code=0x887A0004))
+        self.assertEqual(code, 0)
+        self.assertNotIn("device_removed", report["flags"])
+
     def test_unhandled_exception_is_crash(self):
         log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR ReVIve: unhandled exception 0xe06d7363\n"
         code, report, _, _ = self.run_case(log_text=log)
@@ -338,6 +409,13 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("log_missing", report["flags"])
         self.assertIsNone(report["source"]["log_sha256"])
+
+    def test_quiet_launcher_log_requires_a_valid_exit_record(self):
+        parsed = analyze.parse_log_text("exit code: Some(0)\r\n")
+        self.assertTrue(parsed["recognized"])
+        self.assertEqual(parsed["title_exit_code"], 0)
+        for line in ("exit code: Some(4294967296)", "path/exit code: Some(0)", "exit code: Some(x)"):
+            self.assertFalse(analyze.parse_log_text(line)["recognized"], line)
 
     def test_unknown_log_format(self):
         code, report, _, _ = self.run_case(log_text="just some unrelated text\nnothing recognizable here\n")
@@ -507,6 +585,17 @@ class AnalyzeTests(unittest.TestCase):
             self.assertNotIn(leak, text)
         self.assertEqual(report["env"]["VICTORYX_DATA_DIR"], "<USER>")
         self.assertEqual(report["env"]["VICTORYX_GAME_DIR"], "<PATH>")
+
+    def test_runtime_identity_prefers_valid_revive_then_victory_path(self):
+        primary, legacy = self.dir / "new.exe", self.dir / "legacy.exe"
+        primary.write_bytes(b"new")
+        legacy.write_bytes(b"legacy")
+        for value, expected in ((str(primary), primary), ("  ", legacy), (42, legacy)):
+            with self.subTest(value=value):
+                summary = support.make_summary(ReVIve=value, victory=str(legacy))
+                _, report, _, _ = self.run_case(summary=summary)
+                self.assertEqual(report["identity"]["vx_name"], expected.name)
+                self.assertEqual(report["identity"]["vx_sha256"], hashlib.sha256(expected.read_bytes()).hexdigest())
 
     def test_identity_hashes(self):
         files = {}

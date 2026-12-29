@@ -507,10 +507,68 @@ pub(crate) fn twin_trim() -> bool {
     crate::perf_flags::env_bool_words(&ON, "VICTORYX_TWIN_TRIM", "depth twins: lazy plane twins, no copy back of a twin copy")
 }
 
+/// `VICTORYX_TWIN_SYNC` (on by default): a depth texture is not copied into
+/// its twin where the list last copied the twin into it and nothing could
+/// have written it since (`crate::host::TwinSync`). Read once.
+pub(crate) fn twin_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_words(&ON, "VICTORYX_TWIN_SYNC", "depth twins: no copy into a twin that still matches")
+}
+
+/// `VICTORYX_TWIN_PREDICATE` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// non-skipped copies of a depth texture into its twin record D3D12
+/// `SetPredication` over an upload-scratch `u64`, patched at `Host::submit`
+/// when an earlier list on the same queue already left the twin matching.
+pub(crate) fn twin_predicate() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TWIN_PREDICATE_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_TWIN_PREDICATE");
+        if on {
+            tracing::info!(
+                on,
+                "depth twins: submission-time SetPredication enabled for cross-list twin_in copies"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORYX_TWIN_OVERWRITE_SKIP` (opt-in `1`/`on`/`true`/`yes`; off by default):
+/// defers `depth -> twin` (`twin_in`) copies until first use and elides them
+/// when the depth subresource remained undefined since a non-zeroed
+/// `LAYOUT_UNDEFINED` / `DISCARD` barrier or is immediately overwritten by a
+/// provably write-only, full-coverage compute dispatch (`crate::twin_overwrite`).
+/// Read once.
+pub(crate) fn twin_overwrite_skip() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TWIN_OVERWRITE_SKIP_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on("VICTORYX_TWIN_OVERWRITE_SKIP");
+        if on {
+            tracing::info!(
+                on,
+                "depth twins: elide twin_in on full-overwrite compute dispatch or undefined discard"
+            );
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's value for [`twin_trim`] on its thread.
     pub(crate) static TWIN_TRIM_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's value for [`twin_predicate`] on its thread.
+    pub(crate) static TWIN_PREDICATE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's value for [`twin_overwrite_skip`] on its thread.
+    pub(crate) static TWIN_OVERWRITE_SKIP_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 impl Drop for Twin {
@@ -532,9 +590,9 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the depth twins' frame line (`crate::host`, every 5 s, release
-/// builds too), since its last line: [`TRIM_COPIES_IN`] .. [`TRIM_SKIPPED`].
-pub(crate) static TRIM_LINE: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// builds too), since its last line: [`TRIM_COPIES_IN`] .. [`TRIM_UNDEFINED_SKIPPED`].
+pub(crate) static TRIM_LINE: [std::sync::atomic::AtomicU64; 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 /// Twin copies recorded into twins (behind a barrier into unordered access).
 pub(crate) const TRIM_COPIES_IN: usize = 0;
 /// Twin copies recorded into depth textures.
@@ -551,6 +609,16 @@ pub(crate) const TRIM_PLANE_UNASKED: usize = 3;
 pub(crate) const TRIM_REPEATS: usize = 4;
 /// Of those, not recorded (`VICTORYX_TWIN_TRIM`).
 pub(crate) const TRIM_SKIPPED: usize = 5;
+/// Copies into a twin that still held what the depth texture does.
+pub(crate) const TRIM_SYNCED: usize = 6;
+/// Of those, not recorded (`VICTORYX_TWIN_SYNC`).
+pub(crate) const TRIM_SYNC_SKIPPED: usize = 7;
+/// Copies into a twin predicated away at submission across lists (`VICTORYX_TWIN_PREDICATE`).
+pub(crate) const TRIM_PRED_SKIPPED: usize = 8;
+/// Copies into a twin elided by a provably full-overwrite write-only compute dispatch (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+pub(crate) const TRIM_OVERWRITE_SKIPPED: usize = 9;
+/// Copies into a twin elided because the subresource remained undefined since a prior discard (`VICTORYX_TWIN_OVERWRITE_SKIP`).
+pub(crate) const TRIM_UNDEFINED_SKIPPED: usize = 10;
 
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
@@ -1308,6 +1376,8 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    /// Monotonic process-unique identifier (immune to heap-address ABA reuse).
+    id: usize,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -1609,6 +1679,21 @@ pub(crate) enum Left {
     NotCastable,
 }
 
+/// Shared by the read-only identity check and the actual cast. A missing
+/// pair and a refused shape have different diagnostics in `cast_at`.
+fn cast_shape(written: &ResourceDesc, desc: &[u32; 14], format: u32) -> Option<Result<(), Left>> {
+    if !crate::formatviews::pair(written.format, format) {
+        return None;
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if fills(&read) && one_texture(&read) && same_shape(written, &read) {
+        Some(Ok(()))
+    } else {
+        Some(Err(Left::Shape))
+    }
+}
+
 /// For a shader view placed at `address` with the resource description
 /// `desc` (words), in `format` (the view's): the title texture the host
 /// writes there, if the pair table casts its format to `format`
@@ -1622,18 +1707,12 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
-    // SAFETY: 56 bytes in the description's layout.
-    let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.read();
         let written = *targets.get(&address)? as This;
-        let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
-            return None;
-        }
-        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
-            return Some(Err(Left::Shape));
+        if let Err(why) = cast_shape(&resource(written).desc, desc, format)? {
+            return Some(Err(why));
         }
         written
     };
@@ -1719,6 +1798,110 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
+fn place_title_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_PLACE_TITLE_TEXTURES");
+        if on {
+            tracing::info!(
+                "placed textures: eligible read-only title textures placed in D3D12MA heaps (VICTORYX_PLACE_TITLE_TEXTURES=0 disables)"
+            );
+        } else {
+            tracing::info!("placed textures: read-only title texture placement disabled (VICTORYX_PLACE_TITLE_TEXTURES=0)");
+        }
+        on
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eligible_title_placement(
+    flags: u32,
+    samples: u32,
+    quality: u32,
+    layout: u32,
+    has_clear: bool,
+    has_casts: bool,
+    alias_range: bool,
+    evented: bool,
+) -> bool {
+    flags == 0
+        && samples == 1
+        && quality == 0
+        && !has_clear
+        && !has_casts
+        && !alias_range
+        && evented
+        && matches!(layout, 0 | 1 | 6 | 7 | 8)
+}
+
+fn placed_title_copy(
+    this: This,
+    r: &Resource,
+    layout: u32,
+    at: usize,
+) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_BARRIER_LAYOUT, D3D12_RESOURCE_DESC};
+
+    if !fills(&r.desc)
+        || r.host.placed.load(Relaxed)
+        || r.host.locked.load(Relaxed)
+        || matches!(r.backing, Backing::Handle(_))
+    {
+        return None;
+    }
+
+    let d = host_desc(&r.desc);
+
+    if !eligible_title_placement(
+        d.flags,
+        d.sample_count,
+        d.sample_quality,
+        layout,
+        r.host.clear.is_some(),
+        !r.host.casts.is_empty(),
+        at != 0 && crate::regions::pool_range_of(at).is_some(),
+        r.host.evented.load(Relaxed),
+    ) {
+        return None;
+    }
+
+    if !place_title_textures() {
+        return None;
+    }
+
+    let device = crate::host::host()?;
+
+    // SAFETY: same checked host-compatible descriptor layout used
+    // by host_texture.
+    let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+
+    let started = std::time::Instant::now();
+
+    let placed = crate::texheap::title_texture(device, &plain, D3D12_BARRIER_LAYOUT(layout as i32));
+
+    creation_cost::placed(started);
+
+    let (texture, bytes) = placed?;
+
+    let mut copy = HostTexture::new(texture, layout);
+    copy.filled = true;
+
+    let copy = std::sync::Arc::new(copy);
+
+    if !crate::texevents::initialize_placed_object(this, &copy) {
+        // No successful upload has been queued. Dropping this
+        // unpublished candidate returns its piece through COM.
+        return None;
+    }
+
+    crate::hostmem::placed_title_texture(&copy.texture, bytes);
+
+    crate::host::note_texture("texture", &copy.texture);
+
+    Some(copy)
+}
+
 /// Borrowed host side of title texture `this`: lock-free fast path once made,
 /// serialized creation on first use when `make` is true. `None` for buffers
 /// and for textures the host refuses.
@@ -1756,6 +1939,24 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
+    if let Some(host) = placed_title_copy(this, r, layout, at) {
+        crate::host::name(&host.texture, || {
+            format!(
+                "title texture {this:p} {}x{} f{} flags {:#x}{}",
+                r.desc.width,
+                r.desc.height,
+                r.desc.format,
+                r.desc.flags,
+                crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
+            )
+        });
+        COPIES_MADE.fetch_add(1, Relaxed);
+        // This call is serialized by r.host.making. The candidate has
+        // already queued its complete upload or zero initialization.
+        let _ = r.host.made.set((host, None));
+        crate::descriptor::texture_made(this as usize);
+        return r.host.made.get();
+    }
     let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
         r.host.refused.store(true, Relaxed);
         return None;
@@ -2072,7 +2273,8 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static NEXT_HOST_TEXTURE_ID: AtomicUsize = AtomicUsize::new(1);
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
@@ -2080,6 +2282,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            id: NEXT_HOST_TEXTURE_ID.fetch_add(1, Relaxed),
             layouts: parking_lot::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
@@ -2217,6 +2420,12 @@ impl HostTexture {
         }
     }
 
+    /// Monotonic process-unique ID of this host texture.
+    #[inline]
+    pub(crate) fn id(&self) -> usize {
+        self.id
+    }
+
     /// The host texture's resource flags ([`HostTexture::flags`]).
     pub(crate) fn flags(&self) -> u32 {
         self.flags
@@ -2264,6 +2473,10 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        const DEPTH_STENCIL: u32 = 0x2;
+        if self.flags & DEPTH_STENCIL != 0 {
+            crate::host::depth_texture_dropped(self.id);
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -3125,6 +3338,35 @@ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
         .then_some(ObjectAt::Created)
 }
 
+/// The resource a repeated placed SRV write would bind. None means there
+/// is no title object. Zero means the ordinary write must resolve it (no
+/// copy yet, or a refused creation). Only compare the returned identity
+/// with the slot's retained resource. No pointer escapes for dereferencing,
+/// no copy is created and each object is inspected under its table lock.
+pub(crate) fn placed_object_identity(address: u64, desc: &[u32; 14], format: u32) -> Option<usize> {
+    use windows::core::Interface;
+    let targets = TARGETS_AT.read();
+    if let Some(&target) = targets.get(&address) {
+        let written = resource(target as This);
+        if matches!(cast_shape(&written.desc, desc, format), Some(Ok(()))) {
+            let Some((copy, _)) = written.host.made.get() else { return Some(0) };
+            if copy.casts().contains(&format) {
+                return Some(copy.texture.as_raw() as usize);
+            }
+        }
+        drop(targets);
+    } else {
+        drop(targets);
+        if !ADDRESSED.read().contains_key(&address) {
+            return None;
+        }
+    }
+    // A non-cast view uses the same canonical proxy as `texture_at`.
+    let placed = PLACED_TEXTURES.lock();
+    let made = placed.get(&(address, placed_desc_key(desc))).and_then(|&p| resource(p as This).host.made.get());
+    Some(made.map_or(0, |(copy, _)| copy.texture.as_raw() as usize))
+}
+
 /// Whether `texture` is the host copy of the title texture the host writes
 /// at `address`. Makes none, and waits for none being made, which is then
 /// taken for `texture`. Ported from `larpcity/larp#6271` (GPL-3.0-or-later).
@@ -3772,6 +4014,22 @@ mod texture_at_cache_tests {
     use super::*;
 
     #[test]
+    fn repeated_cast_views_require_the_same_pair_and_shape_as_creation() {
+        let written = ResourceDesc {
+            dimension: 3, alignment: 0, width: 64, height: 32, depth_or_array_size: 1,
+            mip_levels: 1, format: 42, sample_count: 1, sample_quality: 0, layout: 1, flags: 4,
+        };
+        let mut read = [3, 0, 0, 0, 64, 0, 32, 0x10001, 67, 1, 0, 1, 0, 0];
+        assert_eq!(cast_shape(&written, &read, 67), Some(Ok(())));
+        assert_eq!(cast_shape(&written, &read, 28), None);
+        read[4] = 128;
+        assert_eq!(cast_shape(&written, &read, 67), Some(Err(Left::Shape)));
+        read[4] = 64;
+        read[12] = 4;
+        assert_eq!(cast_shape(&written, &read, 67), Some(Err(Left::Shape)));
+    }
+
+    #[test]
     fn texture_at_cache_defaults_off_and_honors_enable_values() {
         assert!(!parse_texture_at_cache(None));
         assert!(!parse_texture_at_cache(Some("")));
@@ -3860,5 +4118,48 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+}
+
+#[cfg(test)]
+mod readonly_placement_tests {
+    use super::eligible_title_placement;
+
+    #[test]
+    fn read_only_title_placement_preserves_special_resource_paths() {
+        let eligible = |flags, samples, quality, layout, clear, casts, alias, evented| {
+            eligible_title_placement(flags, samples, quality, layout, clear, casts, alias, evented)
+        };
+
+        for layout in [0, 1, 6, 7, 8] {
+            assert!(eligible(0, 1, 0, layout, false, false, false, true));
+        }
+
+        for flags in [1, 2, 4, 6, 7, 8, 15] {
+            assert!(!eligible(flags, 1, 0, 0, false, false, false, true));
+        }
+
+        assert!(!eligible(0, 4, 0, 0, false, false, false, true));
+        assert!(!eligible(0, 1, 1, 0, false, false, false, true));
+        assert!(!eligible(0, 1, 0, 0, true, false, false, true));
+        assert!(!eligible(0, 1, 0, 0, false, true, false, true));
+        assert!(!eligible(0, 1, 0, 0, false, false, true, true));
+        assert!(!eligible(0, 1, 0, 0, false, false, false, false));
+
+        for layout in [2, 3, 4, 5, 24, 29, u32::MAX] {
+            assert!(!eligible(0, 1, 0, layout, false, false, false, true));
+        }
+    }
+
+    #[test]
+    fn enhanced_copy_dest_is_not_a_legacy_state() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        assert_eq!(D3D12_BARRIER_LAYOUT_COPY_DEST.0, 8);
+        assert_eq!(D3D12_RESOURCE_STATE_COPY_DEST.0, 0x400);
+
+        assert_ne!(D3D12_BARRIER_LAYOUT_COPY_DEST.0, D3D12_RESOURCE_STATE_COPY_DEST.0);
+
+        assert_eq!(crate::barriers::made_in(crate::barriers::LAYOUT_COPY_DEST, false), 8);
     }
 }

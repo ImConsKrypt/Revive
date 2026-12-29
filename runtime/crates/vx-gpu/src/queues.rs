@@ -74,24 +74,92 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// Whether host queue [`COMPUTE`] uses a true hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE`
-/// queue (opt-in via `VICTORYX_ASYNC_COMPUTE_QUEUE=1`; defaults off to `DIRECT`
-/// to avoid cross-queue layout-sanitization and alias-pool hazards).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueueMode {
+    Single,
+    SeparateDirect,
+    SeparateCompute,
+}
+
+struct QueuePolicy {
+    mode: QueueMode,
+    source: &'static str,
+}
+
+static POLICY: std::sync::OnceLock<QueuePolicy> = std::sync::OnceLock::new();
+
+fn single_queue_override(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
 fn parse_async_compute_queue(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+// Windows frame-pacing trial for specific RTX 3060 Ti and Arc Alchemist
+// boards. Keep other adapters on their existing queue defaults.
+fn auto_single_queue(native: bool, adapter: Option<(u32, u32)>) -> bool {
+    native && matches!(adapter, Some((0x10de, 0x2486 | 0x2489) | (0x8086, 0x56a0 | 0x56a1)))
+}
+
+fn select_queue_policy(
+    single: Option<&str>,
+    legacy: Option<&str>,
+    async_compute: Option<&str>,
+    native: bool,
+    adapter: Option<(u32, u32)>,
+) -> QueuePolicy {
+    let async_compute = parse_async_compute_queue(async_compute);
+    let separate = if async_compute { QueueMode::SeparateCompute } else { QueueMode::SeparateDirect };
+    let (mode, source) = if let Some(single) = single_queue_override(single) {
+        (if single { QueueMode::Single } else { separate }, "VICTORYX_SINGLE_QUEUE")
+    } else if let Some(single) = single_queue_override(legacy) {
+        (if single { QueueMode::Single } else { separate }, "VICTORYX_ONE_QUEUE")
+    } else if async_compute {
+        (separate, "VICTORYX_ASYNC_COMPUTE_QUEUE")
+    } else if auto_single_queue(native, adapter) {
+        (QueueMode::Single, "adapter auto-policy")
+    } else {
+        (separate, "default")
+    };
+    QueuePolicy { mode, source }
+}
+
+fn read_policy(native: bool, adapter: Option<(u32, u32)>) -> QueuePolicy {
+    select_queue_policy(
+        std::env::var("VICTORYX_SINGLE_QUEUE").ok().as_deref(),
+        std::env::var("VICTORYX_ONE_QUEUE").ok().as_deref(),
+        std::env::var("VICTORYX_ASYNC_COMPUTE_QUEUE").ok().as_deref(),
+        native,
+        adapter,
+    )
+}
+
+// Freeze routing before any queue or list chooses its D3D12 type. An early
+// caller without an adapter can use the environment and the previous default.
+pub(crate) fn configure(native: bool, adapter: Option<(u32, u32)>) {
+    let policy = POLICY.get_or_init(|| read_policy(native, adapter));
+    tracing::info!(
+        vendor_id = format_args!("{:#06x}", adapter.map_or(0, |(vendor, _)| vendor)),
+        device_id = format_args!("{:#06x}", adapter.map_or(0, |(_, device)| device)),
+        native,
+        mode = ?policy.mode,
+        source = policy.source,
+        "host device: title compute queue policy"
+    );
+}
+
+fn mode() -> QueueMode {
+    POLICY.get_or_init(|| read_policy(false, None)).mode
+}
+
+/// Whether host queue [`COMPUTE`] uses the hardware compute queue type.
 pub(crate) fn async_compute_queue() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !one() && parse_async_compute_queue(std::env::var("VICTORYX_ASYNC_COMPUTE_QUEUE").ok().as_deref());
-        tracing::info!(
-            async_compute_queue = on,
-            "host compute queue: {} (VICTORYX_ASYNC_COMPUTE_QUEUE=1 to opt into COMPUTE)",
-            if on { "D3D12_COMMAND_LIST_TYPE_COMPUTE" } else { "D3D12_COMMAND_LIST_TYPE_DIRECT" }
-        );
-        on
-    })
+    mode() == QueueMode::SeparateCompute
 }
 
 /// The D3D12 command queue type of host queue [`COMPUTE`].
@@ -106,25 +174,7 @@ pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
-}
-
-/// `VICTORYX_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
-fn one() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("VICTORYX_ONE_QUEUE").ok().as_deref());
-        if on {
-            tracing::info!("host queues: one (VICTORYX_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
-        }
-        on
-    })
+    if kind == 2 && mode() != QueueMode::Single { COMPUTE } else { GRAPHICS }
 }
 
 /// The other host queue.
@@ -479,15 +529,26 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_async_compute_queue, parse_one_queue};
+    use super::{QueueMode, parse_async_compute_queue, select_queue_policy, single_queue_override};
+
+    #[test]
+    fn explicit_queue_policy_wins_over_adapter_default() {
+        let adapter = Some((0x10de, 0x2486));
+        let policy = select_queue_policy(None, None, None, true, adapter);
+        assert_eq!(policy.mode, QueueMode::Single);
+        let policy = select_queue_policy(Some("0"), Some("1"), Some("1"), true, adapter);
+        assert_eq!(policy.mode, QueueMode::SeparateCompute);
+        let policy = select_queue_policy(Some("1"), Some("0"), Some("1"), true, adapter);
+        assert_eq!(policy.mode, QueueMode::Single);
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
+        assert_eq!(single_queue_override(Some("1")), Some(true));
+        assert_eq!(single_queue_override(Some(" 1 \r\n")), Some(true));
+        assert_eq!(single_queue_override(None), None);
+        assert_eq!(single_queue_override(Some("0 ")), Some(false));
+        assert_eq!(single_queue_override(Some("true")), None);
     }
 
     #[test]

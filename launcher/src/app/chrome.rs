@@ -22,7 +22,7 @@ impl LauncherApp {
             && self
                 .runs()
                 .first()
-                .is_some_and(|r| matches!(r.end, crate::runs::End::Crash(_)))
+                .is_some_and(|r| r.end.crashed())
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut egui::Ui) {

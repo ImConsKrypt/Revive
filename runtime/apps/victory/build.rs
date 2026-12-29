@@ -139,22 +139,20 @@ fn dxc() -> PathBuf {
 /// The dxc release packages are compiled with (`scripts/fetch-third-party.ps1`).
 const RELEASE_DXC: &str = "1.8.2502";
 
-/// A build warning when the compiler about to remake replacements is not the release's
-/// dxc: another dxc once gave containers the card hung on, and what it writes into
-/// `target/shader-replace` is what a build run from the tree loads. A warning, not a
-/// failure: development builds and CI's checks use the Windows Kit's dxc on purpose
-/// (docs/BUILDING.md). For the release's containers, name its dxc in `DXC` and delete
-/// the folder, since files already there are only remade when their sources change.
-fn warn_unless_release_dxc(dxc: &Path) {
-    let version = Command::new(dxc).arg("--version").output().ok().and_then(|run| {
-        let text = String::from_utf8_lossy(&run.stdout).into_owned();
-        Some(text.lines().next()?.trim().to_owned()).filter(|line| !line.is_empty())
-    });
+/// Track the actual compiler and validator. Switching DXC used to leave
+/// fresh-looking containers produced by the previous toolchain in place.
+fn compiler_version(dxc: &Path) -> Option<String> {
+    let run = Command::new(dxc).arg("--version").output().ok()?;
+    let version = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+    (run.status.success() && !version.is_empty()).then_some(version)
+}
+
+fn warn_unless_release_dxc(dxc: &Path, version: Option<&str>) {
     match version {
         Some(line) if line.contains(RELEASE_DXC) => {}
         Some(line) => println!(
             "cargo:warning=replacement shaders compiled by {} ({line}), not the release's dxc \
-             {RELEASE_DXC}; for release containers set DXC to it and delete target/shader-replace",
+             {RELEASE_DXC}; for release containers set DXC to the pinned compiler",
             dxc.display()
         ),
         None => println!(
@@ -254,6 +252,22 @@ fn replacements() {
     let counts_stamp = out.join("rt-counts.txt");
     let counts_word = if rt_counts { "diagnostics" } else { "release" };
     let counts_changed = std::fs::read_to_string(&counts_stamp).ok().as_deref().map(str::trim) != Some(counts_word);
+    let compiler = dxc();
+    let mut toolchain = String::new();
+    if let Some(dir) = compiler.parent() {
+        for component in [&compiler, &dir.join("dxcompiler.dll"), &dir.join("dxil.dll")] {
+            if let Some(time) = modified(component) {
+                println!("cargo:rerun-if-changed={}", component.display());
+                toolchain.push_str(&format!("\n{} {time:?}", component.display()));
+            }
+        }
+    }
+    let version = compiler_version(&compiler);
+    // Outside the directory copied to packages. Never ship local paths.
+    let stamp = repo.join("target/shader-replace-dxc.txt");
+    let recipe = shader_sources::recipe_id(include_str!("build.rs"));
+    let identity = version.as_ref().map(|v| format!("{}\n{v}{toolchain}\n{recipe}", compiler.display())).unwrap_or_default();
+    let compiler_changed = !shader_sources::same_compiler(&stamp, &identity);
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -295,7 +309,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if !(counts && counts_changed)
+            if !compiler_changed && !(counts && counts_changed)
                 && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
             {
                 continue;
@@ -304,8 +318,14 @@ fn replacements() {
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
-        warn_unless_release_dxc(&compiler);
+        warn_unless_release_dxc(&compiler, version.as_deref());
+        // A failed switch must not leave the previous identity on mixed output.
+        if compiler_changed && stamp.exists() {
+            std::fs::remove_file(&stamp).expect("invalidate the replacement compiler stamp");
+        }
+        if counts_changed && counts_stamp.exists() {
+            std::fs::remove_file(&counts_stamp).expect("invalidate the replacement diagnostics stamp");
+        }
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
@@ -332,6 +352,9 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if compiler_changed && !identity.is_empty() {
+        std::fs::write(&stamp, identity).expect("record the replacement compiler");
+    }
     if counts_changed {
         std::fs::write(&counts_stamp, counts_word).unwrap_or_else(|e| panic!("{}: {e}", counts_stamp.display()));
     }

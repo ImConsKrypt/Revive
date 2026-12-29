@@ -6,13 +6,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::gamedata::{CacheStats, CopyItem, CopyJob};
 use crate::hw::{self, HardwareInfo};
 use crate::process::{Event, Running, Wake};
 use crate::session::{self, Derived, HashCache};
-use crate::settings::{self, BudgetChoice, ConsoleChoice, UserSettings};
+use crate::settings::{self, ConsoleChoice, UserSettings};
+#[cfg(all(test, windows))]
+use crate::settings::BudgetChoice;
 use crate::state::State;
 
 /// A message for the page's toasts: its text and kind (`ok`, `info`, `warn`, `attn`, `err`).
@@ -79,6 +81,102 @@ fn sync_extra_text(user: &mut UserSettings) {
     }
 }
 
+/// Shared by the GUI, desktop shortcuts and headless launches. An unreadable
+/// settings path must never be treated as an empty installation.
+pub fn first_tune(hw: &HardwareInfo, user: &UserSettings, state: &State, d: &Derived) -> Option<crate::recommend::AutoTune> {
+    let data = &d.facts.paths.data_dir;
+    if state.launches != 0 || user.detected_at.is_some() || user.skip_first_tune
+        || !user.extra_env.is_empty() || user.log_level.is_some() || hw.gpu().is_none()
+        || crate::bundle::Choices::of(user) != crate::bundle::Choices::of(&UserSettings::default())
+        || crate::gamesettings::settings_path(data).try_exists().unwrap_or(true)
+        || crate::gamesettings::menu_path(data).try_exists().unwrap_or(true)
+        || std::fs::read_dir(crate::state::logs_dir()).is_ok_and(|files| files.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("run-") && name.ends_with(".log")
+        }))
+    {
+        return None;
+    }
+    Some(crate::recommend::auto_tune(hw, &d.facts))
+}
+
+/// Write only the proposed graphics options. Unrelated unsaved settings on
+/// the page are not part of this operation.
+pub fn save_tune(user: &mut UserSettings, data: &Path, console: ConsoleChoice, fps: u32,
+    options: &[(&str, &str)]) -> Result<crate::gamepage::GamePage, String> {
+    let mut next = crate::gamepage::GamePage::default();
+    next.refresh(data);
+    for &(k, v) in options {
+        next.propose(data, k, v);
+    }
+    next.save(data)?;
+    user.console = console;
+    user.frame_rate = fps;
+    user.detected_at = Some(crate::state::now());
+    Ok(next)
+}
+
+/// Isolated default `VICTORYX_CACHE_DIR` for ReVIve (`%LOCALAPPDATA%\VictoryX\game\revive-cache`).
+/// Keeps `VICTORYX_DATA_DIR` (`%LOCALAPPDATA%\VictoryX\game\data`) shared for saves while never
+/// sharing `%LOCALAPPDATA%\VictoryX\game\cache` with LarpMoreBetter, Xiaohu, or older Victory builds.
+/// If `%LOCALAPPDATA%\ReVIve\cache` already holds a populated ReVIve cache before `revive-cache`
+/// has ever been created, that existing ReVIve-only cache continues to work seamlessly (and clearing
+/// `revive-cache` later never switches folders).
+pub fn default_cache_dir_in(local_appdata: &Path) -> PathBuf {
+    let revive_cache = local_appdata.join("VictoryX").join("game").join("revive-cache");
+    if !revive_cache.exists() {
+        let standalone = local_appdata.join("ReVIve").join("cache");
+        if crate::gamedata::cache_filled(&standalone) {
+            return standalone;
+        }
+    }
+    revive_cache
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    default_cache_dir_in(&settings::local_appdata())
+}
+
+pub fn effective_user_with_isolated_cache(user: &UserSettings, local_appdata: &Path) -> UserSettings {
+    let mut effective = user.clone();
+    if effective.game_cache_dir.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
+        effective.game_cache_dir = Some(default_cache_dir_in(local_appdata));
+    }
+    effective
+}
+
+/// Derives `Facts` and `LaunchPlan` with ReVIve's isolated default cache directory when
+/// `user.game_cache_dir` is unset, without mutating `user` (so `launcher.toml` stays on `auto`).
+pub fn derive(hw: &HardwareInfo, user: &UserSettings, state: &mut State, hashes: &mut HashCache) -> Derived {
+    let effective = effective_user_with_isolated_cache(user, &settings::local_appdata());
+    session::derive(hw, &effective, state, hashes)
+}
+
+/// Inputs to a prepared launch. Only the small settings files are hashed.
+/// The runtime may write compiled blobs, but the two catalogue inputs stay fixed.
+#[derive(PartialEq)]
+#[cfg_attr(test, derive(Default))]
+pub struct PlayContext {
+    user: String,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    workdir: Option<PathBuf>,
+    runtime_hash: Option<String>,
+    inputs: Vec<(PathBuf, u64, SystemTime)>,
+    settings: Vec<(PathBuf, Option<String>)>,
+}
+
+fn settings_stamp(path: PathBuf) -> Result<(PathBuf, Option<String>), String> {
+    let unreadable = || format!("Could not verify {}.", path.display());
+    let hash = if path.try_exists().map_err(|_| unreadable())? {
+        Some(crate::state::file_hash(&path).ok_or_else(unreadable)?)
+    } else {
+        None
+    };
+    Ok((path, hash))
+}
+
 pub struct Core {
     pub hw: HardwareInfo,
     pub user: UserSettings,
@@ -88,6 +186,11 @@ pub struct Core {
     hashes: HashCache,
     pub d: Derived,
     pub wake: Wake,
+    pub preparation: crate::preparation::Preparation,
+    pub preparation_stats_pending: bool,
+    // Output wakes are frequent in play. Avoid opening the INI and both
+    // catalogue files for every line of the game log.
+    catalogue_in_play: std::cell::Cell<Option<(Instant, bool)>>,
     pub game: Option<Running>,
     pub game_log: Vec<String>,
     pub game_log_file: Option<PathBuf>,
@@ -119,7 +222,7 @@ impl Core {
         sync_extra_text(&mut user);
         let mut state = State::load();
         let mut hashes = HashCache::default();
-        let d = session::derive(&hw, &user, &mut state, &mut hashes);
+        let d = derive(&hw, &user, &mut state, &mut hashes);
         let updater = crate::update::Updater::default();
         let shot = crate::window::shot_mode();
         // The newest release on GitHub, asked once at the start (not for a screenshot).
@@ -143,6 +246,9 @@ impl Core {
             hashes,
             d,
             wake,
+            preparation: Default::default(),
+            preparation_stats_pending: false,
+            catalogue_in_play: Default::default(),
             game: None,
             game_log: Vec::new(),
             game_log_file: None,
@@ -174,17 +280,47 @@ impl Core {
     }
 
     pub fn rederive(&mut self) {
-        self.d = session::derive(&self.hw, &self.user, &mut self.state, &mut self.hashes);
+        let next = derive(&self.hw, &self.user, &mut self.state, &mut self.hashes);
+        if self.d.plan.program != next.plan.program || self.d.plan.env != next.plan.env
+            || self.d.plan.args != next.plan.args || self.d.plan.workdir != next.plan.workdir
+        {
+            self.invalidate_preparation();
+        }
+        self.d = next;
+    }
+
+    pub fn refresh_preparation_stats(&mut self) {
+        if self.preparation_stats_pending && !self.preparing() {
+            self.preparation_stats_pending = false;
+            if let Ok(mut stats) = self.cache_stats.lock() {
+                *stats = None;
+            }
+        }
+    }
+
+    pub fn invalidate_preparation(&mut self) {
+        self.catalogue_in_play.set(None);
+        self.preparation.disarm_play();
+        if !self.preparing() {
+            self.preparation = Default::default();
+        }
+        if let Ok(mut stats) = self.cache_stats.lock() {
+            *stats = None;
+        }
     }
 
     /// As the egui window does after every frame: a changed `launcher.toml` is saved and the
     /// plan made again.
     pub fn persist(&mut self) {
         let now = toml::to_string(&self.user).unwrap_or_default();
+        if self.game_page.dirty() || now != self.saved {
+            self.preparation.disarm_play();
+        }
         if now != self.saved {
-            self.saved = now;
             if let Err(e) = self.user.save() {
                 self.say(format!("Saving settings failed: {e}"), "err");
+            } else {
+                self.saved = now;
             }
             self.rederive();
         }
@@ -194,12 +330,95 @@ impl Core {
         self.d.facts.paths.data_dir.clone()
     }
 
+    fn plan_path(&self, value: &str) -> Option<PathBuf> {
+        let path = value.trim().trim_matches('"').trim();
+        (!path.is_empty()).then(|| self.d.plan.workdir.as_deref().unwrap_or_else(|| Path::new("")).join(path))
+    }
+
+    fn env_path(&self, key: &str) -> Option<PathBuf> {
+        self.d.plan.env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| self.plan_path(v))
+    }
+
+    fn runtime_data_dir(&self) -> PathBuf {
+        self.env_path("VICTORYX_DATA_DIR").unwrap_or_else(|| self.data_dir())
+    }
+
+    pub fn pipeline_folder(&self) -> PathBuf {
+        if let Some(folder) = self.env_path("VICTORYX_PIPELINE_CACHE_DIR") {
+            return folder;
+        }
+        let data = self.runtime_data_dir();
+        let ini = crate::gamesettings::Ini::load(&crate::gamesettings::settings_path(&data));
+        if let Some(value) = ini.get("pipeline_cache_dir")
+            && !value.trim().trim_matches('"').trim().eq_ignore_ascii_case("default")
+            && let Some(dir) = self.plan_path(value)
+        {
+            return dir;
+        }
+        self.env_path("VICTORYX_CACHE_DIR").unwrap_or_else(|| self.d.facts.paths.cache_dir.clone()).join("pipelines")
+    }
+
+    pub fn play_context(&self) -> Result<PlayContext, String> {
+        let user = toml::to_string(&self.user).map_err(|e| e.to_string())?;
+        if self.game_page.dirty() || user != self.saved {
+            return Err("Save your settings before preparing to play.".into());
+        }
+        let plan = &self.d.plan;
+        let data = self.runtime_data_dir();
+        let folder = self.pipeline_folder();
+        let game = self.d.facts.paths.game_exe.as_ref().ok_or("The game was not found.")?;
+        let settings = [
+            settings::settings_path(),
+            crate::gamesettings::settings_path(&data),
+            crate::gamesettings::menu_path(&data),
+            game.with_file_name("MicrosoftGame.config"),
+        ].into_iter().map(settings_stamp).collect::<Result<_, _>>()?;
+        let mut inputs = Vec::new();
+        for path in [
+            game.clone(),
+            plan.program.clone().ok_or("The runtime was not found.")?,
+            folder.join("created-pipelines.bin"),
+            folder.join("created-shaders.bin"),
+        ] {
+            let meta = std::fs::metadata(&path).map_err(|e| format!("Could not verify {}: {e}", path.display()))?;
+            inputs.push((path, meta.len(), meta.modified().map_err(|e| e.to_string())?));
+        }
+        Ok(PlayContext {
+            user,
+            args: plan.args.clone(),
+            env: plan.env.clone(),
+            workdir: plan.workdir.clone(),
+            runtime_hash: self.d.runtime_hash.clone(),
+            inputs,
+            settings,
+        })
+    }
+
     pub fn cache_filled(&self) -> bool {
-        crate::gamedata::cache_filled(&self.d.facts.paths.cache_dir)
+        if self.running()
+            && let Some((at, found)) = self.catalogue_in_play.get()
+            && at.elapsed().as_secs() < 3
+        {
+            return found;
+        }
+        let found = crate::preparation::has_catalogue(&self.pipeline_folder());
+        self.catalogue_in_play.set(self.running().then(|| (Instant::now(), found)));
+        found
+    }
+
+    pub fn preparing(&self) -> bool {
+        self.preparation.active()
     }
 
     pub fn blockers(&self) -> Vec<String> {
-        session::launch_blockers(&self.d)
+        let mut blockers = session::launch_blockers(&self.d);
+        if self.preparing() {
+            blockers.push("Wait for pipeline preparation or cancel it in Warm-up.".into());
+        }
+        if self.copying() {
+            blockers.push("Wait for the file copy to finish.".into());
+        }
+        blockers
     }
 
     pub fn running(&self) -> bool {
@@ -243,7 +462,7 @@ impl Core {
             && self
                 .runs()
                 .first()
-                .is_some_and(|r| matches!(r.end, crate::runs::End::Crash(_)))
+                .is_some_and(|r| r.end.crashed())
     }
 
     pub fn game_info(&mut self) -> crate::gameinfo::GameInfo {
@@ -286,10 +505,39 @@ impl Core {
         }
     }
 
+    pub fn settings_for_play(&mut self) -> bool {
+        if self.game_page.dirty() || first_tune(&self.hw, &self.user, &self.state, &self.d).is_none() {
+            return self.save_game_settings();
+        }
+        match crate::commands::settings::apply_tune(self) {
+            Ok(()) => true,
+            Err(why) => {
+                self.say(why, "attn");
+                false
+            }
+        }
+    }
+
     pub fn start_game(&mut self) {
-        if !self.save_game_settings() {
+        if let Some(reason) = self.blockers().first() {
+            self.say(reason.clone(), "attn");
             return;
         }
+        if self.settings_for_play() && let Err(e) = self.launch_game() {
+            self.say(e, "err");
+        }
+    }
+
+    /// Start with the current plan. A prepared launch already handled any
+    /// first-run tuning before starting the worker and must not change it here.
+    pub fn launch_game(&mut self) -> Result<(), String> {
+        if self.running() {
+            return Err("The game is already running.".into());
+        }
+        if let Some(reason) = self.blockers().into_iter().next() {
+            return Err(reason);
+        }
+        self.preparation.disarm_play();
         let backup = crate::saves::backup(&self.d.facts.paths.data_dir, "launch");
         self.saves.at = None;
         match session::start_launch(&self.d, self.wake.clone()) {
@@ -316,16 +564,13 @@ impl Core {
                     format!("Game started.{note}")
                 } else {
                     format!(
-                        "Game started. The first start builds every pipeline before you can play (5-15 min, \
-                         the counter at the top of its window): leave it running.{note}"
+                        "Game started. New effects may stutter while their pipelines are recorded. See Warm-up before the next run.{note}"
                     )
                 };
                 self.say(text, if backup.is_err() { "attn" } else { "ok" });
+                Ok(())
             }
-            Err(e) => self.say(
-                format!("The game did not start: {e}. Check the paths in Tools > Advanced."),
-                "err",
-            ),
+            Err(e) => Err(format!("The game did not start: {e}. Check the paths in Tools > Advanced.")),
         }
     }
 
@@ -399,6 +644,7 @@ impl Core {
             && self.game.is_some()
         {
             self.game = None;
+            self.invalidate_preparation();
             self.closing = None;
             self.say(
                 format!("Game exited with code {}", exit_text(code)),
@@ -416,6 +662,7 @@ impl Core {
                 Err(e) => self.say(format!("{what} not imported: {e}"), "attn"),
             }
             self.copy = None;
+            self.invalidate_preparation();
             self.rederive();
         }
         if self.import_started && self.copy.is_none() {
@@ -426,9 +673,10 @@ impl Core {
     }
 
     pub fn start_copy(&mut self, what: &str, items: Vec<CopyItem>) {
-        if self.copying() || self.game.is_some() {
+        if self.copying() || self.game.is_some() || self.preparing() {
             return;
         }
+        self.preparation.disarm_play();
         self.copy = Some(CopyJob::start(what, items, self.wake.clone()));
     }
 
@@ -481,10 +729,8 @@ impl Core {
     }
 
     fn apply_recommended(&mut self) -> usize {
-        self.user.console = ConsoleChoice::Auto;
-        self.user.stream_budget = BudgetChoice::Auto;
-        self.user.frame_rate = 60;
-        self.rederive();
+        // Game profiles are staged until Save or Play. Preserve explicit
+        // launcher choices, as the preview in profile_values() does.
         let series_s = self.d.plan.decisions.console == crate::profile::Console::SeriesS;
         let data = self.data_dir();
         let mut n = 0;
@@ -510,25 +756,9 @@ impl Core {
     pub fn detect_and_apply(&mut self) {
         self.hw = hw::detect();
         self.game_page.vendor = self.hw.gpu().map_or(0, |g| g.vendor_id);
-        self.rederive();
-        let p = self.recommended_profile();
-        self.toasts.clear();
-        let n = self.apply_profile(p);
-        self.toasts.clear();
-        self.user.detected_at = Some(crate::state::now());
-        self.say(
-            if n == 0 {
-                format!("Set up for this PC: already on the {} profile.", p.name())
-            } else {
-                format!(
-                    "Set up for this PC: the {} profile, {n} setting{} changed. They are saved when you press Play \
-                     or Save.",
-                    p.name(),
-                    if n == 1 { "" } else { "s" }
-                )
-            },
-            "ok",
-        );
+        if let Err(why) = crate::commands::settings::apply_tune(self) {
+            self.say(why, "attn");
+        }
     }
 
     // --- The launch bar (app/chrome.rs) -----------------------------------------------------
@@ -552,6 +782,18 @@ impl Core {
     }
 
     pub fn launch_summary(&mut self) -> Vec<String> {
+        if !self.game_page.dirty() && !self.running()
+            && let Some(tune) = first_tune(&self.hw, &self.user, &self.state, &self.d)
+        {
+            let value = |key| tune.settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or("");
+            return vec![
+                if tune.series_s { "Series S (auto)" } else { "Series X (auto)" }.into(),
+                value("resolution").into(),
+                format!("{} {}", value("upscaler").to_ascii_uppercase(), value("upscaler_mode")),
+                "no frame generation".into(),
+                format!("{} fps cap", tune.fps),
+            ];
+        }
         let data = self.data_dir();
         let mut parts = Vec::new();
         let console = self.d.plan.decisions.console.name().to_owned();
@@ -663,4 +905,168 @@ pub fn plain_blocker(b: &str) -> String {
     } else {
         b.to_owned()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_default_cache_never_shares_legacy_victoryx_game_cache() {
+    let root = std::env::temp_dir().join(format!("revive-cache-iso-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Even if LarpMoreBetter / Xiaohu populated %LOCALAPPDATA%\VictoryX\game\cache,
+    // ReVIve's default resolves to %LOCALAPPDATA%\VictoryX\game\revive-cache.
+    let legacy_shared = root.join("VictoryX").join("game").join("cache");
+    std::fs::create_dir_all(legacy_shared.join("pipelines")).unwrap();
+    std::fs::write(legacy_shared.join("pipelines").join("foreign.bin"), b"foreign").unwrap();
+
+    let expected_iso = root.join("VictoryX").join("game").join("revive-cache");
+    assert_eq!(default_cache_dir_in(&root), expected_iso);
+    assert_ne!(default_cache_dir_in(&root), legacy_shared);
+
+    let default_user = UserSettings::default();
+    let eff = effective_user_with_isolated_cache(&default_user, &root);
+    assert!(default_user.game_cache_dir.is_none(), "original user stays on auto");
+    assert_eq!(eff.game_cache_dir.as_deref(), Some(expected_iso.as_path()));
+
+    // Verify VICTORYX_CACHE_DIR in the launch plan gets the isolated path while
+    // VICTORYX_DATA_DIR remains shared for saves (%LOCALAPPDATA%\VictoryX\game\data).
+    let mut facts = crate::profile::Facts::gather(&eff);
+    facts.paths.data_dir = root.join("VictoryX").join("game").join("data");
+    let plan = crate::profile::plan(&crate::hw::tests::owner_pc(), &eff, &facts);
+    assert_eq!(
+        plan.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+        Some(expected_iso.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        plan.env.get("VICTORYX_DATA_DIR").map(String::as_str),
+        Some(root.join("VictoryX").join("game").join("data").to_string_lossy().as_ref())
+    );
+
+    // An existing populated %LOCALAPPDATA%\ReVIve\cache is preserved when revive-cache is empty.
+    let standalone = root.join("ReVIve").join("cache");
+    std::fs::create_dir_all(standalone.join("pipelines")).unwrap();
+    std::fs::write(standalone.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
+    assert_eq!(default_cache_dir_in(&root), standalone);
+
+    // Once revive-cache exists (even if later cleared for a rebuild), revive-cache stays active.
+    std::fs::create_dir_all(expected_iso.join("pipelines")).unwrap();
+    std::fs::write(expected_iso.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
+    assert_eq!(default_cache_dir_in(&root), expected_iso);
+    let _ = crate::gamedata::clear_compiled(&expected_iso);
+    assert!(!crate::gamedata::cache_filled(&expected_iso));
+    assert_eq!(default_cache_dir_in(&root), expected_iso);
+
+    // Explicit launcher.toml `game_cache_dir` override and `extra_env` override continue to win.
+    let custom = root.join("custom-user-cache");
+    let user_override = UserSettings {
+        game_cache_dir: Some(custom.clone()),
+        ..Default::default()
+    };
+    let eff_custom = effective_user_with_isolated_cache(&user_override, &root);
+    assert_eq!(eff_custom.game_cache_dir.as_deref(), Some(custom.as_path()));
+
+    let mut user_extra = UserSettings::default();
+    let extra_cache = root.join("extra-env-cache");
+    user_extra
+        .extra_env
+        .insert("VICTORYX_CACHE_DIR".into(), extra_cache.display().to_string());
+    let eff_extra = effective_user_with_isolated_cache(&user_extra, &root);
+    let plan_extra = crate::profile::plan(
+        &crate::hw::tests::owner_pc(),
+        &eff_extra,
+        &crate::profile::Facts::gather(&eff_extra),
+    );
+    assert_eq!(
+        plan_extra.env.get("VICTORYX_CACHE_DIR").map(String::as_str),
+        Some(extra_cache.to_string_lossy().as_ref())
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_play_detects_missing_and_same_size_settings_changes() {
+    let path = std::env::temp_dir().join(format!("revive-play-settings-{}.ini", std::process::id()));
+    assert!(settings_stamp(path.clone()).unwrap().1.is_none());
+    std::fs::write(&path, "resolution=1280x720").unwrap();
+    let first = settings_stamp(path.clone()).unwrap();
+    std::fs::write(&path, "resolution=1664x936").unwrap();
+    assert_ne!(settings_stamp(path.clone()).unwrap(), first);
+    std::fs::remove_file(&path).unwrap();
+    assert_ne!(settings_stamp(path).unwrap(), first);
+}
+
+/// Opt-in packaged-runtime check. Run in an isolated test process with
+/// LOCALAPPDATA pointing at a fresh copy of the test folder. Never starts the title.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a packaged D3D12 runtime and a disposable copy of a recorded cache"]
+fn fresh_setup_and_offline_preparation() {
+    let root = PathBuf::from(std::env::var_os("REVIVE_PREP_TEST_ROOT").unwrap());
+    assert_eq!(crate::settings::local_appdata(), root);
+    assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+    assert!(!crate::settings::app_dir().exists());
+    crate::window::SHOT.store(true, Ordering::Relaxed);
+    let mut c = Core::new(Arc::new(|| {}));
+    c.user.game_exe = Some(PathBuf::from(std::env::var_os("REVIVE_PREP_TEST_GAME").unwrap()));
+    c.user.runtime_exe = Some(PathBuf::from(std::env::var_os("REVIVE_PREP_TEST_RUNTIME").unwrap()));
+    c.rederive();
+    assert!(c.data_dir().starts_with(&root));
+    assert!(c.blockers().is_empty(), "{:?}", c.blockers());
+    assert!(first_tune(&c.hw, &c.user, &c.state, &c.d).is_some());
+    c.user.skip_first_tune = true;
+    assert!(first_tune(&c.hw, &c.user, &c.state, &c.d).is_none());
+    c.user.skip_first_tune = false;
+    c.user.stream_budget = BudgetChoice::Custom;
+    assert!(first_tune(&c.hw, &c.user, &c.state, &c.d).is_none());
+    c.user.stream_budget = BudgetChoice::Auto;
+    assert!(c.settings_for_play());
+    assert!(c.user.detected_at.is_some());
+    let pick = crate::recommend::auto_tune(&c.hw, &c.d.facts);
+    assert_eq!(c.user.console, if pick.series_s { ConsoleChoice::SeriesS } else { ConsoleChoice::SeriesX });
+    let ini = crate::gamesettings::load_settings(&c.data_dir());
+    for (key, value) in &pick.settings {
+        assert_eq!(ini.get(key), Some(*value), "{key}");
+    }
+    assert_eq!(c.user.frame_rate, pick.fps);
+    assert!(crate::commands::settings::view(&mut c)["tune"]["changes"].as_array().unwrap().is_empty());
+    println!("Automatic settings {:?} at {} fps", pick.settings, pick.fps);
+    let data = c.data_dir();
+    c.game_page.propose(&data, "resolution", "1280x720");
+    assert!(c.settings_for_play());
+    assert_eq!(crate::gamesettings::load_settings(&data).get("resolution"), Some("1280x720"));
+    c.user.game_cache_dir = Some(root.join("test-cache"));
+    c.persist();
+    assert!(c.pipeline_folder().starts_with(&root));
+    let before = crate::commands::warmup::view(&mut c);
+    assert_eq!(before["prep"]["available"], true, "{}", before["prep"]);
+    c.game_page.propose(&data, "resolution", "1664x936");
+    let refused = crate::commands::warmup::prepare(&mut c, false, true);
+    assert!(refused.get("play_job_id").is_none());
+    assert!(c.game_page.dirty());
+    c.game_page.revert();
+    let accepted = crate::commands::warmup::prepare(&mut c, false, true);
+    let id = accepted["play_job_id"].as_u64().unwrap();
+    assert!(id > 0);
+    assert_eq!(accepted["prep"]["job_id"], id);
+    assert!(crate::commands::warmup::view(&mut c).get("play_job_id").is_none());
+    assert!(!c.blockers().is_empty() || !c.preparing());
+    let start = Instant::now();
+    while c.preparing() && start.elapsed().as_secs() < 180 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let outcome = c.preparation.view();
+    println!("Preparation outcome {outcome}");
+    assert_eq!(outcome["phase"], "done");
+    assert!(c.blockers().is_empty());
+    assert!(crate::commands::warmup::claim_play(&mut c, id + 1).is_err());
+    let settings = crate::gamesettings::settings_path(&data);
+    let original = std::fs::read(&settings).unwrap();
+    std::fs::write(&settings, "resolution=1664x936").unwrap();
+    assert!(crate::commands::warmup::claim_play(&mut c, id).unwrap_err().contains("settings or cache changed"));
+    std::fs::write(&settings, original).unwrap();
+    assert!(crate::commands::warmup::claim_play(&mut c, id).is_err());
+    assert_eq!(c.state.launches, 0);
 }

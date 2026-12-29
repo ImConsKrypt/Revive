@@ -110,6 +110,9 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    // The thread that ends a crashed process whose own handler hangs
+    // (`VICTORYX_CRASH_EXIT_S`), made now: in a crash it could not be.
+    crate::crash_exit::start();
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
 }

@@ -26,7 +26,7 @@ This guide covers building the runtime (`runtime/`, `revive-runtime.exe`), the d
 
 | Workspace | Profile | Settings | Use |
 | :--- | :--- | :--- | :--- |
-| `runtime/` | `release` | `lto = "thin"`, `codegen-units = 1`, `debug = "line-tables-only"` | Release packages and benchmarks (release workflow overrides `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` for parallel ThinLTO) |
+| `runtime/` | `release` | `lto = "fat"`, `codegen-units = 1`, `debug = "line-tables-only"` | Release packages and benchmarks (the release workflow sets `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8`) |
 | `runtime/` | `fast` | `lto = false`, `codegen-units = 64`, `incremental = true` | Fast local iteration (`scripts\dev-build.ps1`) — never for benchmarks or shipping |
 | `runtime/` | `diag` | inherits `release`, separate target dir | With `--features diagnostics` (debug logs and debugging switches) |
 | `runtime/` | `tracy` | inherits `release`, separate target dir | With `--features tracy` (Tracy profiler client, `vx-tracy`) |
@@ -68,6 +68,7 @@ The runtime requires its compiled replacement shaders (`runtime/shaders/replace/
 - **In a package:** `shader-replace\` sits beside `revive-runtime.exe` (or override with `VICTORYX_SHADER_REPLACE=<folder>`).
 - **Build kind (`rt-counts.txt`):** a few replacements count their ray-tracing position reads only in the diagnostics build (`VICTORYX_RT_COUNTS`), so `build.rs` writes `diagnostics` or `release` into `shader-replace\rt-counts.txt`. `package.ps1` warns when it does not match the package; a diagnostics runtime given a `release` folder says in its report that those reads are not counted. `build-release.ps1 -DiagnosticShaderReplaceDir` (or `VICTORYX_SHADER_REPLACE_DIAGNOSTIC`) gives the Diagnostic package a folder of its own kind.
 - **Pinned release DXC:** Official packages compile replacement shaders with pinned **DXC 1.8.2502** (fetched and SHA-256-verified by `scripts/fetch-third-party.ps1`), because other DXC versions previously emitted containers that caused GPU hangs.
+- The build records the DXC path, compiler and validator version, component timestamps and build recipe in `runtime/target/shader-replace-dxc.txt`. A toolchain or recipe change rebuilds the shader variants. Keep this local stamp outside packaged files. Build one profile at a time because diagnostics and release builds share the replacement folder.
 
 ---
 

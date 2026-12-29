@@ -398,6 +398,12 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+/// The title's camera, read on the thread that records its upscaler dispatch
+/// (as frame generation reads it): none without a source or a camera.
+pub(crate) fn title_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
@@ -1335,6 +1341,9 @@ struct Pictures {
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
+    /// Whether `kept` is a texture no shader may write
+    /// ([`crate::fsrfg::plain_picture`], for AMD's generator).
+    plain: bool,
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
 }
@@ -1346,9 +1355,90 @@ struct Made {
     generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
+    /// The inputs' size; on FSR's manual path the most it takes ([`Made::fitting`]).
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+}
+
+impl Made {
+    /// What to ask for where `current` is there already: FSR's context takes any render size up
+    /// to the one it was made for (`maxRenderSize`; each frame names its own), so one alike but
+    /// for the render size stays while the frame fits, and one made again for a larger frame
+    /// still holds the sizes before it. The title's dynamic resolution then does not make it anew
+    /// at every step. The others are made for the exact size: DLSS's feature is made without
+    /// dynamic resolution, MVFG's pyramid reads its whole textures, and DittoSR's runtime is not
+    /// known to take less than it was made for. An empty size is never taken to fit: the runtime
+    /// refuses it at the making.
+    fn fitting(mut self, current: Option<Made>) -> Made {
+        if let Some(current) = current
+            && self.generator == Generator::Fsr
+            && !self.render.contains(&0)
+            && current == (Made { render: current.render, ..self })
+        {
+            self.render = [self.render[0].max(current.render[0]), self.render[1].max(current.render[1])];
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod made_tests {
+    use super::*;
+
+    fn made(generator: Generator, render: [u32; 2]) -> Made {
+        Made { generator, picture: (3840, 2160, 24), render, flags: 8 }
+    }
+
+    #[test]
+    fn fsr_s_context_stays_while_the_render_size_fits() {
+        let current = made(Generator::Fsr, [1920, 1080]);
+        for render in [[1920, 1080], [1600, 900], [1280, 1080], [1920, 720]] {
+            assert_eq!(made(Generator::Fsr, render).fitting(Some(current)), current);
+        }
+    }
+
+    #[test]
+    fn a_larger_render_size_makes_fsr_s_context_again_and_keeps_the_sizes_before() {
+        let current = made(Generator::Fsr, [1920, 1080]);
+        assert_eq!(made(Generator::Fsr, [2560, 1440]).fitting(Some(current)).render, [2560, 1440]);
+        let grown = made(Generator::Fsr, [2048, 1000]).fitting(Some(current));
+        assert_eq!(grown.render, [2048, 1080]);
+        assert_eq!(current.fitting(Some(grown)), grown);
+    }
+
+    #[test]
+    fn a_refused_growth_does_not_refuse_sizes_that_still_fit() {
+        let current = made(Generator::Fsr, [1920, 1080]);
+        let refused = made(Generator::Fsr, [2560, 1440]).fitting(Some(current));
+        assert_eq!(made(Generator::Fsr, [2560, 1440]).fitting(Some(current)), refused);
+        assert_ne!(made(Generator::Fsr, [1600, 900]).fitting(Some(current)), refused);
+    }
+
+    #[test]
+    fn another_picture_or_flags_or_an_empty_size_take_the_frame_s_own_render_size() {
+        let current = made(Generator::Fsr, [1920, 1080]);
+        let wanted = made(Generator::Fsr, [1280, 720]);
+        assert_eq!(wanted.fitting(None), wanted);
+        let empty = made(Generator::Fsr, [0, 720]);
+        assert_eq!(empty.fitting(Some(current)), empty);
+        for other in [
+            Made { picture: (2560, 1440, 24), ..current },
+            Made { picture: (3840, 2160, 10), ..current },
+            Made { flags: 0, ..current },
+            Made { generator: Generator::Ditto, ..current },
+        ] {
+            assert_eq!(wanted.fitting(Some(other)), wanted);
+        }
+    }
+
+    #[test]
+    fn the_other_generators_are_made_for_the_exact_render_size() {
+        for generator in [Generator::Dlss, Generator::Mvfg, Generator::Ditto] {
+            let wanted = made(generator, [1280, 720]);
+            assert_eq!(wanted.fitting(Some(made(generator, [1920, 1080]))), wanted);
+        }
+    }
 }
 
 /// A generator's feature: NGX's, or AMD's context.
@@ -1840,10 +1930,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), crate::planes::Layer::Scene);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, crate::planes::Layer::Overlay);
                     }
                 }
                 if crate::overlay::shown() {
@@ -2010,7 +2100,8 @@ impl Presenting {
                         D3D12_RESOURCE_STATE_PRESENT,
                     )]);
                     for (i, (plane, viewed)) in pictures.over.iter().enumerate() {
-                        if !crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, i > 0) {
+                        let layer = if i == 0 { crate::planes::Layer::FirstUi } else { crate::planes::Layer::Overlay };
+                        if !crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, layer) {
                             drew_ui = false;
                             break;
                         }
@@ -2094,6 +2185,9 @@ impl Presenting {
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
     /// (With [`Self::apart`], the pictures of `set`; else the one set, `set` 0.)
+    /// `plain`: the title's own picture goes into a texture no shader may
+    /// write, as AMD's generator wants it ([`crate::fsrfg::plain_picture`]);
+    /// ours only copies into it and reads it.
     fn pictures_for(
         &mut self,
         set: usize,
@@ -2101,11 +2195,15 @@ impl Presenting {
         format: DXGI_FORMAT,
         count: usize,
         over: &[Over],
+        plain: bool,
     ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         let slot = if self.apart { &self.sets[set] } else { &self.pictures };
-        if let Some(p) = slot.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for) {
+        if let Some(p) = slot
+            .as_ref()
+            .filter(|p| p.made_for == key && p.plain == plain && p.generated.len() == count && p.over_for == over_for)
+        {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2119,7 +2217,8 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept_flags = if plain { D3D12_RESOURCE_FLAG_NONE } else { desc.Flags };
+        let kept = texture(&D3D12_RESOURCE_DESC { Flags: kept_flags, ..desc }, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -2132,7 +2231,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, plain, over_for });
         let old = if self.apart { self.sets[set].replace(made.clone()) } else { self.pictures.replace(made.clone()) };
         if let Some(old) = old {
             // Until the lists that wrote it and those that showed from it have run.
@@ -2723,7 +2822,7 @@ fn present_xefg(
                 list.CopyResource(&back, &shown.texture);
             } else {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                crate::planes::record(host, list, &back, window, format, &shown.texture, format, false);
+                crate::planes::record(host, list, &back, window, format, &shown.texture, format, crate::planes::Layer::Scene);
             }
             // Tag inputs (and optional pre-UI back buffer when separate planes exist).
             if let Some((ref inputs, (view, projection))) = valid_inputs {
@@ -2766,7 +2865,7 @@ fn present_xefg(
             if !over.is_empty() {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for (plane, viewed) in over {
-                    crate::planes::record(host, list, &back, window, format, &plane.texture, *viewed, true);
+                    crate::planes::record(host, list, &back, window, format, &plane.texture, *viewed, crate::planes::Layer::Overlay);
                 }
             }
             crate::barriers::record_textures(list, &unread);
@@ -2982,6 +3081,8 @@ pub(crate) fn present(
             ),
         },
     };
+    // (The proxy keeps a context of its own and is given the frame's own size: `fsrfg::FsrProxy`.)
+    let wanted = if use_proxy { wanted } else { wanted.fitting(p.feature.as_ref().map(|f| f.made_for)) };
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
@@ -3008,7 +3109,8 @@ pub(crate) fn present(
         return aside(p, &OFF_RHYTHM);
     }
     let generated_count = if use_proxy { 0 } else { each as usize };
-    let Some(pictures) = p.pictures_for(set, size, format, generated_count, over) else {
+    let plain = generator == Generator::Fsr && crate::fsrfg::plain_picture();
+    let Some(pictures) = p.pictures_for(set, size, format, generated_count, over, plain) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -3139,6 +3241,8 @@ pub(crate) fn present(
                     up,
                     right,
                     forward,
+                    to_earlier: (!reset).then(|| single(&view.clip_to_clip_of(&earlier))),
+                    vectors_at_output: inputs.vectors_at_output,
                     hudless: proxy_hudless_ring.as_ref(),
                 };
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
@@ -3219,6 +3323,8 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
+                            to_earlier: (!reset).then(|| single(&view.clip_to_clip_of(&earlier))),
+                            vectors_at_output: inputs.vectors_at_output,
                             hudless: hudless.as_ref(),
                         };
                         failure = context.generate(list, &frame).err();

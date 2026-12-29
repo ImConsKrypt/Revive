@@ -373,16 +373,29 @@ pub const START_OPTIONS: &[StartOption] = &[
     StartOption {
         key: "ds_haptics",
         label: "DualSense haptics",
-        help: "The game's haptics sound to the DualSense's actuators over USB (the pad's speaker stays silent).",
+        help: "Play haptics, calls and police radio on the DualSense over USB or Bluetooth.",
         values: &[("auto", "auto"), ("1", "on"), ("0", "off")],
         default: "auto",
         keep: false,
         first: Some("VICTORYX_DS_HAPTICS"),
     },
     StartOption {
+        key: "ds_speaker_volume",
+        label: "Controller speaker volume",
+        help: "Set the volume of calls and police radio on DualSense. Zero mutes the speaker. Auto uses the connection default. Vibration stays independent.",
+        values: &[
+            ("auto", "Auto"), ("0", "Mute"), ("10", "10%"), ("20", "20%"),
+            ("30", "30%"), ("40", "40%"), ("50", "50%"), ("60", "60%"),
+            ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"),
+        ],
+        default: "auto",
+        keep: false,
+        first: None,
+    },
+    StartOption {
         key: "haptics_gain",
         label: "DualSense haptics strength",
-        help: "The actuators' gain for the haptics over USB.",
+        help: "Adjust actuator strength independently of the controller speaker.",
         values: &[
             ("8", "+8 dB"),
             ("0", "0 dB"),
@@ -619,6 +632,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn controller_volume_round_trips_mute_and_auto_without_changing_actuators() {
+        let mut ini = Ini::default();
+        let row = START_OPTIONS.iter().find(|o| o.key == "ds_speaker_volume").unwrap();
+        ini.set("haptics_gain", "6", None);
+        for value in ["80", "0", "100", "auto"] {
+            set_start(&mut ini, row, value);
+            assert_eq!(start_value(&ini, row), value);
+            assert_eq!(ini.get("haptics_gain"), Some("6"));
+        }
+        assert_eq!(ini.get(row.key), None);
+    }
+
     /// The start options are the runtime's: every one kept in the menu's file
     /// (`vx-hle` `settings/extra.rs` STARTS, `Store::Menu`) is here with its
     /// values, first the default, and the look's keys are the menu's.
@@ -678,7 +704,7 @@ mod tests {
             assert_eq!(first, o.first, "{key}: what goes first");
             seen += 1;
         }
-        assert_eq!(seen, 18, "start options kept in the menu's file");
+        assert_eq!(seen, 19, "start options kept in the menu's file");
         assert!(hud_seen >= 10, "the HUD's options in the menu ({hud_seen})");
         // The look's keys.
         assert!(menu.contains("value(s, \"style\").as_deref() != Some(\"new\")"));

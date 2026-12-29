@@ -90,6 +90,9 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+// The pause shortcut also works in controller-only mode, with every
+// mouse/vehicle feature disabled. Never enable those features for its sake.
+static PAUSE_BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -196,6 +199,12 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    let known = blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1);
+    PAUSE_BASE.store(if known { base } else { 0 }, Ordering::Release);
+    if known {
+        // SAFETY: the build was just checked; the rest is the caller's promise.
+        unsafe { crate::modules::gameinput::install_controller_speaker(base) };
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -204,7 +213,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+    if !known {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
         );
@@ -338,6 +347,31 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
         reset_spring(a.add(0x80), h);
         reset_spring(a.add(0x9c), p);
         a.add(0x178).cast::<f32>().write_unaligned(0.0);
+    }
+}
+
+/// A player's pause menu. A system pause or the front end alone is not
+/// sufficient. Reuse the same image globals as `in_play`, without following
+/// any player or UI pointers from the input thread.
+pub(crate) fn player_paused() -> bool {
+    let base = PAUSE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: PAUSE_BASE is published only for the matching 1.0.2.1 image.
+    unsafe { player_paused_at(base) }
+}
+
+/// # Safety
+/// `base` is a mapped 1.0.2.1 image. The title writes these globals on its
+/// own threads: each is read once, volatile, and none is followed.
+unsafe fn player_paused_at(base: usize) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let byte = |rva: usize| ((base + rva) as *const u8).read_volatile();
+        (byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0)
+            && byte(SYS_PAUSE) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_volatile() != 0
     }
 }
 
@@ -730,6 +764,28 @@ mod tests {
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn only_a_players_own_pause_offers_the_pause_entry() {
+        // `u64`s, as the image's data is aligned.
+        let mut image = vec![0u64; (MENU_PAUSE.max(LOCAL_PLAYER) + 16) / 8];
+        let base = image.as_mut_ptr() as usize;
+        let paused = |user: u8, menu: u8, sys: u8, player: u64| {
+            // SAFETY: all four lie inside `image`; the player is never followed.
+            unsafe {
+                ((base + USER_PAUSE) as *mut u8).write(user);
+                ((base + MENU_PAUSE) as *mut u8).write(menu);
+                ((base + SYS_PAUSE) as *mut u8).write(sys);
+                ((base + LOCAL_PLAYER) as *mut u64).write(player);
+                player_paused_at(base)
+            }
+        };
+        assert!(!paused(0, 0, 0, 1), "in play");
+        assert!(paused(1, 0, 0, 1));
+        assert!(paused(0, 1, 0, 1));
+        assert!(!paused(1, 1, 1, 1), "the system's pause");
+        assert!(!paused(1, 1, 0, 0), "no player: the front end");
     }
 
     #[test]

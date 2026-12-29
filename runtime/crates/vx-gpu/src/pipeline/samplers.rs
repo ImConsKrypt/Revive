@@ -65,7 +65,14 @@ const TITLE: [Words; 25] = [
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    primed: usize,
     _roots: Vec<ID3D12RootSignature>,
+}
+
+impl Made {
+    fn run_local(&self, place: usize) -> bool {
+        place >= self.primed
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; these are only held.
@@ -85,16 +92,16 @@ pub(crate) fn prime(device: &ID3D12Device) {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
-                // The places after it would be off: [`places`] then names
-                // every blob for this run alone.
-                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
-                return;
+                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, later places are run-local");
+                break;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let primed = roots.len();
+    tracing::info!(samplers = primed, "static samplers: made first, in a fixed order (NVIDIA)");
+    let _ = MADE.set(Mutex::new(Made {
+        samplers: TITLE[..primed].to_vec(), primed, _roots: roots,
+    }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -120,7 +127,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
             made.samplers.len() - 1
         });
         name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
+        if made.run_local(place) {
             name.extend(run().to_le_bytes());
             RUN_OWN.set(true);
         }
@@ -150,7 +157,7 @@ pub(crate) fn identity() -> &'static [u8] {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
+    if made.primed == TITLE.len() {
         b"title places"
     } else {
         b"this run's places"
@@ -207,7 +214,8 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 /// Bumped to compile every pipeline with static samplers once more past NVIDIA's
 /// `DXCache` and cached blobs on upgrade (ported from `larpcity/larp` #2206 /
 /// `Androtim/MiniXS` #480, GPL-3.0-or-later).
-const GENERATION: u32 = 1;
+// Generation 2 also excludes entries named after an incomplete sampler prime.
+const GENERATION: u32 = 2;
 
 /// Register space range reserved for [`sentinel`]: outside spaces 0 and 1 bound
 /// by translated shaders and below D3D12's reserved `0xFFFFFFF0..=0xFFFFFFFF`.
@@ -305,6 +313,18 @@ mod tests {
             min_lod: f32::from_bits(w[8]),
             max_lod: f32::from_bits(w[9]),
         }
+    }
+
+    #[test]
+    fn a_partial_prime_only_stabilizes_the_successful_prefix() {
+        let made = Made {
+            samplers: TITLE.to_vec(), // Later requests have now filled every slot.
+            primed: 6,
+            _roots: Vec::new(),
+        };
+        assert!(!made.run_local(5));
+        assert!(made.run_local(6));
+        assert!(made.run_local(TITLE.len() - 1));
     }
 
     #[test]

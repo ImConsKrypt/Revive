@@ -8,8 +8,7 @@
 .page-warmup .wu-state { display: flex; align-items: center; gap: 14px; }
 .page-warmup .wu-state .grow { flex: 1; min-width: 0; }
 .page-warmup .wu-state .sq { width: 12px; height: 12px; flex: none; border-radius: 2px; background: var(--status-warn); box-shadow: 0 0 14px rgba(var(--warn-rgb), 0.6); }
-.page-warmup .wu-state.ok .sq { background: var(--status-ok); }
-.page-warmup .wu-title { font: 600 24px/1.2 var(--font-semi); color: var(--text-primary); }
+.page-warmup .wu-state.ok .sq { background: var(--status-ok); box-shadow: 0 0 14px rgba(var(--ok-rgb), 0.4); }
 
 /* While the game builds: a bar that moves (the runtime reports no exact share). It moves while the
    game runs only when the window is in front (.wu-still otherwise), and stands still with reduced motion. */
@@ -33,6 +32,53 @@ html.reduce .page-warmup .wu-bar i { animation: none; width: 100%; opacity: 0.55
 .page-warmup .fig-k { font-size: 12.3px; color: var(--text-secondary); margin-top: 2px; }
 .page-warmup .folder-line { flex-wrap: nowrap; }
 
+/* Preparation status, actions and progress. */
+.page-warmup .prep-head { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.page-warmup .prep-head .grow { flex: 1 1 236px; min-width: 0; overflow-wrap: anywhere; }
+.page-warmup .prep-head .hstack { max-width: 100%; }
+.page-warmup .prep-hint { color: var(--text-primary); }
+.page-warmup .prep-head .icon-tile.ok { color: var(--status-ok); background: var(--status-ok-surface); border-color: var(--status-ok-border); }
+.page-warmup .prep-title { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font-size: 20px; }
+.page-warmup .prep-title.ok { color: var(--status-ok); }
+.page-warmup .prep-title.warn { color: var(--status-warn); }
+.page-warmup .prep-title.err { color: var(--accent-hover); }
+.page-warmup .prep-btn { flex: none; min-width: 128px; max-width: 100%; min-height: 34px; height: auto; padding-block: 8px; white-space: normal; overflow-wrap: anywhere; }
+.page-warmup .prep-scope { display: flex; align-items: center; gap: 12px; margin-top: 14px; font-size: 12.5px; }
+.page-warmup .prep-scope .seg { flex: none; }
+.page-warmup .prep-bar { position: relative; height: 7px; margin-top: 16px; border-radius: 4px; overflow: hidden; background: rgba(var(--ink-rgb), 0.1); }
+.page-warmup .prep-bar i { position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(90deg, var(--accent-muted), var(--accent-hover)); transform-origin: left; transition: transform 0.25s linear; }
+.page-warmup .prep-bar.indet i { width: 38%; animation: wu-pingpong 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate; }
+.page-warmup.wu-still .prep-bar.indet i { animation-play-state: paused; }
+html.reduce .page-warmup .prep-bar i { transition: none; }
+html.reduce .page-warmup .prep-bar.indet i { animation: none; width: 100%; opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) {
+  .page-warmup .prep-bar i { transition: none; }
+  .page-warmup .prep-bar.indet i { animation: none; width: 100%; opacity: 0.55; }
+}
+.page-warmup .prep-count { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.page-warmup .prep-count > :first-child { margin-right: auto; }
+.page-warmup .prep-eta { display: inline-flex; gap: 6px; align-items: center; }
+.page-warmup .prep-count b { color: var(--text-primary); min-width: 4ch; text-align: right; }
+.page-warmup .prep-checkpoint {
+  display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 12.3px; color: var(--text-secondary);
+}
+.page-warmup .prep-checkpoint.ok, .page-warmup .prep-checkpoint svg { color: var(--status-ok); }
+.page-warmup .wu-seed-note {
+  display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px 12px; border-radius: var(--radius-sm);
+  border-left: 3px solid var(--status-warn); background: rgba(var(--warn-rgb), 0.08); font-size: 12.5px; color: var(--text-primary);
+}
+.page-warmup .wu-seed-note svg { color: var(--status-warn); flex: none; }
+
+/* The completed job's timings and operation counts. */
+.page-warmup .prep-time { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.page-warmup .prep-results { display: grid; gap: 9px; margin-top: 14px; padding: 12px 0; border-block: 1px solid var(--border-subtle); }
+.page-warmup .prep-group { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 20px; font-size: 13px; overflow-wrap: anywhere; }
+.page-warmup .prep-group h3 { flex: 0 1 152px; font: 600 13px/1.4 var(--font-semi); margin: 0; }
+.page-warmup .prep-group dl { display: flex; flex: 1 1 24rem; flex-wrap: wrap; gap: 4px 22px; margin: 0; }
+.page-warmup .prep-group dl > div { display: flex; align-items: baseline; gap: 7px; }
+.page-warmup .prep-group dt { color: var(--text-secondary); }
+.page-warmup .prep-group dd { margin: 0; font: 600 14px/1.3 var(--font-semi); font-variant-numeric: tabular-nums; }
+
 /* What it does: three numbered steps. */
 .page-warmup .steps { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .page-warmup .steps li { display: flex; gap: 12px; align-items: flex-start; color: var(--text-secondary); font-size: 13px; }
@@ -40,8 +86,6 @@ html.reduce .page-warmup .wu-bar i { animation: none; width: 100%; opacity: 0.55
   flex: none; width: 24px; height: 22px; display: grid; place-items: center; color: var(--text-primary); font: 600 12.5px/1 var(--font-semi);
   background: var(--accent); clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%); box-shadow: 0 0 12px var(--accent-glow);
 }
-.page-warmup .always { margin-top: 4px; }
-.page-warmup .always b { color: var(--text-primary); font-size: 13px; }
 
 /* Fix or import the cache (folded). */
 .page-warmup .fold-card { padding: 14px 22px; }
@@ -56,7 +100,10 @@ html.reduce .page-warmup .wu-bar i { animation: none; width: 100%; opacity: 0.55
 .page-warmup .check.ok { color: var(--status-ok); }
 .page-warmup .check.warn { color: var(--status-warn); }
 .page-warmup .check.err { color: var(--accent-hover); }
-.page-warmup .go { margin-top: 12px; }
+.page-warmup .go { margin-top: 12px; flex-wrap: wrap; }
+.page-warmup .recording-note { margin-top: 12px; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--accent-muted); border-radius: var(--radius-sm); }
+.page-warmup .recording-note strong { font-variant-numeric: tabular-nums; }
+.page-warmup .recording-note .muted { margin-top: 3px; }
 .page-warmup .go .btn { min-width: 170px; }
 
 /* A copy's progress. */

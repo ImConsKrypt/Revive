@@ -19,7 +19,7 @@ The runtime (`revive-runtime.exe`) is configured through environment variables p
 
 | Variable | Value | Why (from the table) |
 | :--- | :--- | :--- |
-| `VICTORYX_CACHE_DIR` | `%LOCALAPPDATA%\VictoryX\game\cache` (or your folder) | The runtime's shaders and pipelines |
+| `VICTORYX_CACHE_DIR` | `%LOCALAPPDATA%\VictoryX\game\revive-cache` (or your folder) | The runtime's shaders and pipelines (isolated per fork) |
 | `VICTORYX_DATA_DIR` | `%LOCALAPPDATA%\VictoryX\game\data` (or your folder) | The game's saves, settings and storage |
 | `VICTORYX_FRAME_RATE` | `60` by default (30, 40, 120, 240); unset when left to the game menu | The frame-rate cap (wins over the game menu's) |
 | `VICTORYX_DLSS_PATH` | `dlss\` beside `revive-runtime.exe`, when present | NVIDIA DLSS's DLLs |
@@ -27,12 +27,16 @@ The runtime (`revive-runtime.exe`) is configured through environment variables p
 | `VICTORYX_DS_TRIGGERS` | `1` by default (`0`); unset when left to the game menu | DualSense adaptive triggers |
 | `VICTORYX_PROMPTS` | `auto` by default (`xbox`, `playstation`, `keys`) | The button pictures the game shows |
 | `VICTORYX_TRAINER` | `1` (on by default) | Mod menus' shared controller page |
-| `VICTORYX_WARM_FROM_BLOBS` | `1`, always | Every pipeline made at the menu, so none is compiled in play |
 | `VICTORYX_PERF_OVERLAY` | your choice; left to the game menu by default | The performance HUD at the start (F9 in game, Shift+F9 next preset) |
 | `VICTORYX_DISPLAY_MODE` | your choice; left to the game menu by default | The window at the start |
 | `VICTORYX_LOG` | your filter, when set | Log filter |
 
-`VICTORYX_WARM_FROM_BLOBS=1` matters most: the driver's shader cache is per program, so `revive-runtime.exe` in a new folder finds it empty, and pipelines passed over at the menu would be compiled at their first draw in the world (multi-second frames, then the title's watchdog). With it, every pipeline whose blob is cached is created while input is held (`vx-gpu/src/pipeline/blobs.rs`). Set it yourself when you start `revive-runtime.exe` without the launcher.
+**Warm-up → Prepare now** runs `revive-runtime.exe prepare-pipelines <game-exe>`
+without starting the title. This mode forces `VICTORYX_PRELOAD=1` and
+`VICTORYX_WARM_FROM_BLOBS=1` to populate the current driver cache even when
+compiled blobs already exist. Ordinary Play uses the runtime defaults unless
+you set an override. See [offline preparation](performance-preview.md#prepare-before-playing)
+for first-use requirements and limitations.
 
 The launcher never sets `VICTORYX_SKIP_INTRO` or `VICTORYX_NO_MODS` (see `launcher/README.md`).
 
@@ -47,6 +51,7 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_GAME_DIR` | The user's dump of the title (outside the repository) |
 | `VICTORYX_PIPELINE_CACHE_DIR` | Puts the compiled pipeline cache in its own folder, e.g. on another drive |
 | `VICTORYX_SHADER_REPLACE` | Folder of compiled replacement shaders; `0` runs every shader as translated (for bisecting) |
+| `VICTORYX_MOCHI_PATH` | Optional [Mochi pass](performance-preview.md#experimental-mochi-pass) after FSR or XeSS on Windows RDNA 3/4. Use an absolute folder in Test switches. Leave unset for normal upscaling. |
 | `VICTORYX_RETIRED_REPLACEMENTS` | On by default: the replacements VODKA retired are left out even when their files are in the folder (their programs run translated); `0` reads them, and with it `VICTORYX_ZERO_GS_RECT` is on again |
 | `VICTORYX_EXACT_OPT` | On by default: the shader translator's exact rewrites (the same bits as without them for every input; fewer non-uniform descriptor indices, shorter clamps and raw view guards); `0` (or `off`, `false`, `no`) gives the earlier translation byte for byte, for bisecting |
 | `VICTORYX_EXEC_CLEANUP` | On by default: compute programs only, a wave vote the branch into its block already answers becomes that answer, and a select nested on its own condition folds (the same values); `0` (or `off`, `false`, `no`) as before |
@@ -71,13 +76,22 @@ All of these are documented in [runtime/docs/environment-variables.md](../runtim
 | `VICTORYX_FG_CADENCE_GATE`, `VICTORYX_FG_GAP_CUT`, `VICTORYX_FG_CARRY_RESET`, `VICTORYX_FSR_FG_METERS`, `VICTORYX_FG_HUDLESS_SKIP_PLANES` | Frame generation after skuza-oss/vodka: off-rhythm frames and frames after a gap over 100 ms or out of focus are shown as they are, a missed upscale resets the next generation, FSR gets 0 for the meters factor (`title` for the title's), and the interface-free capture is skipped while planes make it unused. All on by default; `0` restores the old behaviour for A/B (for the meters factor, `title` does) |
 | `VICTORYX_DEFER_UPSCALER_RESET` | `auto` (default) makes F10 upscaler and upscaler-mode changes take effect at the next start on AMD GPUs (hang guard against `0x887A0006` at the frame reset), `1` on every GPU; `0` takes them live, at the title's frame reset, as before |
 | `VICTORYX_SEND_AS_PREPARED_MAX_INFLIGHT` | On (`2`) by default: a large submission is sent whole instead of in early groups while two or more submissions are still on the card; `0` splits at any queue depth, as before |
+| `VICTORYX_SEND_AS_PREPARED_REFILL` | Off by default (`1` on, for an A/B; another number sets the lists): for eight frames after a host queue ran dry, a large submission is also sent in early groups when that queue holds two or more submissions but at most 24 command lists. The cuts, their checks and the order of the sends stay the same. Compare `refilled_calls`, `whole_calls_drained` and `ms_gained_per_frame` on the "send as prepared" line, and the frame CSV's `card_idle_ms` |
 | `VICTORYX_THIN_STEAL_SMALLEST` | On by default: a submission waiting for its lists' translation leaves them to idle translating threads and translates the smallest itself; `0` takes the largest first, as before |
 | `VICTORYX_THIN_PREFIX_SEND` | Off by default (`1` on, for an A/B): a submission's lists ahead of its first memory wait go to the card once translated, before the rest; same order of sends and signals. It goes only while no global table rewrite is under way, no pipeline asked for is being made and the title queue is free at once, and a rewrite waits for such a submission's rest to be translated before it locks a table, so it cannot hang. While on, the title queue's signals, waits and presents take its order and a rewrite may wait at the gate: compare the frame line's gate waits and the frame waits' signal, wait and present times with it on and off |
 | `VICTORYX_FOLD_PRELUDES`, `VICTORYX_GROUP_MARK_REUSE` | On by default: fewer host lists and fence signals per submission in a few cases (the waits recorded again and card fills of title lists not sent share one list of ours with the next one sent; a title list holding only title barriers runs them in that list instead; a fence group end with no list since the last takes its value); the same barriers, copies and waits in the same order, and the same number of `ExecuteCommandLists` calls. `0` as before |
 | `VICTORYX_THIN_EMPTY_ELIDE`, `VICTORYX_MERGE_PRELUDES` | On by default: fewer host lists per submission (a deferred title list that only sets state sends none; a resubmitted list's recorded-again waits and its card fills share one list); `0` sends them as before |
 | `VICTORYX_CARD_CLOCK`, `VICTORYX_CARD_CLOCK_OWN_FENCES` | The card's clock (busy share): `auto` (default) runs it only while the HUD shows, in diagnostics builds, with `VICTORYX_CARD_TIMES` or `VICTORYX_BENCH_CSV`, `1` always (busy share in every log); title submissions are watched by the host's own fence signal unless `VICTORYX_CARD_CLOCK_OWN_FENCES=1` |
 | `VICTORYX_QUERY_CHUNK_POOL` | On by default: host occlusion query heaps and read-back buffers are pooled across host lists instead of made anew; `0` as before |
-| `VICTORYX_TWIN_TRIM` | On by default: a depth plane's twin is made when a shader view first asks for it, and a twin is not copied back into its depth texture right behind the copy the other way with only barriers between (the same bytes either way); `0` (or `off`, `false`, `no`) as before |
+| `VICTORYX_TWIN_TRIM`, `VICTORYX_TWIN_SYNC` | On by default: a depth plane's twin is made when a shader view first asks for it, a twin is not copied back into its depth texture right behind the copy the other way with only barriers between (including multi-slice runs), and a depth texture is not copied into a twin that still matches within the list (subresource-scoped); `0` (or `off`, `false`, `no`) disables each (`VICTORYX_TWIN_PREDICATE=1` opts into cross-list D3D12 `SetPredication` elision) |
+| `VICTORYX_BUDGET_ZERO_AT_CLOSE`, `VICTORYX_SMART_SPLIT` | On by default (`0` disables): zeroes a command list's indirect budget at list close to save two transitions per reuse, and sizes split indirect dispatches to the render resolution instead of always running 4 clamped parts |
+| `VICTORYX_PLACE_TITLE_TEXTURES` | On by default: eligible read-only single-plane title textures are placed in persistent D3D12MA heaps via `CreatePlacedResource2` with explicit initial upload or zero fill before publication; `0` uses committed creation |
+| `VICTORYX_MESH_WAVE32`, `VICTORYX_CS_WAVE32` | `VICTORYX_MESH_WAVE32` is on by default on native Windows RDNA 4 (`0` disables); `VICTORYX_CS_WAVE32` automatically declares `WaveSize(32)` on native Windows AMD for `<= 32`-thread single-wave workgroups (`=1` forces all eligible AMD compute programs, `=0` disables) |
+| `VICTORYX_MESH_OUTPUTS_ONCE` | On by default on AMD cards (`0`, `off`, `false`, `no` disable; `here` turns it on for any card): a mesh shader writes each of its outputs (vertex and primitive attributes, indices) in one place, at the lane's own index, so AMD's compiler exports them from registers instead of staging them in group memory; every output, index and count stays bit-identical, and a shader with a write at any other index is left untouched |
+| `VICTORYX_EXPOSURE_WAIT`, `VICTORYX_AMD_LAMP_PREPASS` | Auto-exposure clear-before-sum UAV ordering against RDNA 4 / Intel Arc white-out spikes (`1` forces wide flush, `0` disables), and opt-in `VICTORYX_AMD_LAMP_PREPASS=0` car-lamp depth-prepass skip (`3f1c61d954b46f31`) against headlamp/taillamp sparkling (`1` / unset keeps full console draw parity) |
+| `VICTORYX_OWN_THREADS` | On by default (`0` falls back to `CreateToolhelp32Snapshot`): enumerates this process's threads via `NtGetNextThread` with zero page faults |
+| `VICTORYX_PIXEL_WAVE_SKIP` | On by default (`0` disables): gates pure derivative-free, wave-uniform material/lighting dependency cones in pixel shaders without dynamic wave votes |
+| `VICTORYX_DXC_OPT` | `auto` by default (`0` disables, `1`/`all` forces every shader, `selective` limits to `>= 24`-block `< 88`-VGPR shaders): lock-free `IDxcOptimizer` pass over translated DXIL bitcode when `dxcompiler.dll` is present (not bundled in the portable zip; degrades silently when absent, with resolved availability hashed into shader and pipeline cache keys) |
 | `VICTORYX_MOUSE_RAW_THREAD` | On by default: the mouse's raw input on a thread of its own, so the direct camera's counts no longer wait for the title's once-a-frame message pump; `0` puts it back on the title's window |
 | `VICTORYX_MOUSE_BUTTON_POLL` | On by default: the 8 ms input poll reads the mouse buttons itself, so shoot and aim no longer wait for the title's once-a-frame message pump; `0` uses the window's button messages alone |
 | `VICTORYX_MOUSE_HITCH_KEEP` | On by default: the direct mouse camera keeps the turn made during a hitch of up to 250 ms while the mouse moves; `0` drops it after 100 ms (or gives it to the emulated stick), as before |

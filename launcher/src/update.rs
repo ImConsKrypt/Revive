@@ -148,10 +148,14 @@ impl Updater {
         let me = self.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
+                let target = crate::settings::exe_dir().context("the launcher's folder is not known")?;
+                // Before the download: a folder the Setup could not write is said while the launcher is open.
+                check_install_folder(&target)?;
                 let dir = std::env::temp_dir().join("ReVIve-update");
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join(&release.setup_name);
-                let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("cannot create the download folder {}", dir.display()))?;
+                let (file, path) = create_download(&dir, &release.setup_name)?;
+                let mut file = std::io::BufWriter::new(file);
                 let mut done = 0u64;
                 let mut failed: Option<std::io::Error> = None;
                 let mut last_wake = std::time::Instant::now();
@@ -170,13 +174,17 @@ impl Updater {
                     true
                 })?;
                 if let Some(e) = failed {
-                    return Err(e.into());
+                    return Err(e).with_context(|| format!("cannot write {}", path.display()));
                 }
+                // Dropping a BufWriter hides the last write's error.
+                std::io::Write::flush(&mut file).with_context(|| format!("cannot write {}", path.display()))?;
                 drop(file);
                 if release.size != 0 && std::fs::metadata(&path)?.len() != release.size {
                     bail!("the download is incomplete");
                 }
-                start_setup(&path)
+                // Again: the game may have been started during the download.
+                check_install_folder(&target)?;
+                start_setup(&path, &target)
             })();
             me.set(match result {
                 Ok(()) => State::Started,
@@ -187,12 +195,104 @@ impl Updater {
     }
 }
 
+/// Waits between tries at a file another program holds (a virus scanner, a closing process).
+const LOCK_WAITS_MS: [u64; 4] = [100, 250, 500, 1000];
+
+/// Another program has the file open (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION,
+/// ERROR_USER_MAPPED_FILE). Access denied is not one: waiting does not change permissions.
+fn is_file_lock(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33 | 1224))
+}
+
+/// Runs `op`, again after each of `waits` while it fails with a file lock; any other error
+/// is returned at once.
+fn retry_locked<T>(waits: &[u64], mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for ms in waits {
+        match op() {
+            Err(e) if is_file_lock(&e) => std::thread::sleep(std::time::Duration::from_millis(*ms)),
+            done => return done,
+        }
+    }
+    op()
+}
+
+/// A file name no other launcher or earlier try uses.
+fn unique_name(prefix: &str, suffix: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{prefix}-{}-{nanos}{suffix}", std::process::id())
+}
+
+/// Reserve a new file for every attempt. Another launcher or Windows Installer
+/// may still be using an earlier download, even if it permits shared writes.
+fn create_download(dir: &Path, name: &str) -> Result<(std::fs::File, PathBuf)> {
+    if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
+        bail!("invalid installer file name");
+    }
+    let path = dir.join(name);
+    match std::fs::File::create_new(&path) {
+        Ok(file) => Ok((file, path)),
+        Err(e) if is_file_lock(&e) || matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists) => {
+            let path = dir.join(unique_name(name.strip_suffix(".msi").unwrap_or(name), ".msi"));
+            let file = std::fs::File::create_new(&path)
+                .with_context(|| format!("cannot write the download folder {}", dir.display()))?;
+            Ok((file, path))
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot write {}", path.display())),
+    }
+}
+
+/// Whether the Setup can replace the files in `dir`: the folder takes a new file, and no program
+/// in it but this launcher is running. Changes nothing (its own empty test file is removed).
+fn check_install_folder(dir: &Path) -> Result<()> {
+    let probe = dir.join(unique_name(".revive-update-test", ".tmp"));
+    match std::fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            // A scanner may hold the new file for a moment; one left behind is empty and harmless.
+            let _ = retry_locked(&LOCK_WAITS_MS, || std::fs::remove_file(&probe));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Windows does not let ReVIve write to its folder {}. Nothing was changed. Check the folder's \
+                     permissions and Windows Security's Controlled folder access, or install ReVIve into a folder \
+                     your account can write to",
+                    dir.display()
+                )
+            });
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot write to ReVIve's folder {}", dir.display())),
+    }
+    let own = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    for entry in std::fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
+        let path = entry.with_context(|| format!("cannot read {}", dir.display()))?.path();
+        let is_exe = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
+        if !is_exe || (own.is_some() && path.canonicalize().ok() == own) {
+            continue;
+        }
+        // Opened for writing, never written. Only a lock counts: Windows Installer replaces
+        // read-only files itself.
+        if let Err(e) = retry_locked(&LOCK_WAITS_MS, || std::fs::OpenOptions::new().write(true).open(&path))
+            && is_file_lock(&e)
+        {
+            return Err(e).with_context(|| {
+                format!(
+                    "{} is in use. Nothing was changed. Close the game and any program using it, then try again",
+                    path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 /// PowerShell snippet executed by the detached updater helper: waits for this
 /// launcher to exit, runs `msiexec /i <msi> /qb` with rollback disabled (to
 /// avoid Windows Installer Error 1926 / Error 5 on secondary NTFS drives'
 /// `<Drive>:\Config.Msi\*.rbf`), retries elevated via UAC if a non-admin run
 /// still hits a `Config.Msi` / Error 1926 / Error 1925 permission failure, and
-/// relaunches the updated launcher on success.
+/// relaunches the launcher on success (0, or 3010: a restart finishes it) and when another
+/// installation was running, so that this one never began (1618).
 const UPDATE_HELPER_SCRIPT: &str = concat!(
     "$pid_ = [int]$env:VICTORYX_UPDATE_PID; ",
     "$msi = $env:VICTORYX_UPDATE_MSI; ",
@@ -210,7 +310,7 @@ const UPDATE_HELPER_SCRIPT: &str = concat!(
     "try { $p = Start-Process -FilePath msiexec.exe -ArgumentList ($baseArgs + ' /l*v \"' + $elevLog + '\"') -Verb RunAs -Wait -PassThru } catch {} ",
     "} ",
     "} ",
-    "if ($p.ExitCode -eq 0) { ",
+    "if ($p.ExitCode -in 0, 3010, 1618) { ",
     "$exe = Join-Path $dir 'revive.exe'; ",
     "if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $dir 'victoryx.exe' }; ",
     "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dir } ",
@@ -220,8 +320,7 @@ const UPDATE_HELPER_SCRIPT: &str = concat!(
 /// Starts a detached helper that waits for this launcher to exit, runs `msiexec /i <msi> /qb`
 /// into this launcher's folder, and starts the updated launcher when the install succeeds
 /// (`revive.exe`, or `victoryx.exe` if the Setup was an older one).
-fn start_setup(msi: &Path) -> Result<()> {
-    let dir: PathBuf = crate::settings::exe_dir().context("the launcher's folder is not known")?;
+fn start_setup(msi: &Path, dir: &Path) -> Result<()> {
     let mut cmd = std::process::Command::new("powershell.exe");
     cmd.args([
         "-NoProfile",
@@ -235,7 +334,7 @@ fn start_setup(msi: &Path) -> Result<()> {
     ])
     .env("VICTORYX_UPDATE_PID", std::process::id().to_string())
     .env("VICTORYX_UPDATE_MSI", msi)
-    .env("VICTORYX_UPDATE_DIR", &dir)
+    .env("VICTORYX_UPDATE_DIR", dir)
     // No standard handles passed on: after FreeConsole() on a double-click start, inherited
     // console handles make Windows refuse spawning the updater (os error 50).
     .stdin(std::process::Stdio::null())
@@ -445,5 +544,116 @@ mod tests {
         assert!(UPDATE_HELPER_SCRIPT.contains("Config\\.Msi"));
         assert!(UPDATE_HELPER_SCRIPT.contains("Error 1926"));
         assert!(UPDATE_HELPER_SCRIPT.contains("-Verb RunAs"));
+    }
+
+    #[test]
+    fn update_helper_reopens_the_launcher_when_the_setup_finished_or_never_began() {
+        assert!(UPDATE_HELPER_SCRIPT.contains("$p.ExitCode -in 0, 3010, 1618"));
+    }
+
+    /// A new folder under the temp folder, removed when dropped.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(what: &str) -> Self {
+            let dir = std::env::temp_dir().join(unique_name(&format!("revive-test-{what}"), ""));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_writable_folder_passes_and_is_left_as_it_was() {
+        let dir = Scratch::new("writable");
+        std::fs::write(dir.0.join("victory.exe"), b"game").unwrap();
+        check_install_folder(&dir.0).unwrap();
+        assert_eq!(std::fs::read(dir.0.join("victory.exe")).unwrap(), b"game");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_file_locks_are_tried_again() {
+        let run = |code: i32, locked_tries: u32| {
+            let mut tries = 0;
+            let result = retry_locked(&[0, 0, 0], || {
+                tries += 1;
+                if tries <= locked_tries { Err(std::io::Error::from_raw_os_error(code)) } else { Ok(()) }
+            });
+            (result.is_ok(), tries)
+        };
+        assert_eq!(run(32, 2), (true, 3));
+        assert_eq!(run(33, 99), (false, 4));
+        assert_eq!(run(5, 99), (false, 1));
+    }
+
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_use_stops_the_update_until_it_is_released() {
+        let dir = Scratch::new("in-use");
+        let exe = dir.0.join("victory.exe");
+        std::fs::write(&exe, b"game").unwrap();
+        let held = hold(&exe);
+        let e = format!("{:#}", check_install_folder(&dir.0).unwrap_err());
+        assert!(e.contains("victory.exe is in use"), "{e}");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        check_install_folder(&dir.0).unwrap();
+        release.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_or_read_only_earlier_download_is_left_and_a_new_name_used() {
+        let dir = Scratch::new("download");
+        let old = dir.0.join("ReVIve-AMD-x-1a2b3c4.msi");
+        let create = || create_download(&dir.0, "ReVIve-AMD-x-1a2b3c4.msi").unwrap().1;
+        assert_eq!(create(), old);
+        std::fs::write(&old, b"old").unwrap();
+        assert_ne!(create(), old);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert!(create_download(&dir.0, "../elsewhere.msi").is_err());
+        let held = hold(&old);
+        let new = create();
+        assert!(new != old && new.extension().is_some_and(|x| x == "msi"));
+        drop(held);
+
+        let normal = std::fs::metadata(&old).unwrap().permissions();
+        let mut read_only = normal.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&old, read_only).unwrap();
+        let new = create();
+        std::fs::set_permissions(&old, normal).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+    }
+
+    /// A deny entry on a folder of the test's own (*S-1-1-0: everyone; WD: add files).
+    #[cfg(windows)]
+    #[test]
+    fn a_write_denied_folder_is_named_and_unchanged() {
+        let dir = Scratch::new("denied");
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&dir.0).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        icacls(&["/deny", "*S-1-1-0:(WD)"]);
+        let result = check_install_folder(&dir.0);
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        let e = format!("{:#}", result.unwrap_err());
+        assert!(e.contains("does not let ReVIve write") && e.contains(&dir.0.display().to_string()), "{e}");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

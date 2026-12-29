@@ -219,6 +219,28 @@ impl Module {
         terms.push(at);
     }
 
+    /// Matches a raw view's shift guard in either `Lower::shifted`'s
+    /// `select(off + shift <u shift, off, off + shift)` form ([`Self::select_shift_guard`])
+    /// or the legacy `UMax(orig, orig + shift)` (`dx.op.binary.i32` opcode 39) form,
+    /// returning `(orig, shift)`.
+    pub(super) fn shift_guard_pair(&self, v: V) -> Option<(V, V)> {
+        if let Some((off, sh, ..)) = self.select_shift_guard(v) {
+            return Some((off, sh));
+        }
+        let (x, y) = self.binary_i32_operands(self.op_of(v)?, 39)?;
+        for (orig, sum) in [(x, y), (y, x)] {
+            if let Some(&Op::Bin(Bin::Add, a, b, _)) = self.op_of(sum) {
+                if a == orig {
+                    return Some((orig, b));
+                }
+                if b == orig {
+                    return Some((orig, a));
+                }
+            }
+        }
+        None
+    }
+
     fn heap_address(&self, at: V) -> (Vec<V>, u32, bool, Option<V>, Option<u32>) {
         let clamp = self
             .op_of(at)
@@ -228,27 +250,15 @@ impl Module {
         let mut bias = None;
         let mut tagged_shift = false;
         if clamp.is_some()
-            && let Some((x, y)) = self
-                .op_of(base)
-                .and_then(|op| self.binary_i32_operands(op, 39))
+            && let Some((orig, shift)) = self.shift_guard_pair(base)
         {
-            for (orig, sum) in [(x, y), (y, x)] {
-                if let Some(&Op::Bin(Bin::Add, a, b, _)) = self.op_of(sum)
-                    && (a == orig || b == orig)
-                {
-                    let shift = if a == orig { b } else { a };
-                    if self.unsigned_max(shift, 32, 8) <= CONSTANTS_REACH {
-                        bias = Some(shift);
-                        base = orig;
-                        break;
-                    }
-                    if nextgen_codegen() && self.is_tagged_heap_shift(shift) {
-                        bias = Some(shift);
-                        tagged_shift = true;
-                        base = orig;
-                        break;
-                    }
-                }
+            if self.unsigned_max(shift, 32, 8) <= CONSTANTS_REACH {
+                bias = Some(shift);
+                base = orig;
+            } else if nextgen_codegen() && self.is_tagged_heap_shift(shift) {
+                bias = Some(shift);
+                tagged_shift = true;
+                base = orig;
             }
         }
         let mut terms = Vec::new();
@@ -291,27 +301,11 @@ impl Module {
             let mut base = inner;
             let mut shift_guard = None;
             if allow_shifted
-                && let Some(inner_op) = self.op_of(inner)
-                && let Some((x, y)) = self.binary_i32_operands(inner_op, 39)
+                && let Some((orig, s)) = self.shift_guard_pair(inner)
+                && self.unsigned_max(s, 32, 8) <= CONSTANTS_REACH
             {
-                for (orig, maybe_sum) in [(x, y), (y, x)] {
-                    if let Some(&Op::Bin(Bin::Add, p, q, _)) = self.op_of(maybe_sum) {
-                        let shift = if p == orig {
-                            Some(q)
-                        } else if q == orig {
-                            Some(p)
-                        } else {
-                            None
-                        };
-                        if let Some(s) = shift
-                            && self.unsigned_max(s, 32, 8) <= CONSTANTS_REACH
-                        {
-                            base = orig;
-                            shift_guard = Some(s);
-                            break;
-                        }
-                    }
-                }
+                base = orig;
+                shift_guard = Some(s);
             }
             let mut terms = Vec::new();
             let mut offset = 0u32;
@@ -362,6 +356,48 @@ impl Module {
         }
         terms.sort_unstable();
         Some((terms, offset, false, None, None))
+    }
+
+    /// Final alignment after coalescing and trimming dead lanes. A wider read may
+    /// be bounded as one unit. An aligned offset alone is insufficient on a
+    /// title view that can end in the middle of the read.
+    pub(super) fn wide_raw_alignment(&self, id: u32, width: u32) -> Option<u32> {
+        use crate::emit::shader::{
+            ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+            is_direct_constant_slot,
+        };
+
+        if !matches!(width, 2 | 4) {
+            return None;
+        }
+        let (_, args, _) = self.raw_srv_load(id)?;
+        let [_, handle, at, _, _, align] = args[..] else { return None };
+        if self.int_k(align) != Some((32, 4)) {
+            return None;
+        }
+        let (slot, space, 0) = self.singleton_binding(handle)? else { return None };
+        if space != u64::from(ROOT_CBV_SPACE) {
+            return None;
+        }
+        // The raw byte clamp is itself a multiple of 16. UMin returns one
+        // operand, so proving the other aligned suffices. Keep the clamp in IR.
+        let at = match self.op_of(at).and_then(|op| self.umin_limit(op)) {
+            Some((inner, 0x7fff_ffc0)) => inner,
+            _ => at,
+        };
+        let bytes = 4 * width;
+        match u8::try_from(slot).ok()? {
+            // The list view spans a whole scratch chunk from byte zero (256 B
+            // granularity). The host arrays and page directory have whole rows.
+            SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES | SLOT_MEMORY => {}
+            // Direct constants and promoted root SRVs share registers. Both
+            // back fixed reads with the required bytes, padding short views.
+            // Never infer an unshifted address from a register number alone.
+            r if is_direct_constant_slot(r)
+                && matches!(self.int_k(at), Some((32, k)) if k <= u64::from(65536 - bytes)) => {}
+            _ => return None,
+        }
+        self.low_bits_zero(at, bytes.trailing_zeros(), 8).then_some(bytes)
     }
 
     /// Merges contiguous non-overlapping raw-buffer SRV `rawBufferLoad` calls
@@ -1406,21 +1442,26 @@ mod tests {
         }
     }
 
-    /// The reads of one record of a shifted view with an unbounded index: the title's own
-    /// `UMax` guard is taken apart and the reads merge (as before); `Lower::shifted`'s select
-    /// is not, so nothing merges. With the index bounded and the exact range facts on,
+    /// The reads of one record of a shifted view with an unbounded index: both the title's
+    /// `UMax` guard and `Lower::shifted`'s `select_shift_guard` coalesce into a single 16-byte
+    /// wide load while keeping the 2 GiB clamp (`drop_proven_view_bounds` leaves an unbounded
+    /// index clamped). With the index bounded and the exact range facts on,
     /// `drop_proven_view_bounds` frees the offsets and the reads merge into one 16-byte read at
-    /// the record, guard and bound gone.
+    /// `o + shift`, guard and bound gone.
     #[test]
     fn shifted_record_reads_merge_only_where_their_bounds_are_proven() {
         let (mut m, b, _, _) = shifted_record(0xffff_ffff, false, 4);
         assert!(m.coalesce_raw_loads(false), "the title's UMax: taken apart");
         assert_eq!(raw_loads(&m, b).len(), 1);
         let (mut m, b, _, _) = shifted_record(0xffff_ffff, true, 4);
-        assert!(!m.coalesce_raw_loads(false), "Lower::shifted's select: left alone");
-        assert_eq!(raw_loads(&m, b).len(), 4);
         m.set_exact_ranges(true);
         assert!(!m.drop_proven_view_bounds(), "an index of 2^32 values: nothing proven");
+        assert!(m.coalesce_raw_loads(false), "Lower::shifted's select: coalesced with clamp intact");
+        let loads = raw_loads(&m, b);
+        assert_eq!(loads.len(), 1);
+        let (_, args, _) = m.raw_srv_load(loads[0]).unwrap();
+        assert_eq!(m.int_k(args[4]), Some((8, 15)), "4 dwords");
+        assert!(matches!(m.op_of(args[2]), Some(Op::Call(..))), "unbounded index keeps 2 GiB UMin");
         let (mut m, b, _, _) = shifted_record(0xffff, true, 4);
         assert!(!m.drop_proven_view_bounds(), "without the switch: nothing");
         m.set_exact_ranges(true);
@@ -1432,5 +1473,108 @@ mod tests {
         let (_, args, _) = m.raw_srv_load(loads[0]).unwrap();
         assert_eq!(m.int_k(args[4]), Some((8, 15)), "4 dwords");
         assert!(matches!(m.op_of(args[2]), Some(Op::Bin(Bin::Add, ..))), "at o + shift, no bound");
+    }
+
+    #[test]
+    fn select_shift_guard_coalesces_4_contiguous_raw_loads_on_bound_and_heap_srvs() {
+        // 1. Bound SRV with `o + 4*k` dynamic offsets (before `share_view_shift_bounds` runs).
+        for use_heap in [false, true] {
+            let mut m = Module::default();
+            let void = m.void();
+            let sig = m.func_ty(void, vec![]);
+            m.function("main", sig, None, true);
+            let b = m.new_block();
+            let (i1t, i8t, i32t) = (m.int(1), m.int(8), m.int(32));
+            let i8p = m.ptr(i8t);
+            let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+            let res_bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let res_props_t = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret_t = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let tid_sig = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(tid_sig);
+            let tid_fn = m.function("dx.op.threadId.i32", tid_sig, Some(Attr::ReadNone), false);
+            let bin_sig = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            m.ptr(bin_sig);
+            let bin_fn = m.function("dx.op.binary.i32", bin_sig, Some(Attr::ReadNone), false);
+            let ann_sig = m.func_ty(handle_t, vec![i32t, handle_t, res_props_t]);
+            m.ptr(ann_sig);
+            let ann_fn = m.function("dx.op.annotateHandle", ann_sig, Some(Attr::ReadNone), false);
+            let raw_sig = m.func_ty(res_ret_t, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+            m.ptr(raw_sig);
+            let raw_fn = m.function("dx.op.rawBufferLoad.i32", raw_sig, Some(Attr::ReadOnly), false);
+
+            let (op93, op216, op139) = (m.i32(93), m.i32(216), m.i32(139));
+            let (k0, k1, k4, k11, k12, k40, bound) = (
+                m.i32(0),
+                m.i32(1),
+                m.i32(4),
+                m.i32(11),
+                m.i32(12),
+                m.i32(40),
+                m.i32(0x7fff_ffc0),
+            );
+            let no = m.bool(false);
+            let h_raw = if use_heap {
+                let heap_sig = m.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+                m.ptr(heap_sig);
+                let heap_fn =
+                    m.function("dx.op.createHandleFromHeap", heap_sig, Some(Attr::ReadNone), false);
+                let op218 = m.i32(218);
+                m.call(b, heap_fn, vec![op218, k1, no, no])
+            } else {
+                let bind_sig = m.func_ty(handle_t, vec![i32t, res_bind_t, i32t, i1t]);
+                m.ptr(bind_sig);
+                let bind_fn = m.function(
+                    "dx.op.createHandleFromBinding",
+                    bind_sig,
+                    Some(Attr::ReadNone),
+                    false,
+                );
+                let k128 = m.i32(128);
+                let srv = m.i8(0);
+                let res_bind = m.aggregate(res_bind_t, &[k128, k128, k1, srv]);
+                let op217 = m.i32(217);
+                m.call(b, bind_fn, vec![op217, res_bind, k128, no])
+            };
+            let props = m.aggregate(res_props_t, &[k11, k0]);
+            let h = m.call(b, ann_fn, vec![op216, h_raw, props]);
+
+            let x = m.call(b, tid_fn, vec![op93, k0]);
+            let y = m.call(b, tid_fn, vec![op93, k1]);
+            let base = m.bin(b, Bin::Shl, x, k4);
+            let shift = m.bin(b, Bin::And, y, k12);
+            let (undef, mask1) = (m.undef(i32t), m.i8(1));
+            let mut acc = None;
+            for k in 0..4u32 {
+                let kk = m.i32(4 * k);
+                let off = if k == 0 {
+                    base
+                } else {
+                    m.bin(b, Bin::Add, base, kk)
+                };
+                let biased = m.bin(b, Bin::Add, off, shift);
+                let wrapped = m.cmp(b, pred::IULT, biased, shift);
+                let guard = m.select(b, wrapped, off, biased);
+                assert_eq!(m.shift_guard_pair(guard), Some((off, shift)));
+                let clamped = m.call(b, bin_fn, vec![k40, guard, bound]);
+                let ld = m.call(b, raw_fn, vec![op139, h, clamped, undef, mask1, k4]);
+                let e = m.extract(b, ld, 0);
+                acc = Some(match acc {
+                    None => e,
+                    Some(prev) => m.bin(b, Bin::Add, prev, e),
+                });
+            }
+            let wsig = m.func_ty(void, vec![i32t]);
+            m.ptr(wsig);
+            let sink = m.function("dx.op.storeOutput.i32", wsig, Some(Attr::NoUnwind), false);
+            m.call(b, sink, vec![acc.unwrap()]);
+            m.terminate(b, Term::Ret);
+
+            assert!(m.coalesce_raw_loads(false), "use_heap={use_heap}");
+            let loads = raw_loads(&m, b);
+            assert_eq!(loads.len(), 1, "4 shifted scalar loads coalesce into 1 wide load (use_heap={use_heap})");
+            let (_, args, _) = m.raw_srv_load(loads[0]).unwrap();
+            assert_eq!(m.int_k(args[4]), Some((8, 15)), "coalesced mask = 0b1111 (4 dwords)");
+        }
     }
 }

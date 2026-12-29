@@ -52,6 +52,7 @@ use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -193,6 +194,7 @@ pub(crate) fn mapped(
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
+            exposure::mapped(resource as usize);
             Some(address as *mut u8)
         }
         Err(why) => {
@@ -247,7 +249,7 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
-        let (mut there, mut back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (mut there, mut back) = crate::barriers::bracket_readback(copy);
         if last.is_compute() {
             crate::barriers::sanitize_compute_textures(&mut there);
             crate::barriers::sanitize_compute_textures(&mut back);

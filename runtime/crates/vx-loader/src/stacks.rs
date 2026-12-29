@@ -103,6 +103,10 @@ pub fn dump_stacks() {
 
 /// The process's threads but `me`.
 pub(crate) fn thread_ids(me: u32) -> Vec<u32> {
+    if let Some(mut ids) = vx_core::own_threads::ids() {
+        ids.retain(|&id| id != me);
+        return ids;
+    }
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (process, snapshot) = unsafe { (GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
     if snapshot == INVALID_HANDLE_VALUE {

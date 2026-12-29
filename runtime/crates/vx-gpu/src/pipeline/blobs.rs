@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -319,11 +319,26 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// (`super::created::save`), records newly discovered pipeline seeds in the
+/// run log, and persists the warm manifest.
 pub(crate) fn save_created() {
     match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+        Some(Ok((new, listed))) => {
+            LAST_CATALOGUE_TOTAL.store(listed as u64, Relaxed);
+            if new > 0 {
+                let total_new = NEW_CREATED_RUN.fetch_add(new as u64, Relaxed) + new as u64;
+                let (waited_pipelines, longest_wait_ms) = super::waited::live_stall_summary();
+                tracing::info!(
+                    new,
+                    listed,
+                    new_pipelines = total_new,
+                    catalogue_pipelines = listed,
+                    waited_pipelines,
+                    longest_wait_ms,
+                    "pipeline creations: listed for the next start"
+                );
+                super::waited::flush_session_seeds(total_new, listed as u64);
+            }
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
@@ -452,6 +467,7 @@ pub(crate) fn removal_note() -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    CODE_BYTES.set(code.iter().map(|part| part.len()).sum());
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
@@ -563,6 +579,59 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The bytes of shader code the pipeline last named on this thread
+    /// ([`name`]) is made from: what its compile is reckoned by
+    /// (`super::compile_room`).
+    static CODE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The blobs still to be asked for on this thread ([`Unkept`]); `None`
+    /// while none is put off.
+    static UNKEPT: std::cell::RefCell<Option<Vec<KeepLater>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Asks the host for a made pipeline's blob and keeps it.
+type KeepLater = Box<dyn FnOnce()>;
+
+/// While it lives, what a pipeline compiled on this thread leaves for later
+/// runs (`GetCachedBlob`, its compression and hash, the writer's queue) is
+/// put off: a draw that waits for the pipeline has it before that work, not
+/// after ([`Pending::make_with`](super::make)). Done when it is dropped, also
+/// if the making unwinds, or by [`Unkept::keep`].
+pub(crate) struct Unkept(());
+
+impl Unkept {
+    pub(crate) fn begin() -> Unkept {
+        UNKEPT.set(Some(Vec::new()));
+        Unkept(())
+    }
+
+    /// Does what was put off so far, now.
+    pub(crate) fn keep(&self) {
+        // Taken out first: nothing below is to find it borrowed.
+        let later = UNKEPT.with_borrow_mut(|unkept| unkept.as_mut().map(std::mem::take));
+        later.into_iter().flatten().for_each(|keep| keep());
+    }
+}
+
+impl Drop for Unkept {
+    fn drop(&mut self) {
+        self.keep();
+        UNKEPT.set(None);
+    }
+}
+
+/// Runs `keep` when the pipeline is published ([`Unkept`]), or now if
+/// nothing on this thread publishes one.
+fn once_published(keep: impl FnOnce() + 'static) {
+    let now = UNKEPT.with_borrow_mut(|unkept| match unkept {
+        Some(later) => {
+            later.push(Box::new(keep));
+            None
+        }
+        None => Some(keep),
+    });
+    if let Some(keep) = now {
+        keep();
+    }
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -783,21 +852,44 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+/// its blob then queued for the writer: once the pipeline is published where
+/// the caller says when that is ([`Unkept`]), else before this returns.
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_with(store(), name, kind, create, |store, pso: &ID3D12PipelineState, replace| {
+        let (pso, name) = (pso.clone(), name.to_owned());
+        once_published(move || keep_compiled(store, pso, name, replace));
+    })
 }
 
+/// [`pipeline`] in a store of its own, its blob from `cached_blob` and kept
+/// before this returns.
+#[cfg(test)]
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+) -> windows::core::Result<T> {
+    pipeline_with(store, name, kind, create, |store, pso, replace| {
+        if let Some(blob) = blob_of(|| cached_blob(pso)) {
+            keep(store, name, blob, replace);
+        }
+    })
+}
+
+/// [`pipeline`] in `store`: one made without a blob is given to `keep`, with
+/// whether its blob replaces the one there.
+fn pipeline_with<'s, T>(
+    store: Option<&'s Store>,
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    keep: impl FnOnce(&'s Store, &T, bool),
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && !warm_from_blobs() && store.is_some_and(|store| store.on_disk(name)) {
@@ -857,12 +949,15 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    // Held until the driver has answered.
+    let room = super::compile_room::enter(KINDS[kind], CODE_BYTES.get());
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
         split::time(Step::Driver, || create(None))?
     };
     let driver = created.elapsed();
+    drop(room);
     #[cfg(windows)]
     crate::host::drivercache::uncached_pipeline_created();
     COUNTS.without[kind].add(driver);
@@ -875,24 +970,60 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store else { return Ok(pso) };
+    if let Some(store) = store {
+        keep(store, &pso, replace);
+    }
+    Ok(pso)
+}
+
+/// The blob `cached_blob` has the host give for a pipeline just made; `None`
+/// (counted, the first said) if it gives none.
+fn blob_of(cached_blob: impl FnOnce() -> windows::core::Result<Arc<[u8]>>) -> Option<Arc<[u8]>> {
     let asked = Instant::now();
     let getting = vx_tracy::zone!("pipeline blob: get from the host");
-    let blob = split::time(Step::Blob, || cached_blob(&pso));
+    let blob = split::time(Step::Blob, cached_blob);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => Some(blob),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
+            None
         }
         Err(e) => {
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }
+            None
         }
     }
-    Ok(pso)
+}
+
+/// Keeps the blob of `pso`, just compiled. One of the title's threads
+/// ([`in_play`]) leaves all of it to the writer: it has a frame to go on with.
+fn keep_compiled(store: &Store, pso: ID3D12PipelineState, name: String, replace: bool) {
+    if IN_PLAY_NOW.get()
+        && let Some(pack) = &store.pack
+    {
+        // Counted as queued from now, so that the end of the run waits for it.
+        note_queued();
+        let job =
+            Job::Compiled { pack: pack.clone(), pending: store.pending.clone(), pso, name, replace };
+        if !send(job) {
+            COUNTS.write_failed.fetch_add(1, Relaxed);
+            COUNTS.queue.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        return;
+    }
+    if let Some(blob) = blob_of(|| cached_blob(&pso)) {
+        keep(store, &name, blob, replace);
+    }
+}
+
+/// Counts one more entry for the writer.
+fn note_queued() {
+    let queued = COUNTS.queue.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    COUNTS.queue_peak.fetch_max(queued, Relaxed);
 }
 
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
@@ -921,8 +1052,69 @@ enum Job {
         encoded: Arc<[u8]>,
         replace: bool,
     },
+    /// A pipeline one of the title's threads compiled, its blob not asked for
+    /// yet ([`keep_compiled`]): the writer does, and then takes its entry.
+    Compiled {
+        pack: Arc<pack::Pack>,
+        pending: Arc<Pending>,
+        pso: ID3D12PipelineState,
+        name: String,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// Durably syncs `pack.data` -> `pack.index` and flushes the warm manifest.
+    Checkpoint(Option<Sender<()>>),
+}
+
+/// Incremental durability cadence on the background blob writer thread:
+/// syncs `pack.data` before `pack.index` (and flushes `warm-manifest-v1.bin`
+/// during offline preparation) every `AUTO_SYNC_BLOBS` newly written blobs or
+/// after `AUTO_SYNC_INTERVAL`, bounding crash/TDR loss to a few seconds.
+pub(crate) const AUTO_SYNC_BLOBS: u64 = 256;
+pub(crate) const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+
+static CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
+static NEW_CREATED_RUN: AtomicU64 = AtomicU64::new(0);
+static LAST_CATALOGUE_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn writer_sync_due(unsynced: u64, elapsed: Duration) -> bool {
+    unsynced >= AUTO_SYNC_BLOBS || (unsynced > 0 && elapsed >= AUTO_SYNC_INTERVAL)
+}
+
+pub(crate) fn written_count() -> u64 {
+    COUNTS.written.load(Relaxed)
+}
+
+pub(crate) fn checkpoints() -> u64 {
+    CHECKPOINTS.load(Relaxed)
+}
+
+pub(crate) fn new_created_this_run() -> u64 {
+    NEW_CREATED_RUN.load(Relaxed)
+}
+
+pub(crate) fn last_catalogue_total() -> u64 {
+    LAST_CATALOGUE_TOTAL.load(Relaxed)
+}
+
+/// Queues a non-blocking durable checkpoint on the blob writer thread.
+pub(crate) fn request_checkpoint() {
+    let _ = send(Job::Checkpoint(None));
+}
+
+/// Flushes queued blob writes, syncs `pack.data` -> `pack.index`, and writes
+/// `warm-manifest-v1.bin`, waiting up to `timeout`.
+pub(crate) fn checkpoint_sync(timeout: Duration) -> bool {
+    if store().and_then(|s| s.pack.as_ref()).is_none() {
+        let _ = super::manifest::flush();
+        return true;
+    }
+    let (tx, rx) = unbounded();
+    if !send(Job::Checkpoint(Some(tx))) {
+        return false;
+    }
+    rx.recv_timeout(timeout).is_ok()
 }
 
 fn encode_full(blob: &[u8]) -> Arc<[u8]> {
@@ -947,8 +1139,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let encoded = encode_full(&blob);
     // Increment `COUNTS.queue` before inserting into `store.pending` so
     // `read()`'s lock-free `COUNTS.queue > 0` check never misses a pending blob.
-    let queued = COUNTS.queue.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    COUNTS.queue_peak.fetch_max(queued, Relaxed);
+    note_queued();
     {
         let mut pending = store.pending.lock();
         pending.insert(name.to_owned(), blob.clone());
@@ -957,18 +1148,29 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         pack: pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
-        blob,
+        blob: blob.clone(),
         encoded,
         replace,
     }) {
-        store.pending.lock().remove(name);
+        // A missing/disconnected writer must fail offline preparation too.
+        COUNTS.write_failed.fetch_add(1, Relaxed);
+        let mut pending = store.pending.lock();
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &blob)) {
+            pending.remove(name);
+        }
         COUNTS.queue.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
+    COUNTS.queue.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A separate preparation process must not report a successful disk warm-up
+/// after a driver or filesystem error.
+pub(super) fn write_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since
@@ -993,7 +1195,7 @@ fn forget_batch(batch: &[(Arc<Pending>, String, Arc<[u8]>, Arc<[u8]>, bool)]) {
             i += 1;
         }
         drop(pending);
-        COUNTS.queue.fetch_sub(removed, Relaxed);
+        COUNTS.queue.fetch_sub(removed, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1011,6 +1213,49 @@ fn send(job: Job) -> bool {
             super::make::lower_background_thread_priority();
             let mut pinned_for_play = false;
             let mut bufs = pack::WriteBuffers::new();
+            let mut active_pack: Option<Arc<pack::Pack>> = None;
+            let mut unsynced: u64 = 0;
+            let mut last_sync = Instant::now();
+            let flush_checkpoint = |pack: Option<&pack::Pack>,
+                                    unsynced: &mut u64,
+                                    last_sync: &mut Instant,
+                                    force_manifest: bool| {
+                let mut synced = false;
+                if let Some(pack) = pack
+                    && (*unsynced > 0 || force_manifest)
+                {
+                    match pack.sync() {
+                        Ok(()) => {
+                            if *unsynced > 0 {
+                                synced = true;
+                            }
+                        }
+                        Err(e) => {
+                            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                                tracing::warn!(
+                                    error = %e,
+                                    dir = %pack.dir().display(),
+                                    "pipeline blobs: checkpoint sync failed"
+                                );
+                            }
+                        }
+                    }
+                    *unsynced = 0;
+                }
+                if force_manifest || super::make::is_preload_run() || !super::make::holding_input() {
+                    match super::manifest::flush() {
+                        Some(Ok(_)) => synced = true,
+                        Some(Err(e)) => {
+                            tracing::warn!(error = %e, "pipeline warm manifest: checkpoint save failed")
+                        }
+                        None => {}
+                    }
+                }
+                *last_sync = Instant::now();
+                if synced {
+                    CHECKPOINTS.fetch_add(1, Relaxed);
+                }
+            };
             let mut next_job = jobs.recv().ok();
             while let Some(job) = next_job.take() {
                 if !pinned_for_play && !super::make::holding_input() {
@@ -1036,17 +1281,60 @@ fn send(job: Job) -> bool {
                                 Err(_) => break,
                             }
                         }
-                        write_batch(&pack, &batch, &mut bufs);
+                        let written = write_batch(&pack, &batch, &mut bufs);
                         forget_batch(&batch);
+                        if written > 0 {
+                            if active_pack.as_ref().is_some_and(|prev| !Arc::ptr_eq(prev, &pack)) {
+                                flush_checkpoint(active_pack.as_deref(), &mut unsynced, &mut last_sync, false);
+                            }
+                            active_pack = Some(pack);
+                            unsynced += written;
+                        }
+                        if writer_sync_due(unsynced, last_sync.elapsed()) {
+                            flush_checkpoint(active_pack.as_deref(), &mut unsynced, &mut last_sync, false);
+                        }
+                    }
+                    Job::Compiled { pack, pending, pso, name, replace } => {
+                        if let Some(blob) = blob_of(|| cached_blob(&pso)) {
+                            let encoded = encode_full(&blob);
+                            pending.lock().insert(name.clone(), blob.clone());
+                            next_job = Some(Job::Entry { pack, pending, name, blob, encoded, replace });
+                        } else {
+                            COUNTS.queue.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
                     }
+                    Job::Checkpoint(ack) => {
+                        let target = active_pack
+                            .as_deref()
+                            .or_else(|| store().and_then(|s| s.pack.as_deref()));
+                        flush_checkpoint(target, &mut unsynced, &mut last_sync, true);
+                        if let Some(ack) = ack {
+                            let _ = ack.send(());
+                        }
+                    }
                 }
                 if next_job.is_none() {
-                    next_job = jobs.recv().ok();
+                    if unsynced > 0 {
+                        let wait = AUTO_SYNC_INTERVAL.saturating_sub(last_sync.elapsed());
+                        match jobs.recv_timeout(wait) {
+                            Ok(j) => next_job = Some(j),
+                            Err(RecvTimeoutError::Timeout) => {
+                                flush_checkpoint(active_pack.as_deref(), &mut unsynced, &mut last_sync, false);
+                                next_job = jobs.recv().ok();
+                            }
+                            Err(RecvTimeoutError::Disconnected) => next_job = None,
+                        }
+                    } else {
+                        next_job = jobs.recv().ok();
+                    }
                 }
+            }
+            if unsynced > 0 {
+                flush_checkpoint(active_pack.as_deref(), &mut unsynced, &mut last_sync, true);
             }
         });
         match spawned {
@@ -1060,12 +1348,13 @@ fn send(job: Job) -> bool {
     writer.as_ref().is_some_and(|sender| sender.send(job).is_ok())
 }
 
-/// Appends a batch of queued entries to `pack` on the writer thread.
+/// Appends a batch of queued entries to `pack` on the writer thread, returning
+/// how many entries were newly persisted.
 fn write_batch(
     pack: &pack::Pack,
     batch: &[(Arc<Pending>, String, Arc<[u8]>, Arc<[u8]>, bool)],
     bufs: &mut pack::WriteBuffers,
-) {
+) -> u64 {
     let _zone = vx_tracy::zone!("pipeline blob: write");
     let began = Instant::now();
     let entries: Vec<pack::PendingWrite<'_>> = batch
@@ -1082,13 +1371,15 @@ fn write_batch(
             COUNTS.write.add(began.elapsed());
             COUNTS.written.fetch_add(written, Relaxed);
             COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+            written
         }
-        Ok(_) => {}
+        Ok(_) => 0,
         Err(e) => {
             COUNTS.write.add(began.elapsed());
             if COUNTS.write_failed.fetch_add(batch.len() as u64, Relaxed) == 0 {
                 tracing::warn!(error = %e, dir = %pack.dir().display(), "pipeline blobs: an entry was not written");
             }
+            0
         }
     }
 }
@@ -1164,6 +1455,7 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    let _ = checkpoint_sync(Duration::from_millis(500));
     say("the end");
 }
 

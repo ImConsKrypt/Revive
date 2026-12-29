@@ -179,29 +179,34 @@ fn end_other_threads(keep: &[u32]) {
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     let mut ended = std::collections::HashSet::new();
     loop {
-        // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let mut entry = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..std::mem::zeroed()
-            };
-            let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
-                {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
+        let others: Vec<u32> = if let Some(mut ids) = vx_core::own_threads::ids() {
+            ids.retain(|&id| id != me && !keep.contains(&id));
             ids
+        } else {
+            // SAFETY: a snapshot of every thread, walked with a sized entry.
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot == INVALID_HANDLE_VALUE {
+                    break;
+                }
+                let mut entry = THREADENTRY32 {
+                    dwSize: size_of::<THREADENTRY32>() as u32,
+                    ..std::mem::zeroed()
+                };
+                let mut ids = Vec::new();
+                let mut more = Thread32First(snapshot, &mut entry) != 0;
+                while more {
+                    if entry.th32OwnerProcessID == process
+                        && entry.th32ThreadID != me
+                        && !keep.contains(&entry.th32ThreadID)
+                    {
+                        ids.push(entry.th32ThreadID);
+                    }
+                    more = Thread32Next(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+                ids
+            }
         };
         let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
         if new.is_empty() {

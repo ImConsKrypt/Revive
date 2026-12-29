@@ -4,6 +4,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(crate) mod ray_scene;
+pub(crate) mod screen_textures;
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`vx_game::hooks::Hooks::constant_alignments`): a table's
@@ -120,6 +123,43 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
 }
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Verify all sites before touching any of them, including bytes outside the
+/// instructions the loader rechecks. Offsets refer to retail 1.0.2.1 only.
+///
+/// # Safety
+/// `base` maps the image identified by its original hash. The specified retail
+/// sites are readable and no thread is changing the image during installation.
+unsafe fn retail_sites(hash: &str, base: usize, size: usize, sites: &[(usize, &[u8])]) -> bool {
+    if !hash.eq_ignore_ascii_case(RETAIL_BUILD) || base == 0 || base.checked_add(size).is_none() {
+        return false;
+    }
+    for &(rva, bytes) in sites {
+        if rva.checked_add(bytes.len()).is_none_or(|end| end > size) {
+            return false;
+        }
+        // SAFETY: the exact build and extent have been checked above.
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes {
+            tracing::warn!("hook: unexpected retail bytes at title+{rva:#x}");
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn retail_sites_require_the_whole_hash_extent_and_every_byte() {
+    let image = [0xAAu8, 0xBB, 0xCC];
+    let base = image.as_ptr() as usize;
+    let sites: &[(usize, &[u8])] = &[(0, &[0xAA]), (1, &[0xBB, 0xCC])];
+    // SAFETY: local three-byte fixture. Every accepted site lies inside it.
+    unsafe {
+        assert!(retail_sites(RETAIL_BUILD, base, 3, sites));
+        assert!(!retail_sites(&RETAIL_BUILD[..16], base, 3, sites));
+        assert!(!retail_sites(RETAIL_BUILD, base, 2, sites));
+        assert!(!retail_sites(RETAIL_BUILD, base, 3, &[(0, &[0xAA]), (2, &[0xCD])]));
+    }
+}
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -1367,6 +1407,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     vx_hle::reflex::frame_posted(token);
     vx_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    crate::title_ends::frame();
     original(token)
 }
 

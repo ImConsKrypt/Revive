@@ -564,7 +564,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    let upscaler = Upscaler { handle: context, gap: false };
+    let upscaler = Upscaler { handle: context, gap: true };
     (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(upscaler) })) }, ffx::OK)
 }
 
@@ -639,6 +639,18 @@ fn missing_mask(present: [bool; RESOURCE_COUNT]) -> u8 {
     mask
 }
 
+/// Bitmask of the optional inputs (exposure 3, reactive 4, transparency 5) the
+/// title names with an unsupported `FfxApiResourceState`: the dispatch runs
+/// without them. Asked of every named one before its host copy is, so a write
+/// or unknown bit beside the compute read, or a format alias, does not pass
+/// unseen and a dropped input records no copy.
+#[inline]
+fn unsupported_optional_mask(states: [u32; RESOURCE_COUNT], is_named: [bool; RESOURCE_COUNT]) -> u8 {
+    (3..=5)
+        .filter(|&i| is_named[i] && ffx::texture_legacy_state(states[i]).is_none())
+        .fold(0, |mask, i| mask | 1 << i)
+}
+
 /// Plan of resource state transitions required around an FSR dispatch,
 /// computed entirely on the stack with zero heap allocations.
 struct TransitionPlan {
@@ -647,12 +659,10 @@ struct TransitionPlan {
     len: usize,
     /// Bitmask of slots whose `FfxApiResource::state` should be updated to `needs(i)`.
     moved_mask: u8,
-    /// Bitmask of optional slots (exposure/reactive/transparency) skipped because
-    /// the title gave an invalid/unsupported `FfxApiResourceState`.
-    dropped_optional_mask: u8,
 }
 
 impl TransitionPlan {
+    /// `has_host` is false for the slots of [`unsupported_optional_mask`].
     #[inline]
     fn compute(
         states: [u32; RESOURCE_COUNT],
@@ -663,7 +673,6 @@ impl TransitionPlan {
             entries: [(0, 0, 0); RESOURCE_COUNT],
             len: 0,
             moved_mask: 0,
-            dropped_optional_mask: 0,
         };
         for i in 0..RESOURCE_COUNT {
             if !has_host[i] {
@@ -680,21 +689,7 @@ impl TransitionPlan {
                 plan.moved_mask |= 1 << i;
                 continue;
             }
-            // Optional inputs (3=exposure, 4=reactive, 5=transparency) validate
-            // their source state strictly so malformed bits never emit broken barriers.
-            let is_optional = matches!(i, 3..=5);
-            let from = if is_optional {
-                match ffx::texture_legacy_state(states[i]) {
-                    Some(valid) => valid,
-                    None => {
-                        plan.dropped_optional_mask |= 1 << i;
-                        continue;
-                    }
-                }
-            } else {
-                ffx::legacy_state(states[i])
-            };
-            plan.entries[plan.len] = (i, from, ffx::legacy_state(need));
+            plan.entries[plan.len] = (i, ffx::legacy_state(states[i]), ffx::legacy_state(need));
             plan.len += 1;
             plan.moved_mask |= 1 << i;
         }
@@ -719,8 +714,14 @@ struct BarrierRoute {
 }
 
 impl BarrierRoute {
+    /// `title_only(slot, from_layout)`: the host texture is not in the layout
+    /// the title states, so only `title_transition` may move it.
     #[inline]
-    fn from_plan(plan: &TransitionPlan, raw_handles: [usize; RESOURCE_COUNT]) -> Self {
+    fn from_plan(
+        plan: &TransitionPlan,
+        raw_handles: [usize; RESOURCE_COUNT],
+        title_only: impl Fn(usize, u32) -> bool,
+    ) -> Self {
         let mut route = Self {
             batched: [(0, 0); RESOURCE_COUNT],
             batched_len: 0,
@@ -748,6 +749,7 @@ impl BarrierRoute {
                 && raw != 0
                 && from_layout != crate::barriers::LAYOUT_COMMON
                 && from_layout != crate::barriers::LAYOUT_UNDEFINED
+                && !title_only(i, from_layout)
             {
                 route.batched[route.batched_len] = (i, from_layout);
                 route.batched_len += 1;
@@ -805,22 +807,34 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Time the dispatch as its own zone in the `VICTORYX_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
+        let states = title.resources.map(|r| r.state);
+        let dropped = unsupported_optional_mask(states, named.map(|n| !n.is_null()));
+        if dropped != 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    mask = format_args!("{dropped:#x}"),
+                    "FSR: skipped optional input(s) with unsupported FfxApiResourceState (said once)"
+                );
+            }
+        }
         // Resolve host resources (including any format-alias copies) BEFORE
         // emitting state transitions (`VGLALALA/vodka-rdna` `20b03d55`) so
         // aliased inputs (e.g. reactive mask / motion vectors) are copied before
         // entering `COMPUTE_READ`. Zero heap allocations via fixed stack arrays.
         let mut host: [Option<&ID3D12Resource>; RESOURCE_COUNT] = [None; RESOURCE_COUNT];
-        let mut has_host = [false; RESOURCE_COUNT];
         let mut is_alias = [false; RESOURCE_COUNT];
         for i in 0..RESOURCE_COUNT {
-            if !named[i].is_null() {
-                is_alias[i] = crate::resource::alias_of(named[i]).is_some();
-                host[i] = match i {
-                    OUTPUT => crate::dlss::output_resource(list, named[i]),
-                    _ => crate::dlss::input_resource(list, named[i]),
-                };
-                has_host[i] = host[i].is_some() && crate::resource::host_side(named[i]).is_some();
+            if named[i].is_null() || dropped & (1 << i) != 0 {
+                continue;
             }
+            // The alias is looked up once, for the copy and for the plan.
+            let source = crate::resource::alias_of(named[i]);
+            is_alias[i] = source.is_some();
+            host[i] = match i {
+                OUTPUT => crate::dlss::output_resource(list, named[i]),
+                _ => crate::dlss::resolved_input(list, named[i], source),
+            };
         }
         let present = host.map(|h| h.is_some());
         let miss = missing_mask(present);
@@ -839,24 +853,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::dlssfg::missed_upscale(Some(title_list));
             return;
         }
-        let states = title.resources.map(|r| r.state);
-        let plan = TransitionPlan::compute(states, has_host, is_alias);
-        if plan.dropped_optional_mask != 0 {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Relaxed) {
-                tracing::warn!(
-                    mask = format_args!("{:#x}", plan.dropped_optional_mask),
-                    "FSR: skipped optional input(s) with unsupported FfxApiResourceState (said once)"
-                );
-            }
-        }
+        let plan = TransitionPlan::compute(states, present, is_alias);
         // Emit targeted batched Enhanced Barriers (`barriers::around` -> exact
         // layout sync/access, zero `SYNC_ALL / ACCESS_COMMON` full-GPU drains)
         // for standard input layout transitions (such as reactive & transparency
         // masks left in UAV layout), falling back to `title_transition` only
         // for uncommon/output/common transitions. Deduplicated by host resource.
         let raw_handles = host.map(|h| h.map_or(0, |r| r.as_raw() as usize));
-        let route = BarrierRoute::from_plan(&plan, raw_handles);
+        // A depth texture's unordered access is its twin's, and a texture of
+        // the layer's own was moved by its use above (`HostList::own_use`): a
+        // barrier out of the title's layout would be invalid on either.
+        let route = BarrierRoute::from_plan(&plan, raw_handles, |i, from_layout| {
+            (from_layout == crate::barriers::LAYOUT_UNORDERED_ACCESS && crate::resource::depth_and_unordered(named[i]))
+                || crate::resource::host_copy(named[i]).is_some_and(|copy| copy.rest().is_some())
+        });
         // Pack targeted barriers into inline stack arrays (zero heap allocations).
         let mut before_arr: [std::mem::MaybeUninit<crate::barriers::Texture>; RESOURCE_COUNT] =
             [const { std::mem::MaybeUninit::uninit() }; RESOURCE_COUNT];
@@ -891,10 +901,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         d.header.next = std::ptr::null_mut();
         d.command_list = list.list.as_raw();
         for (i, resource) in d.resources.iter_mut().enumerate() {
-            if (plan.dropped_optional_mask & (1 << i)) != 0 {
-                *resource = ffx::Resource::NONE;
-                continue;
-            }
             let need = if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
             let stated = if (plan.moved_mask & (1 << i)) != 0 { need } else { title.resources[i].state };
             *resource = match host[i] {
@@ -922,6 +928,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
+        crate::native_denoiser::on_dispatch(runtime.library.name(), d.render);
         crate::cardzones::own(list, card_name(runtime.library));
         let sharpness = crate::sharpen::strength();
         d.sharpen = u8::from(sharpness > 0.0);
@@ -941,6 +948,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 unsafe { (api.dispatch)(handle, &d.header) }
             })
         };
+        // Give the optional pass the title's original states before restoring
+        // layouts. The rewritten FFX descriptions alone cannot prove them.
+        if result == ffx::OK && runtime.library == ffx::Library::Amd && crate::mochi::enabled()
+            && let (Some(output), Some(depth), Some(motion)) = (host[OUTPUT], host[1], host[2])
+        {
+            crate::mochi::record(list, crate::mochi::Pass {
+                context: std::ptr::from_ref(ctx) as usize,
+                target: named[OUTPUT],
+                states: [states[1], states[2], states[OUTPUT]],
+                inputs_aliased: is_alias[1] || is_alias[2],
+                output,
+                depth,
+                motion,
+                render: d.render,
+                display: d.upscale,
+                vector_scale: d.vectors_scale,
+                pre_exposure: d.pre_exposure,
+                flags: ctx_flags,
+                reset,
+            });
+        }
         if batch_len > 0 {
             // SAFETY: indices `0..batch_len` were initialized above.
             let slice = unsafe { std::slice::from_raw_parts_mut(after_arr.as_mut_ptr().cast(), batch_len) };
@@ -1110,9 +1138,34 @@ mod tests {
     }
 
     #[test]
-    fn transition_plan_skips_aliases_and_rejects_malformed_optional_states() {
+    fn unsupported_optional_states_are_dropped_despite_a_compute_read_bit() {
+        const READ: u32 = ffx::STATE_COMPUTE_READ;
+        let mask = |states: [u32; 3], named: [bool; 3]| {
+            let mut all = [0; RESOURCE_COUNT];
+            let mut is_named = [true; RESOURCE_COUNT];
+            all[3..6].copy_from_slice(&states);
+            is_named[3..6].copy_from_slice(&named);
+            // (The states of 0 in the required slots are never judged here.)
+            unsupported_optional_mask(all, is_named)
+        };
+        // Compute read beside a write, common, unknown or no-texture bit.
+        for bad in [0, READ | 1 << 1, READ | 1 << 0, READ | 1 << 5, READ | 1 << 6, READ | 1 << 8, READ | 1 << 9, READ | 1 << 31] {
+            assert_eq!(mask([READ, bad, READ], [true; 3]), 1 << 4, "{bad:#x}");
+            assert_eq!(mask([bad; 3], [true; 3]), 0b0011_1000, "{bad:#x}");
+            // One the title does not name has no state to judge.
+            assert_eq!(mask([bad; 3], [false; 3]), 0, "{bad:#x}");
+        }
+        // Reads combine, and lone write layouts are moved by the plan.
+        for good in [READ, READ | 1 << 3, READ | 1 << 4, 1 << 3, 1 << 0, 1 << 1, 1 << 5, 1 << 8, 1 << 9] {
+            assert_eq!(mask([good; 3], [true; 3]), 0, "{good:#x}");
+        }
+    }
+
+    #[test]
+    fn transition_plan_skips_aliases_and_dropped_optional_inputs() {
         // Color(0), Depth(1), MV(2) already in COMPUTE_READ; Exposure(3) null;
-        // Reactive(4) in UAV (1<<1); Transparency(5) malformed (0); Output(6) in UAV.
+        // Reactive(4) in UAV (1<<1); Transparency(5) malformed (0), so dropped
+        // before it has a host copy; Output(6) in UAV.
         let states = [
             ffx::STATE_COMPUTE_READ,
             ffx::STATE_COMPUTE_READ,
@@ -1122,12 +1175,14 @@ mod tests {
             0,
             ffx::STATE_UNORDERED_ACCESS,
         ];
-        let has_host = [true, true, true, false, true, true, true];
+        let is_named = [true, true, true, false, true, true, true];
+        let dropped = unsupported_optional_mask(states, is_named);
+        assert_eq!(dropped, 1 << 5);
+        let has_host = std::array::from_fn(|i| is_named[i] && dropped & (1 << i) == 0);
         let is_alias = [false; RESOURCE_COUNT];
         let plan = TransitionPlan::compute(states, has_host, is_alias);
         assert_eq!(plan.as_slice(), &[(4, 0x8, 0x40)]);
         assert_eq!(plan.moved_mask, 1 << 4);
-        assert_eq!(plan.dropped_optional_mask, 1 << 5);
 
         // If reactive (slot 4) is a format alias, do not emit title_transition.
         let mut aliased = [false; RESOURCE_COUNT];
@@ -1156,9 +1211,29 @@ mod tests {
         let is_alias = [false; RESOURCE_COUNT];
         let plan = TransitionPlan::compute(states, has_host, is_alias);
         let raws = [0x1000, 0x2000, 0x3000, 0x3500, 0x4000, 0x4000, 0x6000];
-        let route = BarrierRoute::from_plan(&plan, raws);
+        let route = BarrierRoute::from_plan(&plan, raws, |_, _| false);
         assert_eq!(route.batched_slice(), &[(4, crate::barriers::LAYOUT_UNORDERED_ACCESS)]);
         assert_eq!(route.legacy_slice(), &[(3, 0, 0x40), (6, 0x80, 0x8)]);
+    }
+
+    #[test]
+    fn barrier_route_leaves_untracked_layouts_to_title_transition() {
+        // Depth (1) in UAV is its twin's; reactive (4) is the layer's own
+        // texture; transparency (5) is an ordinary one.
+        let mut states = [ffx::STATE_COMPUTE_READ; RESOURCE_COUNT];
+        for i in [1, 4, 5, OUTPUT] {
+            states[i] = ffx::STATE_UNORDERED_ACCESS;
+        }
+        let plan = TransitionPlan::compute(states, [true; RESOURCE_COUNT], [false; RESOURCE_COUNT]);
+        let raws = std::array::from_fn(|i| 0x1000 * (i + 1));
+        let route = BarrierRoute::from_plan(&plan, raws, |i, from| {
+            assert_eq!(from, crate::barriers::LAYOUT_UNORDERED_ACCESS);
+            matches!(i, 1 | 4)
+        });
+        assert_eq!(route.batched_slice(), &[(5, crate::barriers::LAYOUT_UNORDERED_ACCESS)]);
+        assert_eq!(route.legacy_slice(), &[(1, 0x8, 0x40), (4, 0x8, 0x40)]);
+        // The runtime is still told that all three are readable.
+        assert_eq!(plan.moved_mask, 1 << 1 | 1 << 4 | 1 << 5);
     }
 
     #[test]

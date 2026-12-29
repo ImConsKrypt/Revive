@@ -54,6 +54,9 @@ mod problems;
 #[path = "../../launcher/src/process.rs"]
 #[allow(dead_code)]
 mod process;
+#[path = "../../launcher/src/performance.rs"]
+mod performance;
+mod preparation;
 #[path = "../../launcher/src/profile.rs"]
 #[allow(dead_code)]
 mod profile;

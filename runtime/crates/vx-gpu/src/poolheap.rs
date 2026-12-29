@@ -290,6 +290,57 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     (!heaps.is_empty()).then_some(heaps)
 }
 
+/// `VICTORYX_POOL_GO_FIRST` (default ON via `on_unless_off`): before the title
+/// allocates replacement alias-pool heaps at a frame reset / resolution change,
+/// settle in-flight GPU work, remake stale descriptor slots, drain landed lists
+/// and the background reaper, and drop the retiring pool's heaps first so old
+/// and new pools do not coexist and double peak VRAM (after VCRR / `xiaohu-ref`,
+/// GPL-3.0-or-later).
+pub(crate) fn go_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vx_core::switch::on_unless_off("VICTORYX_POOL_GO_FIRST");
+        tracing::info!(
+            on,
+            "alias pool: a replaced one leaves the card before the next is made (VICTORYX_POOL_GO_FIRST)"
+        );
+        on
+    })
+}
+
+/// Whether `VICTORYX_POOL_GO_FIRST` should drain retiring pool resources before
+/// the next alias pool is allocated: always when a shared alias-pool layout is
+/// retiring, or when unshared render targets are retiring under VRAM pressure.
+#[inline]
+pub(crate) fn should_drain_before_new_pool(
+    enabled: bool,
+    has_replaced_layout: bool,
+    vram_tight: bool,
+) -> bool {
+    enabled && (has_replaced_layout || vram_tight)
+}
+
+/// Whether there is an alias-pool layout the title may have replaced: two atomic loads.
+#[inline]
+pub(crate) fn may_have_replaced() -> bool {
+    OLDEST.load(Relaxed) < crate::regions::pool_placements() || DUE.load(Relaxed) != u64::MAX
+}
+
+/// Lets go of every replaced layout that no resource is placed in any more,
+/// immediately rather than waiting for the next `LOOK_AGAIN_MS` look. Returns
+/// how many replaced layouts still have resources placed in them.
+pub(crate) fn let_go_of_ended() -> usize {
+    let (ended, still) = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return 0 };
+        let ended = s.ended(left);
+        s.publish();
+        (ended, s.replaced.len())
+    };
+    ended.into_iter().for_each(Ended::say);
+    still
+}
+
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
@@ -414,6 +465,35 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
     }
+
+    #[test]
+    fn go_first_drains_for_replaced_layouts_or_tight_vram_when_enabled() {
+        assert!(!should_drain_before_new_pool(false, false, false));
+        assert!(!should_drain_before_new_pool(false, true, false));
+        assert!(!should_drain_before_new_pool(false, false, true));
+        assert!(!should_drain_before_new_pool(false, true, true));
+        assert!(!should_drain_before_new_pool(true, false, false));
+        assert!(should_drain_before_new_pool(true, true, false));
+        assert!(should_drain_before_new_pool(true, false, true));
+        assert!(should_drain_before_new_pool(true, true, true));
+    }
+
+    #[test]
+    fn replaced_layout_freed_immediately_once_references_drop() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.replace(2, &[POOL]);
+        assert_eq!(placements(&s), (vec![], vec![1]));
+        // While references remain, `ended` retains the layout.
+        assert!(s.ended(|_| 2).is_empty());
+        assert_eq!(placements(&s).1, [1]);
+        // As soon as in-flight lists / descriptor slots / reaper drop refs to 0,
+        // `ended` releases the layout before a replacement layout is created.
+        let ended = s.ended(|_| 0);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].layout.placement, 1);
+        assert_eq!(ended[0].left, 0);
+        assert!(s.replaced.is_empty());
+    }
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -462,31 +542,52 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     }
     let placement = crate::regions::pool_placements();
     let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        let live = crate::regions::pool_ranges();
-        s.replace(placement, &live);
-        s.publish();
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
+    let need_layout = g
+        .as_ref()?
+        .layouts
+        .iter()
+        .all(|l| l.range != range || l.placement != placement);
+    if need_layout {
+        let mut live = crate::regions::pool_ranges();
+        let ended = {
+            let s = g.as_mut()?;
+            s.replace(placement, &live);
+            let ended = s.ended(left);
+            s.publish();
+            ended
+        };
+        if !ended.is_empty() {
+            // Release ended old heaps outside `STATE` before `lay_out` allocates
+            // replacement heaps so old and new pools do not coexist in VRAM.
+            drop(g);
+            ended.into_iter().for_each(Ended::say);
+            live = crate::regions::pool_ranges();
+            g = state();
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => {
-                s.layouts.push(layout);
-                s.publish();
-            }
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if s.refused.contains(&(range.0, range.1, placement)) {
                 return None;
             }
-            Err(why @ (Why::NoHeap | Why::Room)) => {
-                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
+            match lay_out(&s.members, range, placement) {
+                Ok(layout) => {
+                    s.layouts.push(layout);
+                    s.publish();
+                }
+                Err(Why::Busy) => {
+                    COUNT[BUSY].fetch_add(1, Relaxed);
+                    return None;
+                }
+                Err(why @ (Why::NoHeap | Why::Room)) => {
+                    COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
+                    s.refused.push((range.0, range.1, placement));
+                    return None;
+                }
             }
         }
     }
+    let s = g.as_ref()?;
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
@@ -764,7 +865,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
-    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let figures = crate::cardmem::figures();
+    let budget = figures.map(|f| f.budget);
     let said = format!(
         "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
         ones.len(),
@@ -772,7 +874,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
         budget.unwrap_or(0) >> 20,
     );
-    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
+    let Some(why) = crate::cardmem::share_pool_of(own, figures) else {
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };

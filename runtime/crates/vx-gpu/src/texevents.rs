@@ -1064,20 +1064,21 @@ struct Entry {
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
-    /// handle the view it was made from, and by address the handles and
-    /// textures.
+    /// handle the view and texture, by address the handles. A repeated
+    /// record can check its own texture without scanning every other slot
+    /// at the same address.
     by_handle: BTreeMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
     written: BTreeMap<u64, u64>,
-    by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+    by_address: BTreeMap<u64, Vec<u64>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: BTreeMap<u64, Shown>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -1095,6 +1096,16 @@ struct Registry {
 }
 
 impl Registry {
+    /// Even an identical record can name a different allocation after a
+    /// release, two level changes, or a switch from an object to an event.
+    /// A copied slot need not have an entry in `written`. Only a live slot
+    /// showing the current texture can skip a matching replacement.
+    fn replacement(&self, handle: u64, resource: &[u32; 14], at: u64) -> bool {
+        let Some(entry) = self.entries.get(&at) else { return false };
+        entry.key == crate::resource::placed_desc_key(resource)
+            && !self.by_handle.get(&handle).is_some_and(|s| s.address == at && Arc::ptr_eq(&s.hosted, &entry.hosted))
+    }
+
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
@@ -1107,8 +1118,10 @@ impl Registry {
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
         let was = self.knows(handle);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
-        self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+        self.by_handle.insert(handle, Shown {
+            address: at, key: crate::resource::placed_desc_key(resource), view: words, hosted: hosted.clone(),
+        });
+        self.by_address.entry(at).or_default().push(handle);
         self.slot_moved(handle, was);
     }
 
@@ -1139,13 +1152,14 @@ impl Registry {
     /// (still known, [`Registry::has_slot`]), and each is added to `unbind`
     /// with its texture.
     fn release_address(&mut self, at: u64, unbind: &mut Vec<(u64, Arc<Hosted>)>) {
-        for (handle, hosted) in self.by_address.remove(&at).unwrap_or_default() {
+        for handle in self.by_address.remove(&at).unwrap_or_default() {
             let was = self.knows(handle);
             if let Some(shown) = self.by_handle.remove(&handle) {
-                self.lingering.insert(handle, (shown, hosted.clone()));
+                debug_assert_eq!(shown.address, at);
+                unbind.push((handle, shown.hosted.clone()));
+                self.lingering.insert(handle, shown);
             }
             self.slot_moved(handle, was);
-            unbind.push((handle, hosted));
         }
     }
 
@@ -1156,7 +1170,7 @@ impl Registry {
     /// slot freed and given to another view of a texture still loaded,
     /// [`slot_freed`]).
     fn linger_ended(&mut self, handle: u64, hosted: &Arc<Hosted>) -> bool {
-        if self.lingering.get(&handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
+        if self.lingering.get(&handle).is_some_and(|s| Arc::ptr_eq(&s.hosted, hosted)) {
             self.lingering.remove(&handle);
             self.slot_moved(handle, true);
         }
@@ -1170,7 +1184,7 @@ impl Registry {
         self.slot_moved(handle, was);
         let Some(Shown { address: at, .. }) = shown else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
-            slots.retain(|(h, _)| *h != handle);
+            slots.retain(|h| *h != handle);
             if slots.is_empty() {
                 self.by_address.remove(&at);
             }
@@ -2079,8 +2093,7 @@ static ARENA_MADE: Condvar = Condvar::new();
 fn arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORYX_UPLOAD_ARENA_AHEAD")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let on = vx_core::switch::on_unless_off("VICTORYX_UPLOAD_ARENA_AHEAD");
         if on {
             tracing::info!("texture events: upload arenas made ahead, one maker at a time (VICTORYX_UPLOAD_ARENA_AHEAD)");
         }
@@ -2119,13 +2132,24 @@ impl Queue {
 /// takes it as an idle arena; [`Queue::making`] is set by the caller and
 /// cleared here. Without the thread, nothing is made ahead.
 fn make_ahead() {
+    /// Clears [`Queue::making`] if the making unwinds: cuts wait on it.
+    struct MakingEnds;
+    impl Drop for MakingEnds {
+        fn drop(&mut self) {
+            with_queue(|q| q.making = false);
+            ARENA_MADE.notify_all();
+        }
+    }
+
     static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
         let work = move || {
             crate::host::frame_thread();
             for () in receive {
+                let ends = MakingEnds;
                 let made = make_upload(Want::Arena);
+                std::mem::forget(ends);
                 let ring_cap = upload_ring_cap(
                     crate::host::uma_opt(),
                     crate::cardmem::tight(),
@@ -2494,6 +2518,41 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
     with_registry(|r| r.written.insert(handle, key));
 }
 
+/// Called under the slot lock only for identical records. On a write,
+/// `kept` is the identity retained by the destination slot. Drains have
+/// no title-side lifetime guarantee, so they check only registry textures.
+pub(crate) fn has_replacement(handle: u64, view: &View, kept: Option<usize>) -> bool {
+    replacement_for_view(view, kept, crate::resource::placed_object_identity, |resource, at| {
+        with_registry_read(|r| r.replacement(handle, resource, at))
+    })
+}
+
+fn replacement_for_view(
+    view: &View,
+    kept: Option<usize>,
+    object: impl FnOnce(u64, &[u32; 14], u32) -> Option<usize>,
+    registry_changed: impl FnOnce(&[u32; 14], u64) -> bool,
+) -> bool {
+    let View::Placed(false, resource, desc) = view else { return false };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let at = address(desc);
+    // Mip handles never name title objects. Only the published entry
+    // matters, even when a newer allocation waits behind it in `waiting`.
+    if crate::mips::is_handle(at) {
+        return registry_changed(resource, at);
+    }
+    let Some(kept) = kept else {
+        return registry_changed(resource, at) && crate::resource::object_at(at).is_none();
+    };
+    let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+    match object(at, resource, format) {
+        Some(current) => current == 0 || current != kept,
+        None => registry_changed(resource, at),
+    }
+}
+
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
@@ -2764,8 +2823,7 @@ mod shown_slots {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORYX_TEXEVENTS_SHOWN_BIT")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            let on = vx_core::switch::on_unless_off("VICTORYX_TEXEVENTS_SHOWN_BIT");
             if on {
                 tracing::info!("texture events: slots the registry cannot know skip its lock (VICTORYX_TEXEVENTS_SHOWN_BIT)");
             }
@@ -2828,6 +2886,7 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    hosted: Arc<Hosted>,
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -3034,6 +3093,28 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
         && crate::resource::first_mip(old) == crate::resource::first_mip(new)
 }
 
+/// A copy back to the same view can be a new host allocation for the
+/// texture still in use by older lists. It must wait just like an in-place
+/// change to the original slot. An unrelated copy keeps its usual timing.
+fn slot_class(showing: Option<&Shown>, new: &Arc<Hosted>, own: bool, key: &[u32; 14], desc: &[u32; 16]) -> usize {
+    let Some(s) = showing else { return SHOWED_NOTHING };
+    if Arc::ptr_eq(&s.hosted, new) {
+        return SHOWED_SAME;
+    }
+    let at = address(desc);
+    let in_place = s.address == at;
+    if !own && !(in_place && crate::mips::is_handle(at)) {
+        return if in_place && s.key == *key && s.view == desc[..10] { SHOWED_IN_PLACE } else { SHOWED_COPIED };
+    }
+    // A mip handle names one texture, including in copies. A drop and
+    // reload can also leave the same levels in a different allocation.
+    if same_texture(&s.key, &s.view, key, desc) || same_but_place(&s.key, &s.view, key, desc) {
+        if in_place { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+    } else {
+        SHOWED_OTHER
+    }
+}
+
 /// Whether the host slot of the title slot at `handle`, about to be made
 /// from the record `key` naming `view` (a record of the registry's,
 /// [`takes`]), keeps showing what it shows instead (`crate::descriptor::
@@ -3061,7 +3142,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// textures flashing garbage where they load in, in a driven run with
 /// nothing kept and the heaps not growing (`crate::cardmem`), 1.8 such
 /// makings a frame, and not with them held. A slot that showed another
-/// texture, or a record copied into it, is made at once, as the console's
+/// texture, or has a different view copied into it, is made at once, as the console's
 /// write is: a slot of another texture is the title's to reuse once no list
 /// reads it, and every list sent after the write is ordered after the copy.
 ///
@@ -3132,8 +3213,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
         let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+            Some(s) => (Some(s), false),
+            None => (r.lingering.get(&handle), true),
         };
         let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
@@ -3144,26 +3225,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             return (texture, Err(released));
         };
         let own = r.written.get(&handle) == Some(&key);
-        // The record names the mip handle the slot shows: the same texture
-        // by its name, the slot's own record or not.
-        let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
-        let class = match showing {
-            None => SHOWED_NOTHING,
-            Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
-            Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
-            Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
-                if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
-            }
-            // (At the same address too: the texture's levels dropped and
-            // loaded again, or its memory released and given out again for
-            // the same view, since the slot was made. The record names the
-            // view the slot shows, of a host texture made since and not
-            // filled yet.)
-            Some((s, _)) if same_but_place(&s.key, &s.view, &new_key, desc) => {
-                if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
-            }
-            Some(_) => SHOWED_OTHER,
-        };
+        let class = slot_class(showing, &new, own, &new_key, desc);
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -3179,10 +3241,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         #[cfg(feature = "diagnostics")]
         let diag = {
-            let shown = showing.map(|(s, _)| s);
+            let shown = showing;
             let moved = matches!(class, SHOWED_OTHER | SHOWED_MOVED).then_some(shown).flatten().and_then(|s| {
                 (s.address != address && same_but_place(&s.key, &s.view, &new_key, desc)).then(|| {
-                    r.entries.get(&s.address).is_some_and(|e| showing.is_some_and(|(_, o)| Arc::ptr_eq(o, &e.hosted)))
+                    r.entries.get(&s.address).is_some_and(|e| Arc::ptr_eq(&s.hosted, &e.hosted))
                 })
             });
             MakingSeen {
@@ -3518,11 +3580,8 @@ pub(crate) fn slot_freed(handle: u64) {
     let frame = crate::frame::current();
     let showed = with_registry(|r| {
         r.written.remove(&handle);
-        let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
-        let shows = r.by_handle.get(&handle).and_then(|s| {
-            let slots = r.by_address.get(&s.address)?;
-            slots.iter().find(|(h, _)| *h == handle).map(|(_, hosted)| hosted.clone())
-        });
+        let lingering = r.lingering.get(&handle).map(|s| s.hosted.clone());
+        let shows = r.by_handle.get(&handle).map(|s| s.hosted.clone());
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
@@ -3756,7 +3815,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry_read(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+    with_registry_read(|r| r.by_address.get(&address).cloned().unwrap_or_default())
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -4359,6 +4418,120 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialContent {
+    FullUpload,
+    Zero,
+    Committed,
+}
+
+fn initial_content(from: Option<u32>, planes: u32, host_written: bool) -> InitialContent {
+    if planes != 1 || host_written {
+        return InitialContent::Committed;
+    }
+
+    match from {
+        Some(0) => InitialContent::FullUpload,
+        Some(_) => InitialContent::Committed,
+        None => InitialContent::Zero,
+    }
+}
+
+/// Initialize a fresh, exclusively owned D3D12MA piece before publishing
+/// the host copy. A refused attempt leaves no queued partial upload.
+pub(crate) fn initialize_placed_object(
+    resource: crate::object::This,
+    host: &Arc<crate::resource::HostTexture>,
+) -> bool {
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+
+    let address = memory as u64;
+
+    let from = with_objects(|o| o.filled.get(&address).filter(|p| p.told).map(|p| p.from));
+
+    match initial_content(from, host.shape()[2], crate::texture::host_wrote(resource as usize)) {
+        InitialContent::Committed => false,
+
+        InitialContent::FullUpload => {
+            let kind = crate::resource::creation(resource);
+
+            let t = crate::resource::AtAddress {
+                resource,
+                placed: kind == crate::resource::Creation::PlacedView,
+                desc,
+                host: Some(host.clone()),
+            };
+
+            // One object, every subresource starting at mip zero.
+            // feed() reports success only after queuing the upload.
+            let uploaded = feed(address, vec![t], Fill::Made, &MADE_COUNTS, 0);
+
+            if uploaded == 1 {
+                add(OBJECT_MADE + kind.index(), 1);
+                true
+            } else {
+                false
+            }
+        }
+
+        InitialContent::Zero => {
+            // SAFETY: a live resource with a valid description.
+            let d = unsafe { host.texture.GetDesc() };
+
+            let Some(f) = footprints(&d, 0, 0) else {
+                return false;
+            };
+
+            // Bound additional staging work for previously untouched
+            // objects. Larger objects retain committed initialization.
+            const MAX_ZERO_BYTES: u64 = 8 << 20;
+
+            if f.total == 0
+                || f.total > MAX_ZERO_BYTES
+                || f.parts.is_empty()
+                || f.parts.len() != f.subresources.len()
+            {
+                return false;
+            }
+
+            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                return false;
+            };
+
+            // SAFETY: upload_then returned a writable cut of f.total
+            // bytes. The cap above bounds the conversion to usize.
+            unsafe {
+                std::ptr::write_bytes(data, 0, f.total as usize);
+            }
+
+            let copies = f
+                .parts
+                .iter()
+                .zip(&f.subresources)
+                .map(|(p, &sub)| {
+                    let mut footprint = p.footprint;
+                    footprint.Offset += offset;
+                    (sub, footprint)
+                })
+                .collect();
+
+            with_queue(|q| {
+                q.objects.push(ObjectUpload {
+                    host: host.clone(),
+                    buffer,
+                    copies,
+                });
+            });
+
+            // Zero initialization is not a title content event.
+            // Do not call host.feed() or alter Filled::told.
+            true
+        }
+    }
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -6412,6 +6585,174 @@ mod release_accounting_tests {
         assert!(!is_zero(&counts, slot));
     }
 
+    #[test]
+    fn copied_views_follow_the_live_object_even_after_linger_cleanup() {
+        use super::{View, replacement_for_view};
+
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 67, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[1] = 4;
+        desc[10] = 0x10000;
+        desc[11] = 1;
+        let view = View::Placed(false, resource, desc);
+        let changed = |kept, current| {
+            replacement_for_view(&view, Some(kept), |at, key, format| {
+                assert_eq!(at, 0x1_0001_0000);
+                assert_eq!(key, &resource);
+                assert_eq!(format, 67);
+                Some(current)
+            }, |_, _| panic!("the title object takes precedence"))
+        };
+        assert!(!changed(11, 11)); // same host texture
+        assert!(changed(11, 22)); // old registry texture or replaced render target
+        assert!(changed(11, 0)); // new object with no copy yet
+        assert!(changed(0, 0)); // unresolved does not mean unchanged
+        assert!(replacement_for_view(&view, Some(11), |_, _, _| None, |_, _| true));
+        assert!(!replacement_for_view(&view, None, |_, _, _| panic!("drain looked up a copy"), |_, _| false));
+        let mut buffer = resource;
+        buffer[0] = super::BUFFER;
+        for other in [View::Placed(true, resource, desc), View::Placed(false, buffer, desc)] {
+            assert!(!replacement_for_view(&other, Some(11), |_, _, _| unreachable!(), |_, _| unreachable!()));
+        }
+    }
+
+    #[test]
+    fn mip_reversal_checks_the_published_allocation_only() {
+        use super::{Entry, Hosted, Registry, View, find, make_shape, replacement_for_view, slot_class};
+        use std::sync::Arc;
+
+        let at = crate::mips::HANDLE | (1 << 24) | 7;
+        let (own, copy) = (0x2200, 0x2240);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x20001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[5] = 2;
+        desc[10] = at as u32;
+        desc[11] = (at >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let entry = |serial| Entry {
+            key, first: 0, serial, kind: super::LEVELS, shape: shape.clone(),
+            hosted: Arc::new(Hosted::described(&shape, super::MIP_HANDLE).unwrap()), hash: None, frame: 1,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        };
+        let recheck = |r: &Registry, slot, kept| {
+            replacement_for_view(&view, kept, |_, _, _| panic!("mip handle queried as an object"),
+                |resource, address| r.replacement(slot, resource, address))
+        };
+        let mut r = Registry::default();
+        let initial = entry(1);
+        initial.hosted.set_sent(1);
+        r.entries.insert(at, initial);
+        let old = find(&r, &view);
+        r.show(own, &view, &old);
+        r.show(copy, &view, &old);
+        // Unsent updates cannot displace the texture visible to this drain.
+        r.waiting.insert(at, vec![entry(2), entry(3)]);
+        assert!(!recheck(&r, own, None));
+        assert!(!recheck(&r, copy, Some(1)));
+
+        // The intermediate level change never flipped the slots. The title
+        // restored their record, but a new allocation is now published.
+        let restored = r.waiting.get_mut(&at).unwrap().remove(0);
+        restored.hosted.set_sent(2);
+        r.entries.insert(at, restored);
+        assert!(recheck(&r, own, None));
+        assert!(recheck(&r, copy, Some(1)));
+        let next = find(&r, &view);
+        let shown = &r.entries[&at].hosted;
+        assert!(Arc::ptr_eq(&next.texture.as_ref().unwrap().0, shown));
+        assert_eq!(slot_class(r.by_handle.get(&copy), shown, false, &key, &desc), super::SHOWED_IN_PLACE);
+        r.show(own, &view, &next);
+        assert!(!recheck(&r, own, None));
+        assert!(recheck(&r, copy, Some(1)));
+    }
+
+    #[test]
+    fn repeated_records_follow_the_allocation_for_each_slot() {
+        use super::{Entry, Hosted, Registry, View, find, make_shape, slot_class};
+        use std::sync::Arc;
+
+        let mut r = Registry::default();
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&resource, 0, true).unwrap());
+        let entry = |serial| Entry {
+            key: crate::resource::placed_desc_key(&resource),
+            first: 0, serial, kind: super::NEW, shape: shape.clone(),
+            hosted: Arc::new(Hosted::described(&shape, super::NEW).unwrap()), hash: None, frame: 1,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        };
+        let (own, copy, object) = (0x2200, 0x2240, 0x2280);
+        let at = 0x1_0001_0000u64;
+        let mut desc = [0; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[5] = 1;
+        desc[10] = at as u32;
+        desc[11] = (at >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+        let show = |r: &mut Registry, handle| {
+            let found = find(r, &view);
+            assert!(found.texture.is_ok());
+            r.show(handle, &view, &found);
+        };
+        r.entries.insert(at, entry(1));
+        r.written.insert(own, 0x1_0000_002a);
+        show(&mut r, own);
+        show(&mut r, copy);
+        // A refill changes the event serial but retains the host allocation.
+        r.entries.get_mut(&at).unwrap().serial += 1;
+        assert!(!r.replacement(own, &resource, at));
+        assert!(!r.replacement(copy, &resource, at));
+
+        // Two level changes before the first flip can restore the original
+        // record with a different backing texture. Only one slot flips here.
+        r.entries.insert(at, entry(3));
+        assert!(r.replacement(own, &resource, at));
+        show(&mut r, own);
+        assert!(!r.replacement(own, &resource, at));
+        assert!(r.replacement(copy, &resource, at));
+        // A formerly object-backed slot has no registry bookkeeping.
+        assert!(!r.has_slot(object));
+        assert!(r.replacement(object, &resource, at));
+        let mut different = resource;
+        different[4] = 128;
+        assert!(!r.replacement(own, &different, at));
+        assert!(!r.replacement(copy, &different, at));
+
+        // Release must retain both distinct allocations, even at one address.
+        let old_copy = r.by_handle[&copy].hosted.clone();
+        let old_own = r.entries.remove(&at).unwrap().hosted;
+        let mut unbind = Vec::new();
+        r.release_address(at, &mut unbind);
+        assert_eq!(unbind.len(), 2);
+        assert!(unbind.iter().any(|(h, t)| *h == own && Arc::ptr_eq(t, &old_own)));
+        assert!(unbind.iter().any(|(h, t)| *h == copy && Arc::ptr_eq(t, &old_copy)));
+        assert!(!r.replacement(copy, &resource, at));
+        r.entries.insert(at, entry(4));
+        assert!(r.replacement(own, &resource, at));
+        assert!(r.replacement(copy, &resource, at));
+        let next = &r.entries[&at].hosted;
+        let shown = r.lingering.get(&copy);
+        assert_eq!(slot_class(shown, next, false, &resource, &desc), super::SHOWED_IN_PLACE);
+        let mut other_view = desc;
+        other_view[5] = 2;
+        assert_eq!(slot_class(shown, next, false, &resource, &other_view), super::SHOWED_COPIED);
+        show(&mut r, copy);
+        assert!(!r.linger_ended(copy, &old_copy));
+        assert!(!r.replacement(copy, &resource, at));
+        // Linger can end before the cleanup takes the slot lock. A write
+        // in that gap must still pick up the replacement.
+        assert!(r.linger_ended(own, &old_own));
+        assert!(r.replacement(own, &resource, at));
+        show(&mut r, own);
+        assert!(!r.replacement(own, &resource, at));
+        assert_eq!(r.by_address[&at], [copy, own]);
+    }
+
     /// `VICTORYX_TEXEVENTS_SHOWN_BIT` on the registry's own steps: after
     /// every step that changes the slots it knows (a show, a show again of
     /// the same slot, a show of a view not the registry's, a release moving
@@ -6456,6 +6797,14 @@ mod release_accounting_tests {
         let check = |r: &Registry, step: &str| {
             let known: BTreeSet<u64> = r.by_handle.keys().chain(r.lingering.keys()).copied().collect();
             let mut expected = vec![0u32; counts.len()];
+            let mut indexed = BTreeSet::new();
+            for (&at, handles) in &r.by_address {
+                for &h in handles {
+                    assert!(indexed.insert(h), "{step}: duplicate slot {h:#x}");
+                    assert_eq!(r.by_handle[&h].address, at, "{step}: wrong address for {h:#x}");
+                }
+            }
+            assert_eq!(indexed.len(), r.by_handle.len(), "{step}: missing address index");
             for &h in &known {
                 assert!(r.has_slot(h));
                 expected[of(h)] += 1;
@@ -7030,5 +7379,25 @@ mod view_age_tests {
         assert_eq!(mode(Some("maybe"), true, true), VIEW_AGE_HELD);
         assert_eq!(mode(Some("maybe"), true, false), VIEW_AGE_UNWATCHED);
         assert_eq!(mode(Some("maybe"), false, false), VIEW_AGE_UNWATCHED);
+    }
+}
+
+#[cfg(test)]
+mod placed_initial_content_tests {
+    use super::{InitialContent, initial_content};
+
+    #[test]
+    fn reused_memory_must_be_initialized_before_publication() {
+        assert_eq!(initial_content(Some(0), 1, false), InitialContent::FullUpload);
+
+        assert_eq!(initial_content(None, 1, false), InitialContent::Zero);
+
+        for first in [1, 2, 7, u32::MAX] {
+            assert_eq!(initial_content(Some(first), 1, false), InitialContent::Committed);
+        }
+
+        assert_eq!(initial_content(Some(0), 2, false), InitialContent::Committed);
+        assert_eq!(initial_content(None, 1, true), InitialContent::Committed);
+        assert_eq!(initial_content(Some(0), 1, true), InitialContent::Committed);
     }
 }

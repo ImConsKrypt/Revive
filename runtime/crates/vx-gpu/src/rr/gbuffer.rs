@@ -97,7 +97,6 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 
 /// The probe observes all passes. Normal tracking needs a depth view and
 /// exactly the configured number of color slots, including null slots.
-#[allow(dead_code)]
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
     probe_frames().is_some() || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
 }
@@ -263,8 +262,26 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
     }
 }
 
+/// The title's render targets and depth view as `crate::draw`'s `set_targets`
+/// has them, for [`bound`]: each target's resource and view format (0: the
+/// texture's own), the depth view's; `complete`: every handle had its view.
+/// Nothing past two loads while Ray Reconstruction is off and no probe runs.
+pub(crate) fn targets_set(
+    targets: &[crate::descriptor::RtvRecord],
+    depth: Option<crate::descriptor::RtvRecord>,
+    complete: bool,
+) {
+    if !active(targets.len(), depth.is_some()) {
+        return;
+    }
+    let slots: SmallVec<[(usize, u32); 8]> =
+        targets.iter().map(|r| (r.resource as usize, r.desc().map_or(0, |d| d.Format.0 as u32))).collect();
+    let (depth_resource, depth_format) =
+        depth.map_or((0, 0), |d| (d.resource as usize, d.depth_desc().map_or(0, |v| v.Format.0 as u32)));
+    bound(&slots, depth_resource, depth_format, complete);
+}
+
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-#[allow(dead_code)]
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
     let eligible = complete && depth_resource != 0 && super::ready();
     let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {

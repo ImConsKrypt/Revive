@@ -13,6 +13,36 @@ const TAIL: usize = SIZE - 4;
 const HEADWORD: [u8; 4] = 0x1122_3344u32.to_le_bytes();
 const TAILWORD: [u8; 4] = 0x5566_7788u32.to_le_bytes();
 
+#[test]
+fn joining_offsets_reuses_storage_and_preserves_gaps() {
+    let mut ranges = vec![(12, 16), (21, 24), (0, 4), (6, 14), (4, 6)];
+    let storage = (ranges.as_ptr(), ranges.capacity());
+    join_offsets(&mut ranges);
+    assert_eq!(ranges, [(0, 16), (21, 24)]);
+    assert_eq!((ranges.as_ptr(), ranges.capacity()), storage);
+
+    join_offsets(&mut ranges);
+    assert_eq!(ranges, [(0, 16), (21, 24)]);
+    assert_eq!((ranges.as_ptr(), ranges.capacity()), storage);
+}
+
+#[test]
+fn joining_offsets_matches_the_previous_union_for_all_small_triples() {
+    let intervals: Vec<_> = (0..5)
+        .flat_map(|start| (start + 1..=5).map(move |end| (start, end)))
+        .collect();
+    for &a in &intervals {
+        for &b in &intervals {
+            for &c in &intervals {
+                let mut ranges = vec![a, b, c];
+                let expected = shadow::joined(ranges.clone());
+                join_offsets(&mut ranges);
+                assert_eq!(ranges, expected, "{a:?} {b:?} {c:?}");
+            }
+        }
+    }
+}
+
 struct Guest(*mut [u8]);
 
 impl Guest {

@@ -78,9 +78,34 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
+| `Other(266)` | 0. On NVIDIA only, and there only in vertex, pixel and mesh programs: the translation adds it to the row of every other user-data read, so that no row is a constant when the driver compiles the program (`USER_ZERO`) |
+| `Other(267)` | the translation's own, for its promoted views: the bytes each begins early, two bits a view (`USER_PROMOTED_SRV_SHIFTS`). A replacement has it only at the dword its `.srvs` or `.tsrvs` names (`shift <dword>`) |
 
 A dword not in the list is not filled. Constant numbers: `vx_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
+
+#### The host's dwords are not the same on every card
+
+The dwords the host computes are numbered in the order the translation asks for them, from the first dword
+after the program's own (`emit/lower.rs` `host_word`), and what it asks for depends on the card. On NVIDIA a
+vertex, pixel or mesh program asks for `Other(266)` at its first user-data read. On AMD and Intel the same
+dword is the next host dword's; where that is `Other(267)`, a replacement without `.srvs`/`.tsrvs` loses it,
+and the dword can then lie past the end of the root constants (it does for the programs of "Looked at and not
+carried", below). The printed interface, its `N` included, is that of the card it was printed on.
+
+So a vertex, pixel or mesh replacement that reads the zero where NVIDIA's interface has it (`ud[4].y` added
+to its rows, say) is for NVIDIA cards alone wherever that dword is past `N` on another card. Nothing is sent
+there, and whatever is read moves every row it is added to: other tables, so other vertices or another
+object's textures. The loader does not catch it. It checks that the container binds `b0 space0`, not how
+many dwords it declares or reads: the file is `shader replaced`, nothing is refused and the pipeline is
+created. Reading the rows as constants on every card is not a safe way out either: a constant row is the
+read `USER_ZERO` was added for (some NVIDIA drivers, pixel programs of mesh pipelines; `emit/shader.rs`),
+and how the foliage replacements in `RETIRED` (`shader_replace.rs`) read theirs.
+
+A graphics replacement for every card must therefore not take the zero from the place a host dword has on
+one card. Inside `N` a dword the list leaves out is sent as 0 on every card (`draw.rs` sends all `N` dwords,
+0 where nothing is listed); past `N` nothing is sent. Take the interface of such a replacement on each
+maker's card before trusting it, not only on the card it was written on.
 
 ### Descriptors: the heaps, directly indexed
 
@@ -274,6 +299,41 @@ translation over the wave's textures (the console compiler's loop that serves on
 
 Others started from the translation without an entry, its walks left in: the starting point of a replacement
 converted by hand, as `6d7fe7745ab9c6d8`'s was.
+
+## Looked at and not carried
+
+Replacements another project has for these programs (Xiaohu 4.1.0; the first two rows are its adaptation of
+Tequila 0.7.2's, GPL-3.0-or-later), read against this layer's translation and interface and left out. None
+of their text is in this folder. A file of theirs put into the folder by hand is loaded like any other, for
+the reason above: do not.
+
+| Programs | What | Their include |
+|---|---|---|
+| `a6a6702e5c2a8ba9.mesh`, `df4b2c7798c14c90.mesh` | ground cover | `ground_plants.hlsli` |
+| `0a2ea81ca59d6510.mesh`, `29f7805ffefc2e63.mesh` | things on bones | `boned_things.hlsli` |
+| `903776ba469c8bac.mesh`, `fe660f2d6d57de76.mesh` | plants' G-buffer, rigid and skinned | `gbuf_foliage_mesh_common.hlsli` |
+| `64ea0f3428db6a24.pixel`, `6539386abadf88c7.pixel` | prop foliage G-buffer | (each its own file) |
+
+Why, for all eight:
+
+- Each reads the host's zero at user-data dword 17 (`ud[4].y`) and adds it to its rows. Here the zero is
+  declared on NVIDIA only; on AMD and Intel the replaced program's interface is 16 dwords ("The host's dwords
+  are not the same on every card"). Their own project loads all eight on NVIDIA cards only unless a testing
+  switch asks otherwise, and says of the first four that no other card has run them.
+- Each binds `t252` and `t253` and nothing promoted. The translation here reads its busiest buffers through
+  promoted views (`t0`.. `space2` in all eight, `t128`.. `space1` in five of them; the two pixel programs
+  through `b128` and `b129` as well, with no `t252` at all), so a replacement that is to be faster has to
+  keep them, with `.cbvs`/`.srvs`/`.tsrvs` declarations of its own. The loader checks such a declaration's
+  registers against the container, not the table entry each names: a wrong entry binds another buffer and
+  is not refused.
+- None is shown equal to the translation on a card of 64 lanes, and nothing here compares what two mesh
+  programs write. Their project says of the two on bones that a direction can differ by the smallest step of
+  a half at one vertex in thousands.
+- `a6a6702e5c2a8ba9.mesh`, `64ea0f3428db6a24.pixel` and `6539386abadf88c7.pixel` are in `RETIRED` already,
+  for the files this layer had under those names.
+
+Compiling their sources with their define for other makers' cards takes the zero out (rows 2 and 3 as
+constants), which leaves the other three reasons and brings back the constant rows on NVIDIA.
 
 ## Compiling
 

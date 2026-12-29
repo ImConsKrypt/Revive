@@ -313,7 +313,11 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             type Filter = extern "system" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
+            // Its own handler waits for things that may never come on a PC:
+            // the process ends when it has not come back in time
+            // (`VICTORYX_CRASH_EXIT_S`).
+            // SAFETY: the system's exception pointers, as they came.
+            unsafe { vx_loader::crash_exit::limited(info.cast(), || filter(info)) }
         }
     }
 }

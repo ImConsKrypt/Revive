@@ -12,3 +12,4 @@ dist/
 packaging/msi/bin/
 packaging/msi/obj/
 **/node_modules/
+__pycache__/

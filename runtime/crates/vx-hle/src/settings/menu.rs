@@ -30,6 +30,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Controller activation of the ReVIve entry while the game is paused.
+pub const PAUSE_ENTRY: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -95,7 +97,8 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_KEYS: [&str; 3] = ["menu.page.picture", "look.tab.controls", "menu.page.untested"];
+const PAGE_COUNT: usize = PAGE_KEYS.len();
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
@@ -108,6 +111,7 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    Speaker,
     Profile,
     Enabled,
     Sensitivity,
@@ -121,6 +125,7 @@ enum ControlRow {
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::Speaker,
         ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
@@ -146,7 +151,10 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    page: usize,
+    pause_hint: bool,
+    from_pause: bool,
+    home: bool,
+    pub(super) page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
     top: [usize; PAGE_COUNT],
@@ -481,6 +489,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    let hint = !s.menu.open && pressed & (TOGGLE | PAUSE_ENTRY) == 0
+        && crate::modules::gameinput::pause_menu_shortcut_visible();
+    if hint != s.menu.pause_hint {
+        s.menu.pause_hint = hint;
+        super::look::pause::entry(hint);
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -490,11 +504,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
+    if pressed & (TOGGLE | PAUSE_ENTRY) != 0 {
         if s.menu.open {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.from_pause = pressed & PAUSE_ENTRY != 0;
+            s.menu.home = s.menu.from_pause;
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -538,6 +554,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.home = false;
+    s.menu.from_pause = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
@@ -567,7 +585,24 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
+pub(super) fn leave_section(s: &mut State) {
+    if s.menu.from_pause {
+        s.menu.home = true;
+        s.menu.note = None;
+    } else {
+        close(s);
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.home {
+        if act & BACK != 0 {
+            close(s);
+        } else if super::look::pause::select(s, act) {
+            s.menu.home = false;
+        }
+        return;
+    }
     if !classic(s) {
         super::look::act_on(s, act);
         return;
@@ -623,7 +658,7 @@ fn act_on(s: &mut State, act: u32) {
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
-        close(s);
+        leave_section(s);
         return;
     }
     keep_cursor_in_view(s);
@@ -631,6 +666,7 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
+        ControlRow::Speaker => super::extra::STARTS[super::extra::speaker_row()].values.len(),
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
@@ -642,8 +678,9 @@ fn control_choice_count(row: ControlRow) -> usize {
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
     match row {
+        ControlRow::Speaker => super::extra::current(s, super::extra::speaker_row()),
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -665,6 +702,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::Speaker => super::extra::name(super::extra::STARTS[super::extra::speaker_row()].values[idx].1).to_owned(),
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -699,6 +737,10 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::Speaker => {
+            super::extra::set(s, super::extra::speaker_row(), idx);
+            return;
+        }
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -811,6 +853,14 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
 
+fn step_control(row: ControlRow, at: usize, down: bool) -> usize {
+    if matches!(row, ControlRow::Speaker) {
+        return super::extra::speaker_step(at, down, crate::modules::gameinput::dualsense_speaker_volume());
+    }
+    let n = control_choice_count(row);
+    if down { (at + n - 1) % n } else { (at + 1) % n }
+}
+
 fn act_on_controls(s: &mut State, act: u32) {
     let rows = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
@@ -818,11 +868,12 @@ fn act_on_controls(s: &mut State, act: u32) {
     s.menu.note = None;
 
     if let Some(e) = s.menu.edit {
-        let n = control_choice_count(cur);
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+        if matches!(cur, ControlRow::Speaker) && act & RESET != 0 {
+            s.menu.edit = Some(super::extra::default_index(super::extra::speaker_row()));
+        } else if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some(step_control(cur, e, true));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step_control(cur, e, false));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             apply_control_edit(s, cur, e);
@@ -858,11 +909,11 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
     } else if act & BACK != 0 {
-        close(s);
+        leave_section(s);
         return;
     }
     keep_cursor_in_view(s);
@@ -999,13 +1050,14 @@ pub(super) fn setting_about(def: &vx_game::settings::Setting) -> &str {
     vx_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+/// Keep the controller's category list in sync with the classic menu tabs.
+pub(super) fn page_names() -> [&'static str; PAGE_COUNT] {
+    PAGE_KEYS.map(vx_core::i18n::text)
+}
+
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, vx_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        vx_core::i18n::text("menu.page.picture"),
-        vx_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
-        vx_core::i18n::text("menu.page.untested"),
-    ];
+    let page_names = page_names();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| vx_core::i18n::display_width(name) as u16 + 4)
@@ -1025,9 +1077,15 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_info(s: &State, item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::Speaker => (
+            vx_core::i18n::text("look.start.ds_speaker_volume.label"),
+            control_edit_choice_text(item, control_current_edit_idx(s, item)),
+            if crate::modules::gameinput::dualsense_speaker_available() { "now" } else { "inactive" },
+            vx_core::i18n::text("look.start.ds_speaker_volume.about"),
+        ),
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),
@@ -1110,7 +1168,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                "Controller speaker, mouse and keyboard settings.",
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1124,10 +1182,11 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let (label, value, tag, _) = control_row_info(s, item);
+        let label_tone = if selected { Tone::Heading } else if tag == "inactive" { Tone::Dim } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
+            "inactive" => Tone::Dim,
             "env" => Tone::Fixed,
             "restart" => Tone::Later,
             _ => Tone::Now,
@@ -1159,7 +1218,7 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let selected_about = list
         .get(at)
-        .map(|&item| control_row_info(item).3)
+        .map(|&item| control_row_info(s, item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
@@ -1167,7 +1226,14 @@ fn show_controls(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
-    let effect_text = if s.menu.rebind.is_some() {
+    let speaker = matches!(list.get(at), Some(ControlRow::Speaker));
+    let effect_text = if speaker {
+        if crate::modules::gameinput::dualsense_speaker_available() {
+            "Applies immediately and saves to menu_style.ini. Zero mutes calls and police radio.".to_owned()
+        } else {
+            vx_core::i18n::text("look.start.ds_speaker_volume.inactive").to_owned()
+        }
+    } else if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
@@ -1200,7 +1266,11 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+        .unwrap_or_else(|| if speaker {
+            format!("File: {}", super::menu_path(&s.path).display())
+        } else {
+            format!("File: {}", mouse::controls_path().display())
+        });
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
@@ -1217,6 +1287,8 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
         "Press new key/Mouse3-5   Esc cancel   Delete clear"
+    } else if speaker && s.menu.edit.is_some() {
+        "Left/Right volume   X/Space Auto   A/Enter set   B/Esc cancel"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
@@ -1232,6 +1304,10 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
+    if s.menu.home {
+        super::look::pause::show(s);
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -1501,6 +1577,55 @@ mod swallow_tests {
 #[cfg(test)]
 mod dialog_cap_tests {
     use super::*;
+
+    #[test]
+    fn classic_speaker_stops_at_mute_and_full_volume_while_other_choices_wrap() {
+        let speaker = ControlRow::Speaker;
+        let last = control_choice_count(speaker) - 1;
+        assert_eq!(step_control(speaker, 1, true), 1);
+        assert_eq!(step_control(speaker, last, false), last);
+        assert_eq!(step_control(speaker, 1, false), 2);
+        assert_eq!(step_control(ControlRow::Enabled, 0, true), 1);
+    }
+
+    #[test]
+    fn classic_pause_categories_have_translated_names() {
+        for key in PAGE_KEYS {
+            assert!(vx_core::i18n::lookup(key).is_some_and(|name| !name.is_empty()), "{key}");
+        }
+        assert_eq!(PAGE_KEYS[TAB_CONTROLS], "look.tab.controls");
+    }
+
+    #[test]
+    fn pause_home_routes_to_controls_and_back_in_both_menu_styles() {
+        for style in ["classic", "new"] {
+            let mut s = super::super::State {
+                path: std::path::PathBuf::new(),
+                file: super::super::file::File::parse(""),
+                opts: vec![],
+                menu: Menu {
+                    open: true,
+                    from_pause: true,
+                    home: true,
+                    values: Some([("style".to_owned(), style.to_owned())].into_iter().collect()),
+                    ..Menu::default()
+                },
+                manager: None,
+                live: false,
+                applied: false,
+            };
+            act_on(&mut s, DOWN);
+            act_on(&mut s, CONFIRM);
+            assert!(s.menu.open && !s.menu.home);
+            if style == "classic" {
+                assert_eq!(s.menu.page, TAB_CONTROLS);
+            }
+            act_on(&mut s, BACK);
+            assert!(s.menu.open && s.menu.home);
+            act_on(&mut s, BACK);
+            assert!(!s.menu.open && !s.menu.home);
+        }
+    }
 
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {

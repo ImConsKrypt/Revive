@@ -18,6 +18,7 @@
 //! dual-read fallback when legacy hex subdirectories are present.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -45,6 +46,10 @@ const INDEX_MAGIC: &[u8; 16] = b"VICPACK1INDX0001";
 const FILE_HEADER: u64 = 16;
 const INDEX_RECORD: usize = 32;
 const INDEX_CHUNK_RECORDS: usize = 2048;
+/// Verify payload headers and BLAKE3 MACs for up to the last batch window on
+/// startup/reopen so a torn or zero-filled tail after an OS crash rolls back
+/// cleanly to the last intact record.
+const TAIL_VERIFY_RECORDS: usize = 64;
 const SCRATCH_RETAIN_CAP: usize = 2 << 20;
 const MAX_RECORD_LEN: usize = MAX_DECOMPRESSED_BYTES + HEADER + 64;
 
@@ -340,8 +345,14 @@ impl Pack {
 
         // Write data first, then index: any crash before the index write leaves
         // only an unindexed tail that is truncated on the next writer open.
-        write_all_at(&files.data, &bufs.data, batch_data_start)?;
-        write_all_at(&files.index, &bufs.index, batch_index_start)?;
+        if let Err(error) = write_all_at(&files.data, &bufs.data, batch_data_start)
+            .and_then(|()| write_all_at(&files.index, &bufs.index, batch_index_start))
+        {
+            // Complete index records may have reached disk before the error.
+            // Reopen and rescan instead of appending at stale offsets.
+            *guard = None;
+            return Err(error);
+        }
 
         let written_count = added.len() as u64;
         let written_bytes = bufs.data.len() as u64;
@@ -365,6 +376,21 @@ impl Pack {
         Ok((written_count, written_bytes))
     }
 
+    /// Durably flushes `pack.data` before `pack.index` so an OS crash, power
+    /// loss, or sudden driver reset never leaves committed index records
+    /// referencing unpersisted data pages.
+    pub(super) fn sync(&self) -> io::Result<()> {
+        let mut guard = self.writer.lock();
+        let Some(files) = guard.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = files.data.sync_data().and_then(|()| files.index.sync_data()) {
+            *guard = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn open_writer_files(&self) -> io::Result<WriterFiles> {
         std::fs::create_dir_all(&self.dir)?;
         let open_rw = |path: &Path| {
@@ -379,12 +405,9 @@ impl Pack {
         let data = open_rw(&self.data_path)?;
         let index = open_rw(&self.index_path)?;
 
-        let mut data_hdr = [0u8; FILE_HEADER as usize];
-        let mut index_hdr = [0u8; FILE_HEADER as usize];
-        let valid = read_all_at(&data, &mut data_hdr, 0).is_ok()
-            && data_hdr == *DATA_MAGIC
-            && read_all_at(&index, &mut index_hdr, 0).is_ok()
-            && index_hdr == *INDEX_MAGIC;
+        // An unreadable header says nothing about the format: fail this batch
+        // and try again on the next one instead of erasing the container.
+        let valid = has_magic(&data, DATA_MAGIC)? && has_magic(&index, INDEX_MAGIC)?;
 
         if !valid {
             data.set_len(0)?;
@@ -416,7 +439,7 @@ impl Pack {
             return Ok(WriterFiles { data, index, data_end, index_end });
         }
 
-        let (map, data_end, index_end) = scan_index(&index, index_len, data_len)?;
+        let (map, data_end, index_end) = scan_index(&index, &data, index_len, data_len)?;
         if index_len > index_end {
             index.set_len(index_end)?;
         }
@@ -466,11 +489,22 @@ fn load_index_readonly(data_path: &Path, index_path: &Path) -> Option<(FxHashMap
 
     let data_len = data.metadata().ok()?.len();
     let index_len = index.metadata().ok()?.len();
-    scan_index(&index, index_len, data_len).ok()
+    scan_index(&index, &data, index_len, data_len).ok()
+}
+
+#[derive(Clone, Copy)]
+struct TailRecord {
+    key: Key,
+    prev_loc: Option<Loc>,
+    offset: u64,
+    len: u32,
+    prev_data_end: u64,
+    prev_index_end: u64,
 }
 
 fn scan_index(
     index: &File,
+    data: &File,
     index_len: u64,
     data_len: u64,
 ) -> io::Result<(FxHashMap<Key, Loc>, u64, u64)> {
@@ -479,7 +513,9 @@ fn scan_index(
     }
     let whole = ((index_len - FILE_HEADER) / INDEX_RECORD as u64) as usize;
     let mut map = FxHashMap::with_capacity_and_hasher(whole, Default::default());
+    let mut tail: VecDeque<TailRecord> = VecDeque::with_capacity(TAIL_VERIFY_RECORDS);
     let mut data_end = FILE_HEADER;
+    let mut index_end = FILE_HEADER;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = FILE_HEADER;
@@ -488,7 +524,7 @@ fn scan_index(
         let take = remaining.min(INDEX_CHUNK_RECORDS);
         let bytes = take * INDEX_RECORD;
         read_all_at(index, &mut chunk[..bytes], at)?;
-        for rec in chunk[..bytes].chunks_exact(INDEX_RECORD) {
+        for (slot, rec) in chunk[..bytes].chunks_exact(INDEX_RECORD).enumerate() {
             let own = u32::from_le_bytes(rec[28..32].try_into().unwrap_or_default());
             if vx_formats::deflate::crc32(0, &rec[..28]) != own {
                 continue;
@@ -499,16 +535,82 @@ fn scan_index(
             if offset < FILE_HEADER || (len as usize) <= HEADER || end > data_len {
                 continue;
             }
+            // Appends never overlap, so a record starting inside earlier ones
+            // reused space whose data was lost while its index records survived.
+            // The blob MAC does not cover the key: left in place, such a record
+            // could serve the new blob under the old name.
+            if offset < data_end {
+                map.retain(|_, loc: &mut Loc| loc.offset + u64::from(loc.len) <= offset);
+                tail.retain(|t| t.offset + u64::from(t.len) <= offset);
+            }
             let key = Key(rec[..16].try_into().unwrap_or([0; 16]));
+            let loc = Loc { offset, len };
             // Later record wins (supports replacing a refused or damaged blob).
-            map.insert(key, Loc { offset, len });
-            data_end = data_end.max(end);
+            let prev_loc = map.insert(key, loc);
+            if tail.len() == TAIL_VERIFY_RECORDS {
+                tail.pop_front();
+            }
+            tail.push_back(TailRecord {
+                key,
+                prev_loc,
+                offset,
+                len,
+                prev_data_end: data_end,
+                prev_index_end: index_end,
+            });
+            data_end = end;
+            // Drop orphan records at the tail before writing any new data.
+            // Otherwise a crash between data and index writes could bring
+            // an orphan back to life under someone else's key.
+            index_end = at + ((slot + 1) * INDEX_RECORD) as u64;
         }
         remaining -= take;
         at += bytes as u64;
     }
 
-    let index_end = FILE_HEADER + (whole as u64) * (INDEX_RECORD as u64);
+    let mut bad_from = None;
+    let mut scratch = Vec::new();
+    for (idx, t) in tail.iter().enumerate() {
+        // Skip historical records already superseded by a later replacement
+        // append for the same key (e.g. repairing a damaged or driver-refused blob).
+        if map.get(&t.key) != Some(&Loc { offset: t.offset, len: t.len }) {
+            continue;
+        }
+        let len = t.len as usize;
+        if len > MAX_RECORD_LEN {
+            bad_from = Some(idx);
+            break;
+        }
+        scratch.resize(len, 0);
+        match read_all_at(data, &mut scratch, t.offset) {
+            Ok(()) => {
+                if matches!(decode(&scratch), Found::Damaged) {
+                    bad_from = Some(idx);
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                bad_from = Some(idx);
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(first_bad) = bad_from {
+        for t in tail.iter().skip(first_bad).rev() {
+            match t.prev_loc {
+                Some(prev) => {
+                    map.insert(t.key, prev);
+                }
+                None => {
+                    map.remove(&t.key);
+                }
+            }
+        }
+        data_end = tail[first_bad].prev_data_end;
+        index_end = tail[first_bad].prev_index_end;
+    }
+
     Ok((map, data_end, index_end))
 }
 
@@ -520,6 +622,17 @@ fn encode_index_record(key: Key, loc: Loc) -> [u8; INDEX_RECORD] {
     let crc = vx_formats::deflate::crc32(0, &rec[..28]);
     rec[28..32].copy_from_slice(&crc.to_le_bytes());
     rec
+}
+
+/// Whether `file` starts with `magic`. A new or short file does not. Any other
+/// read error is returned, since the header may well be intact.
+fn has_magic(file: &File, magic: &[u8; FILE_HEADER as usize]) -> io::Result<bool> {
+    let mut header = [0u8; FILE_HEADER as usize];
+    match read_all_at(file, &mut header, 0) {
+        Ok(()) => Ok(header == *magic),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_all_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
@@ -616,4 +729,212 @@ fn read_exact_at_overlapped(file: &File, mut dst: &mut [u8], mut offset: u64) ->
         offset += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    fn append(pack: &Pack, name: &str, blob: &[u8]) {
+        let write = PendingWrite { name, blob, pre_encoded: None, replace: false };
+        pack.append_batch(&[write], &mut WriteBuffers::new()).unwrap();
+    }
+
+    #[test]
+    fn failed_index_write_forces_recovery_before_next_batch() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vx-pack-reopen-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = "11111111111111111111111111111111";
+        let lost = "22222222222222222222222222222222";
+        let later = "33333333333333333333333333333333";
+        let pack = Pack::open(dir.clone());
+        append(&pack, first, &[1; 512]);
+        // Force a real index I/O error after the data write succeeds.
+        pack.writer.lock().as_mut().unwrap().index = File::open(dir.join(INDEX_FILE)).unwrap();
+        let write = PendingWrite { name: lost, blob: &[2; 512], pre_encoded: None, replace: false };
+        assert!(pack.append_batch(&[write], &mut WriteBuffers::new()).is_err());
+        assert!(pack.writer.lock().is_none());
+        append(&pack, later, &[3; 512]);
+        drop(pack);
+
+        let pack = Pack::open(dir.clone());
+        assert!(matches!(pack.read(first), Found::Blob(ref b) if b[..] == [1; 512]));
+        assert!(matches!(pack.read(lost), Found::Absent));
+        assert!(matches!(pack.read(later), Found::Blob(ref b) if b[..] == [3; 512]));
+        drop(pack);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_header_fails_the_batch_without_erasing_the_pack() {
+        let dir = std::env::temp_dir().join(format!("vx-pack-header-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old = "11111111111111111111111111111111";
+        let new = "22222222222222222222222222222222";
+        let pack = Pack::open(dir.clone());
+        append(&pack, old, &[1; 512]);
+        drop(pack);
+        let paths = [dir.join(DATA_FILE), dir.join(INDEX_FILE)];
+        let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+
+        let pack = Pack::open(dir.clone());
+        for path in &paths {
+            // Windows byte-range locks are mandatory: reads through the
+            // writer's own handle fail with a real error, not end of file.
+            let locked = OpenOptions::new().read(true).write(true).open(path).unwrap();
+            locked.lock().unwrap();
+            let write = PendingWrite { name: new, blob: &[2; 512], pre_encoded: None, replace: false };
+            assert!(pack.append_batch(&[write], &mut WriteBuffers::new()).is_err());
+            assert!(pack.writer.lock().is_none());
+            assert!(pack.on_disk(old));
+            locked.unlock().unwrap();
+            drop(locked);
+            assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+        }
+
+        // The same container recovers once the headers can be read again.
+        append(&pack, new, &[2; 512]);
+        drop(pack);
+        let pack = Pack::open(dir.clone());
+        assert!(matches!(pack.read(old), Found::Blob(ref b) if b[..] == [1; 512]));
+        assert!(matches!(pack.read(new), Found::Blob(ref b) if b[..] == [2; 512]));
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_or_foreign_headers_still_start_a_new_pack() {
+        let dir = std::env::temp_dir().join(format!("vx-pack-bad-header-{}", std::process::id()));
+        let name = "11111111111111111111111111111111";
+        for header in [&b""[..], &DATA_MAGIC[..7], &b"NOTAPACKNOTAPACK"[..]] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(DATA_FILE), header).unwrap();
+            std::fs::write(dir.join(INDEX_FILE), INDEX_MAGIC).unwrap();
+            let pack = Pack::open(dir.clone());
+            append(&pack, name, &[1; 512]);
+            drop(pack);
+            let pack = Pack::open(dir.clone());
+            assert!(matches!(pack.read(name), Found::Blob(ref b) if b[..] == [1; 512]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_record_of_lost_data_does_not_alias_a_later_append() {
+        let dir = std::env::temp_dir().join(format!("vx-pack-lost-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let k1 = "11111111111111111111111111111111";
+        let k2 = "22222222222222222222222222222222";
+        let k3 = "33333333333333333333333333333333";
+
+        let pack = Pack::open(dir.clone());
+        append(&pack, k1, &[1; 512]);
+        let data_len = std::fs::metadata(dir.join(DATA_FILE)).unwrap().len();
+        let index_len = std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len();
+        append(&pack, k2, &[2; 512]);
+        drop(pack);
+
+        // The index record of k2 reached the disk, its data did not.
+        OpenOptions::new().write(true).open(dir.join(DATA_FILE)).unwrap().set_len(data_len).unwrap();
+
+        // k3 takes the offset and length k2's record still names.
+        let pack = Pack::open(dir.clone());
+        append(&pack, k3, &[3; 512]);
+        drop(pack);
+
+        let pack = Pack::open(dir.clone());
+        assert!(matches!(pack.read(k1), Found::Blob(ref b) if b[..] == [1; 512]));
+        assert!(matches!(pack.read(k2), Found::Absent));
+        assert!(matches!(pack.read(k3), Found::Blob(ref b) if b[..] == [3; 512]));
+        drop(pack);
+
+        // Simulate losing the last index write after the replacement data
+        // landed. No stale k2 index entry may survive in that position.
+        assert_eq!(std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len(), index_len + INDEX_RECORD as u64);
+        OpenOptions::new().write(true).open(dir.join(INDEX_FILE)).unwrap().set_len(index_len).unwrap();
+        let pack = Pack::open(dir.clone());
+        assert!(!pack.on_disk(k2));
+        assert!(!pack.on_disk(k3));
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn longer_stale_record_drops_only_itself_and_not_the_live_ones() {
+        let dir = std::env::temp_dir().join(format!("vx-pack-long-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<String> = (1..=4).map(|i| format!("{i:032x}")).collect();
+        // Below the compression threshold, so record lengths are exact.
+        let blobs: [Vec<u8>; 4] = [vec![1; 40], vec![2; 100], vec![3; 40], vec![4; 100]];
+
+        let pack = Pack::open(dir.clone());
+        append(&pack, &names[0], &blobs[0]);
+        let data_len = std::fs::metadata(dir.join(DATA_FILE)).unwrap().len();
+        append(&pack, &names[1], &blobs[1]);
+        drop(pack);
+        OpenOptions::new().write(true).open(dir.join(DATA_FILE)).unwrap().set_len(data_len).unwrap();
+
+        // The stale record now spans the third blob and part of the fourth.
+        let pack = Pack::open(dir.clone());
+        append(&pack, &names[2], &blobs[2]);
+        append(&pack, &names[3], &blobs[3]);
+        drop(pack);
+
+        let pack = Pack::open(dir.clone());
+        assert!(!pack.on_disk(&names[1]));
+        // The lost blob can be stored again, without `replace`.
+        append(&pack, &names[1], &blobs[1]);
+        drop(pack);
+
+        let pack = Pack::open(dir.clone());
+        for (name, blob) in names.iter().zip(&blobs) {
+            assert!(matches!(pack.read(name), Found::Blob(ref b) if b[..] == blob[..]), "{name}");
+        }
+        drop(pack);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_filled_tail_payload_rolls_back_to_last_verified_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("vx-pack-zero-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let k1 = "11111111111111111111111111111111";
+        let k2 = "22222222222222222222222222222222";
+        let k3 = "33333333333333333333333333333333";
+
+        let pack = Pack::open(dir.clone());
+        append(&pack, k1, &[7; 256]);
+        pack.sync().unwrap();
+        let good_data_len = std::fs::metadata(dir.join(DATA_FILE)).unwrap().len();
+        append(&pack, k2, &[8; 256]);
+        append(&pack, k3, &[9; 256]);
+        drop(pack);
+
+        // Simulate an OS crash where `pack.index` and `pack.data` file size were
+        // persisted, while the newly extended `pack.data` tail remained zeroed.
+        let total_data_len = std::fs::metadata(dir.join(DATA_FILE)).unwrap().len();
+        let zeros = vec![0u8; (total_data_len - good_data_len) as usize];
+        let data_file = OpenOptions::new().write(true).open(dir.join(DATA_FILE)).unwrap();
+        write_all_at(&data_file, &zeros, good_data_len).unwrap();
+        drop(data_file);
+
+        let reopened = Pack::open(dir.clone());
+        assert!(reopened.on_disk(k1));
+        assert!(!reopened.on_disk(k2), "damaged tail entry must not be reported on disk");
+        assert!(!reopened.on_disk(k3), "entries behind damaged tail must roll back");
+        append(&reopened, k2, &[8; 256]);
+        reopened.sync().unwrap();
+        drop(reopened);
+
+        let verified = Pack::open(dir.clone());
+        assert!(matches!(verified.read(k1), Found::Blob(ref b) if b[..] == [7; 256]));
+        assert!(matches!(verified.read(k2), Found::Blob(ref b) if b[..] == [8; 256]));
+        assert!(matches!(verified.read(k3), Found::Absent));
+        drop(verified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

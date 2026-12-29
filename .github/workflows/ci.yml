@@ -173,8 +173,10 @@ jobs:
         if: needs.changes.outputs.runtime == 'true'
         uses: actions/cache@v4
         with:
-          path: runtime/target/shader-replace
-          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+          path: |
+            runtime/target/shader-replace
+            runtime/target/shader-replace-dxc.txt
+          key: shader-replace-sdk-v2-${{ runner.os }}-${{ hashFiles('runtime/shaders/**', 'runtime/apps/victory/build.rs', 'runtime/apps/victory/build_support/**') }}
       - name: Refresh cached shader timestamps
         if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
         shell: powershell
@@ -231,8 +233,10 @@ jobs:
         if: needs.changes.outputs.runtime == 'true'
         uses: actions/cache@v4
         with:
-          path: runtime/target/shader-replace
-          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+          path: |
+            runtime/target/shader-replace
+            runtime/target/shader-replace-dxc.txt
+          key: shader-replace-sdk-v2-${{ runner.os }}-${{ hashFiles('runtime/shaders/**', 'runtime/apps/victory/build.rs', 'runtime/apps/victory/build_support/**') }}
       - name: Refresh cached shader timestamps
         if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
         shell: powershell
@@ -291,8 +295,10 @@ jobs:
         if: needs.changes.outputs.runtime == 'true'
         uses: actions/cache@v4
         with:
-          path: runtime/target/shader-replace
-          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+          path: |
+            runtime/target/shader-replace
+            runtime/target/shader-replace-dxc.txt
+          key: shader-replace-sdk-v2-${{ runner.os }}-${{ hashFiles('runtime/shaders/**', 'runtime/apps/victory/build.rs', 'runtime/apps/victory/build_support/**') }}
       - name: Refresh cached shader timestamps
         if: needs.changes.outputs.runtime == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
         shell: powershell
@@ -438,8 +444,10 @@ jobs:
         if: needs.changes.outputs.package == 'true'
         uses: actions/cache@v4
         with:
-          path: runtime/target/shader-replace
-          key: shader-replace-sdk-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}
+          path: |
+            runtime/target/shader-replace
+            runtime/target/shader-replace-dxc.txt
+          key: shader-replace-sdk-v2-${{ runner.os }}-${{ hashFiles('runtime/shaders/**', 'runtime/apps/victory/build.rs', 'runtime/apps/victory/build_support/**') }}
       - name: Refresh cached shader timestamps
         if: needs.changes.outputs.package == 'true' && steps.shaders-cache.outputs.cache-hit == 'true'
         shell: powershell

@@ -197,6 +197,33 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// Only the launch override proves that rays are off. An idle frame, a missing
+/// builder or a yet-to-be-created device says nothing about the next dispatch.
+fn off_value(value: Option<&str>) -> bool {
+    value.is_some_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off"))
+}
+
+pub(crate) fn explicitly_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| off_value(std::env::var("VICTORYX_RT").ok().as_deref()))
+}
+
+/// Checked after the builder imports are bound, before the title starts.
+/// Both the GPU mode and the policy on console walks are fixed for the run.
+pub fn ray_scene_unused() -> bool {
+    explicitly_off() && crate::bvh::hooked() && drop_unbuilt()
+}
+
+#[test]
+fn only_the_existing_rt_off_words_disable_rays() {
+    for value in [None, Some(""), Some("1"), Some("on"), Some("auto"), Some("false"), Some("no")] {
+        assert!(!off_value(value));
+    }
+    for value in ["0", " Off ", "OFF", " 0 "] {
+        assert!(off_value(Some(value)));
+    }
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -208,7 +235,7 @@ fn ready() -> Option<&'static Ready> {
         .get_or_init(|| {
             // `VICTORYX_RT=0` (or `off`): host ray tracing off as on a device below tier 1.1, for
             // measurements with and without it. Unset, nothing changes.
-            if std::env::var("VICTORYX_RT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+            if explicitly_off() {
                 tracing::warn!("host ray tracing: turned off by VICTORYX_RT");
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
@@ -892,6 +919,11 @@ struct Structure {
     build_flags: u32,
     /// Stable geometry/instance signature validated on `PERFORM_UPDATE`.
     geom_sig: u64,
+    /// A static prebuilt bottom level: what it was built from ([`Content`]), shared by every
+    /// name that takes the same structure through the cache ([`BLAS_CACHE`]). `None` for a
+    /// top level, a structure the title builds, updates or copies, and a prebuilt one whose
+    /// inputs the CPU cannot read.
+    content: Option<Arc<Content>>,
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
@@ -1878,6 +1910,9 @@ impl Recordings {
                 }
             }
         }
+        // A static prebuilt structure written over at its name stays for a later
+        // name of the same content.
+        blas_cache_keep(old.iter().map(|g| &**g));
         // `STARTED` includes this submission. Retiring here covers readers
         // submitted after recording and before this writer actually ran.
         if !old.is_empty() || !shown.is_empty() {
@@ -2416,6 +2451,8 @@ fn ended(_at: u64, gone: Option<Displaced>) {
         with(&TOPS, |m| m.remove(&_at));
     }
     if let Some(old) = gone {
+        // A static prebuilt structure stays for a later name of the same content.
+        blas_cache_keep(old.versions.submitted.as_deref());
         crate::host::retire_release(0, old);
     }
 }
@@ -2427,6 +2464,7 @@ fn ended_on(l: &HostList, _at: u64, gone: Option<Displaced>) {
         with(&TOPS, |m| m.remove(&_at));
     }
     if let Some(old) = gone {
+        blas_cache_keep(old.versions.submitted.as_deref());
         l.hold(Box::new(RetireOnDrop(Some(old))));
     }
 }
@@ -2446,6 +2484,8 @@ pub(crate) fn released(at: usize, len: usize) {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
+    // A keyed build not yet run that reads these bytes may read another resource's.
+    content_released(from, to);
     let ended_here: Vec<(u64, Displaced)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
@@ -2611,6 +2651,42 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
 }
 
+// Only count fallbacks when recording, never during the earlier size and
+// scratch checks. The AMD-only bucket requires an otherwise legal refit.
+#[cfg(any(feature = "diagnostics", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildReason {
+    Missing,
+    Level,
+    Static,
+    Geometry,
+    Flags,
+    AmdCompaction,
+}
+
+#[cfg(feature = "diagnostics")]
+static REBUILDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[cfg(any(feature = "diagnostics", test))]
+fn rebuild_reason(
+    existing: Option<(bool, bool, u32, u64)>,
+    top: bool,
+    geom_sig: u64,
+    flags: u32,
+    amd: bool,
+) -> RebuildReason {
+    match existing {
+        None => RebuildReason::Missing,
+        Some(s) if s.0 != top => RebuildReason::Level,
+        Some(s) if !s.1 => RebuildReason::Static,
+        Some(s) if s.3 != geom_sig => RebuildReason::Geometry,
+        Some(s) if amd && (s.2 ^ flags) & ALLOW_COMPACTION != 0 && update_compatible(s, top, flags, geom_sig) => {
+            RebuildReason::AmdCompaction
+        }
+        Some(_) => RebuildReason::Flags,
+    }
+}
+
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility (ported from `larpcity/larp` #5464, GPL-3.0-or-later).
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
@@ -2666,6 +2742,30 @@ fn resolved_build_flags(
     if amd { flags } else { flags & !ALLOW_COMPACTION }
 }
 
+/// The flags of an update request with its source's `ALLOW_COMPACTION`, on AMD. D3D12 asks that
+/// an update's flags match its source's (`ALLOW_UPDATE` and `PERFORM_UPDATE` aside), so a request
+/// without the flag its source was built with can only refit with the flag put back; without it
+/// [`resolved_build_flags`] makes a full build of it. A request that adds the flag stays as it is:
+/// no update can add it, and the full build it becomes is what gives the title the compacted size
+/// it asks for. Other vendors' updates never carry the flag.
+#[inline]
+fn inherited_update_flags(flags: u32, source: (bool, bool, u32, u64), top: bool, geom_sig: u64, amd: bool) -> u32 {
+    let without = flags & (PERFORM_UPDATE | ALLOW_COMPACTION) == PERFORM_UPDATE;
+    if amd && without && source.2 & ALLOW_COMPACTION != 0 && update_compatible(source, top, flags, geom_sig) {
+        flags | ALLOW_COMPACTION
+    } else {
+        flags
+    }
+}
+
+/// Whether the scratch of an update with inherited flags is no more than the full build it
+/// replaces needs: then every range of the title's that was enough for that build is enough for
+/// the update, and no request built before is refused.
+#[inline]
+fn inherited_scratch_fits(update: u64, full: u64) -> bool {
+    update <= full
+}
+
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An NVIDIA in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query
 /// on an update), but the structure keeps the compactability and compacted size record of the
@@ -2688,7 +2788,8 @@ const SLAB: u64 = 4 << 20;
 const SLAB_OWN: u64 = SLAB / 2;
 
 /// Minimum raw BLAS size eligible for transparent post-build compaction of `rehydrated()` BLASes.
-const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
+/// Small 4–32 KiB static props skip double allocation + compaction readback/copy overhead.
+const REHYDRATE_COMPACT_MIN_BYTES: u64 = 32_768;
 /// Minimum VRAM savings required to compact a BLAS already residing in a persistent slab.
 const REHYDRATE_COMPACT_MIN_SAVED: u64 = 2048;
 /// Per-submission compaction copy budget: at most 4 BLASes or 16 MiB per submission;
@@ -2793,6 +2894,10 @@ struct Lease {
     gpu: u64,
     /// True when allocated from [`STAGING_SLABS`] (uncompacted rehydrate build awaiting compaction).
     staging: bool,
+    /// Set before a content-keyed structure ([`Content`]) in the range is published: from then
+    /// on the range is written once and never built in place again ([`record_jobs`]), so every
+    /// name that shares it through the cache ([`BLAS_CACHE`]) reads the same structure.
+    shared: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -2849,7 +2954,7 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu, staging })
+        Some(Lease { slab: id, at, len, resource, gpu, staging, shared: AtomicBool::new(false) })
     }
 }
 
@@ -2877,6 +2982,630 @@ impl Drop for Lease {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire_release(0, b.resource);
         }
+    }
+}
+
+// ---- the static prebuilt structures' content cache ----
+//
+// The title streams the same static meshes in and out as the camera moves: a mesh whose memory
+// was taken back comes again at another title address, and its rehydrate was a full host build
+// (decodes, the build, the positions' copy, the compaction) of a structure the layer had built
+// before. A static prebuilt bottom level is therefore keyed by what it is built from
+// ([`Content`]: the build's flags, the geometries' descriptions and transforms, and the bytes
+// of the vertex and index buffers, BLAKE3 to 128 bits), and a structure whose name ends stays
+// in [`BLAS_CACHE`], up to a cap of bytes, the least recently used let go first. A rehydrate
+// of the same content takes that structure: its name is mapped to the same range of a slab
+// ([`Lease`]) and the same positions' copy ([`Range`]), and nothing is decoded, built or copied.
+//
+// Why two names may share one structure: a top level's instances are translated through [`MAP`]
+// to the host structure's card address, never the title's, and every holder (the record, the top
+// levels built over it, the lists) holds the range and the copy by count. A name that ends lets
+// go of its own count only. The key is content and never an address, so a title address freed
+// and used again cannot be taken for what stood there before; and a keyed structure's range is
+// written once ([`Lease::shared`], [`Range::shared`]): never built or copied over in place.
+//
+// What is never keyed: top levels, anything the title builds, updates or copies (their inputs
+// may be the GPU's, and the title sizes and compacts them itself), and a prebuilt structure
+// whose buffers the CPU cannot read as the card has them ([`content_source`]).
+//
+// Locks: [`BLAS_CACHE`] and [`CONTENT_WATCH`] are leaves (nothing is taken under them, and what
+// they let go of is dropped after them); either may be taken under [`MAP`].
+
+/// The bytes of structures and positions' copies the cache keeps past their names, in MiB,
+/// unless `VICTORYX_RT_BLAS_CACHE` says another.
+const BLAS_CACHE_MB: u64 = 128;
+
+/// `VICTORYX_RT_BLAS_CACHE` as the cache's cap in bytes: `0`, `off`, `false` or `no` none (the
+/// cache is off), a number of MiB from 16 to 4096 that many, anything else or unset
+/// [`BLAS_CACHE_MB`].
+fn parse_blas_cache(value: Option<&str>) -> u64 {
+    let mb = match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<u64>().ok().filter(|mb| (16..=4096).contains(mb)).unwrap_or(BLAS_CACHE_MB),
+        None => BLAS_CACHE_MB,
+    };
+    mb << 20
+}
+
+/// A content whose build has not run on the card, or whose inputs were not read again since.
+const CONTENT_PENDING: u8 = 0;
+/// A content whose build ran on the card from inputs that were the key's before and after.
+const CONTENT_SEALED: u8 = 1;
+/// A content whose structure may not be the key's: never taken or kept by the cache.
+const CONTENT_SPOILED: u8 = 2;
+
+/// What a static prebuilt bottom level was built from: the key ([`ContentPlan::digest`] at the
+/// title's call) and whether the structure is known to be that key's. It is only once the
+/// build has run on the card and the inputs, read again then, still hash to the key, with no
+/// range of streamed memory they lie in taken back in between ([`ContentSeal`]); it is not
+/// when the builder's list runs again ([`seal_on_submission`]). Only a sealed content is kept
+/// by the cache or taken from it.
+struct Content {
+    key: u128,
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl Content {
+    fn new(key: u128) -> Content {
+        Content { key, state: std::sync::atomic::AtomicU8::new(CONTENT_PENDING) }
+    }
+
+    fn sealed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CONTENT_SEALED
+    }
+
+    /// Pending to sealed; false for a content spoiled meanwhile, which stays so.
+    fn seal(&self) -> bool {
+        self.state
+            .compare_exchange(CONTENT_PENDING, CONTENT_SEALED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// For good: a sealed content is spoiled too.
+    fn spoil(&self) {
+        self.state.store(CONTENT_SPOILED, Ordering::Release);
+    }
+}
+
+/// Values by key up to a cap of bytes, the least recently used let go first. Nothing is
+/// dropped under the caller's lock: what is let go of is returned.
+struct Quarantine<V> {
+    /// By key: the value, its bytes, its last use.
+    by_key: BTreeMap<u128, (V, u64, u64)>,
+    /// The keys by their last use, the oldest first.
+    by_use: BTreeMap<u64, u128>,
+    bytes: u64,
+    uses: u64,
+}
+
+impl<V> Quarantine<V> {
+    const fn new() -> Self {
+        Self { by_key: BTreeMap::new(), by_use: BTreeMap::new(), bytes: 0, uses: 0 }
+    }
+
+    /// Marks `key` used now; false when it is not kept.
+    fn touch(&mut self, key: u128) -> bool {
+        let Some(entry) = self.by_key.get_mut(&key) else { return false };
+        self.by_use.remove(&entry.2);
+        self.uses += 1;
+        entry.2 = self.uses;
+        self.by_use.insert(self.uses, key);
+        true
+    }
+
+    /// The value kept under `key`, used now.
+    fn get(&mut self, key: u128) -> Option<&V> {
+        if !self.touch(key) {
+            return None;
+        }
+        self.by_key.get(&key).map(|entry| &entry.0)
+    }
+
+    fn remove(&mut self, key: u128) -> Option<V> {
+        let (value, bytes, used) = self.by_key.remove(&key)?;
+        self.by_use.remove(&used);
+        self.bytes -= bytes;
+        Some(value)
+    }
+
+    /// Keeps `value` of `bytes` under `key` and returns what is let go of: `value` itself when
+    /// the key is kept already (the kept one is used now) or when it alone is over `cap`, else
+    /// the least recently used values until the bytes kept are within `cap`.
+    fn put(&mut self, key: u128, value: V, bytes: u64, cap: u64) -> Vec<V> {
+        if bytes > cap || self.touch(key) {
+            return vec![value];
+        }
+        self.uses += 1;
+        self.by_key.insert(key, (value, bytes, self.uses));
+        self.by_use.insert(self.uses, key);
+        self.bytes += bytes;
+        let mut let_go = Vec::new();
+        while self.bytes > cap {
+            let Some((_, oldest)) = self.by_use.pop_first() else { break };
+            if let Some((value, bytes, _)) = self.by_key.remove(&oldest) {
+                self.bytes -= bytes;
+                let_go.push(value);
+            }
+        }
+        let_go
+    }
+
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn drain(&mut self) -> Vec<V> {
+        self.by_use.clear();
+        self.bytes = 0;
+        std::mem::take(&mut self.by_key).into_values().map(|(v, _, _)| v).collect()
+    }
+}
+
+/// Whether any of `reads` (address, bytes) shares a byte with `[from, to)`.
+fn reads_meet(reads: &[(u64, u64)], from: u64, to: u64) -> bool {
+    reads.iter().any(|&(at, len)| len != 0 && at < to && from < at.saturating_add(len))
+}
+
+// (the rest of the cache names the layer's own structures)
+
+/// The cache's cap in bytes ([`parse_blas_cache`]), at most a quarter of the positions' pool
+/// (a kept structure keeps its positions' copy); 0: the cache is off, nothing is keyed.
+fn blas_cache_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_blas_cache(std::env::var("VICTORYX_RT_BLAS_CACHE").ok().as_deref()).min(pool_bytes() / 4);
+        tracing::info!(
+            mb = cap >> 20,
+            "ray tracing: static prebuilt structures kept by content past their names (VICTORYX_RT_BLAS_CACHE=0 \
+             disables, a number of MiB sets the cap)"
+        );
+        cap
+    })
+}
+
+/// A static prebuilt bottom level as the cache keeps it and a name takes it: its content, its
+/// range of a persistent slab, its positions' copy, and what a record says of it.
+#[derive(Clone)]
+struct CachedBlas {
+    content: Arc<Content>,
+    lease: Arc<Lease>,
+    range: Option<Arc<Range>>,
+    size: u64,
+    build_flags: u32,
+    geom_sig: u64,
+}
+
+impl CachedBlas {
+    /// `s` as the cache keeps it: a bottom level of sealed content in its final range (a
+    /// structure still in a staging slab waits for its compaction, which would move it from
+    /// under another name). Its range and copy are marked shared, were they not already.
+    fn of(s: &Structure) -> Option<CachedBlas> {
+        if s.top || s.updatable {
+            return None;
+        }
+        let content = s.content.as_ref().filter(|c| c.sealed())?;
+        let lease = s.lease.as_ref().filter(|l| !l.staging)?;
+        lease.shared.store(true, Ordering::Release);
+        if let Some(r) = &s.range {
+            r.shared.store(true, Ordering::Release);
+        }
+        Some(CachedBlas {
+            content: content.clone(),
+            lease: lease.clone(),
+            range: s.range.clone(),
+            size: s.size,
+            build_flags: s.build_flags,
+            geom_sig: s.geom_sig,
+        })
+    }
+
+    /// The structure standing at a name, when it is of content `key` and nothing is recorded
+    /// over it: a rehydrate of the same content at the same name takes it again.
+    fn of_standing(versions: &Versions, key: u128) -> Option<CachedBlas> {
+        if !versions.pending.is_empty() {
+            return None;
+        }
+        let standing = versions.submitted.as_ref()?;
+        if standing.content.as_ref().is_none_or(|c| c.key != key) {
+            return None;
+        }
+        CachedBlas::of(standing)
+    }
+
+    /// The bytes it keeps: its range of a slab and its positions' copy.
+    fn bytes(&self) -> u64 {
+        self.lease.len + self.range.as_ref().map_or(0, |r| r.len)
+    }
+
+    /// The record of a name that takes it: as a compacted prebuilt structure's
+    /// ([`CompactPublish`]), in the same range, with the same copy.
+    fn structure(&self) -> Structure {
+        Structure {
+            resource: self.lease.resource.clone(),
+            gpu: self.lease.gpu,
+            size: self.size,
+            lease: Some(self.lease.clone()),
+            span: None,
+            top: false,
+            updatable: false,
+            holds: None,
+            range: self.range.clone(),
+            ranges: None,
+            compactable: false,
+            compacted: None,
+            refitted: false,
+            updated: None,
+            indices: None,
+            build_flags: self.build_flags,
+            geom_sig: self.geom_sig,
+            content: Some(self.content.clone()),
+        }
+    }
+}
+
+/// The structures kept past their names, by content.
+static BLAS_CACHE: Mutex<Quarantine<CachedBlas>> = Mutex::new(Quarantine::new());
+
+fn blas_cache() -> std::sync::MutexGuard<'static, Quarantine<CachedBlas>> {
+    BLAS_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops structures kept past their names when VRAM usage exceeds the residency
+/// watermark (`VICTORYX_VRAM_WATERMARK_PCT`), releasing leases outside `BLAS_CACHE`.
+pub(crate) fn trim_blas_cache_under_pressure() {
+    if !crate::cardmem::above_watermark() {
+        return;
+    }
+    let let_go = blas_cache().drain();
+    if !let_go.is_empty() {
+        BLAS_CACHE_N[N_LET_GO].fetch_add(let_go.len() as u64, Ordering::Relaxed);
+        crate::host::retire_release(0, let_go);
+    }
+}
+
+/// Names that took a structure from the cache in place of a build.
+const N_SERVED: usize = 0;
+/// Of the rehydrates claimed from the cache, those that took the structure standing at their
+/// own name.
+const N_STANDING: usize = 1;
+/// Keyed builds (the cache had nothing of their content).
+const N_KEYED: usize = 2;
+/// Static prebuilt builds not keyed: inputs the CPU cannot read as the card has them, or too large.
+const N_UNKEYED: usize = 3;
+const N_SEALED: usize = 4;
+/// Contents spoiled: inputs changed or taken back before the build ran, or the list ran again.
+const N_SPOILED: usize = 5;
+/// Structures kept at their name's end.
+const N_KEPT: usize = 6;
+/// Structures let go of for the cap.
+const N_LET_GO: usize = 7;
+static BLAS_CACHE_N: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A bottom level whose inputs are over this many bytes is not keyed: it is read twice, at the
+/// call and when its build has run.
+const CONTENT_MOST_BYTES: u64 = 16 << 20;
+
+/// The bytes read and hashed at a time.
+const CONTENT_CHUNK: usize = 64 << 10;
+
+/// What a static prebuilt bottom level is built from, as [`ContentPlan::digest`] hashes it.
+struct ContentPlan {
+    /// The build's flags, each geometry's description, the decodes' parameters and the
+    /// transforms' bytes as read at the call: all of the inputs but the buffers.
+    meta: Vec<u8>,
+    /// The buffers the build reads, in its order: (title address, bytes).
+    reads: Vec<(u64, u64)>,
+}
+
+/// A keyed job's content and how to read it again.
+struct JobContent {
+    content: Arc<Content>,
+    plan: ContentPlan,
+}
+
+/// Where the CPU reads `[at, at + len)` of a build's input so that it reads what the build
+/// does on the card: the system copy of a streamed buffer's piece no program was declared to
+/// write, or title memory the host copy is brought up to date from at the submission. `None`
+/// for anything else: a piece a program writes, an address of the pieces' range with no
+/// piece, memory the GPU owns or took.
+///
+/// (counted with the vertex headers' reads of `crate::pieces`, having no reader of its own)
+fn content_source(at: u64, len: u64) -> Option<u64> {
+    let from = crate::pieces::readable_unwritten(at, len, crate::pieces::Reader::Header)?;
+    if from == at
+        && (crate::pieces::holds(at, len)
+            || crate::regions::touches_owned(at as usize, len as usize)
+            || crate::regions::touches_taken(at as usize, len as usize))
+    {
+        return None;
+    }
+    Some(from)
+}
+
+impl ContentPlan {
+    /// The key of the plan's description and its buffers' bytes as the CPU reads them now,
+    /// with where each was read (for [`CONTENT_WATCH`]); `None` when a buffer is not the
+    /// CPU's to read ([`content_source`]) or a page of it is not readable.
+    fn digest(&self) -> Option<(u128, Vec<(u64, u64)>)> {
+        thread_local! {
+            static BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"victoryx ray tracing static prebuilt bottom level 1");
+        hasher.update(&(self.meta.len() as u64).to_le_bytes());
+        hasher.update(&self.meta);
+        let mut read_at = Vec::with_capacity(self.reads.len());
+        let read_all = BYTES.with(|bytes| {
+            let mut bytes = bytes.borrow_mut();
+            bytes.resize(CONTENT_CHUNK, 0);
+            for &(at, len) in &self.reads {
+                let Some(from) = content_source(at, len) else { return false };
+                hasher.update(&len.to_le_bytes());
+                let mut done = 0u64;
+                while done < len {
+                    let n = (len - done).min(CONTENT_CHUNK as u64) as usize;
+                    if !crate::host::read_title((from + done) as *const u8, &mut bytes[..n]) {
+                        return false;
+                    }
+                    hasher.update(&bytes[..n]);
+                    done += n as u64;
+                }
+                read_at.push((from, len));
+            }
+            true
+        });
+        if !read_all {
+            return None;
+        }
+        let hash = hasher.finalize();
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&hash.as_bytes()[..16]);
+        Some((u128::from_le_bytes(key), read_at))
+    }
+}
+
+/// The plan of `job`, just made by [`job`] on this thread (its buffers' host copies are still
+/// in [`COPIES`]): a static bottom level (no update taken or made) with triangles to read, all
+/// of them in copies whose bytes the CPU has ([`content_source`] says where): a copy whose card
+/// buffer is the layer's own holds its bytes itself unless it is a streamed buffer's piece.
+fn content_plan(job: &Job) -> Option<ContentPlan> {
+    if job.top || job.geometries.is_empty() || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
+        return None;
+    }
+    let reads = COPIES.with(|c| {
+        let c = c.borrow();
+        let inputs = c.get(job.inputs.0..job.inputs.1)?;
+        let mut reads = Vec::with_capacity(inputs.len());
+        let mut bytes = 0u64;
+        for (copy, at, len) in inputs {
+            if copy.only_held() && !crate::pieces::holds(*at, *len) {
+                return None;
+            }
+            bytes = bytes.saturating_add(*len);
+            reads.push((*at, *len));
+        }
+        (!reads.is_empty() && bytes <= CONTENT_MOST_BYTES).then_some(reads)
+    })?;
+    let mut meta: Vec<u8> = Vec::with_capacity(32 + job.geometries.len() * 24 + job.transforms.len() * 52);
+    let mut put = |v: u32| meta.extend_from_slice(&v.to_le_bytes());
+    put(job.flags);
+    put(job.count);
+    put(job.geometries.len() as u32);
+    for g in &job.geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let t = unsafe { g.Anonymous.Triangles };
+        put(g.Flags.0 as u32);
+        put(t.IndexFormat.0 as u32);
+        put(t.VertexFormat.0 as u32);
+        put(t.IndexCount);
+        put(t.VertexCount);
+        put(t.VertexBuffer.StrideInBytes as u32);
+    }
+    put(job.decodes.len() as u32);
+    for &(g, _, triangles, swap, ib_bytes) in &job.decodes {
+        put(g as u32);
+        put(triangles);
+        put(u32::from(swap));
+        put(ib_bytes);
+    }
+    put(job.positions.len() as u32);
+    for &(g, _, vertices, stride) in &job.positions {
+        put(g as u32);
+        put(vertices);
+        put(stride);
+    }
+    put(job.transforms.len() as u32);
+    for &(g, _, words) in &job.transforms {
+        put(g as u32);
+        for w in words {
+            put(w);
+        }
+    }
+    put(reads.len() as u32);
+    Some(ContentPlan { meta, reads })
+}
+
+/// Contents not sealed yet, with where their buffers were read: a range of streamed memory
+/// taken back before a content is sealed spoils it ([`content_released`]), since the build may
+/// then read bytes of whatever comes there next, even should the same bytes stand there again
+/// when the content is checked.
+static CONTENT_WATCH: Mutex<Vec<(std::sync::Weak<Content>, Vec<(u64, u64)>)>> = Mutex::new(Vec::new());
+/// [`CONTENT_WATCH`]'s length, for [`content_released`] to return at once when it is empty.
+static CONTENT_WATCHED: AtomicU64 = AtomicU64::new(0);
+/// Ranges of streamed memory taken back so far ([`content_released`]).
+static CONTENT_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+fn content_watch() -> std::sync::MutexGuard<'static, Vec<(std::sync::Weak<Content>, Vec<(u64, u64)>)>> {
+    CONTENT_WATCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keys static prebuilt `job` ([`Job::content`]): its inputs are read and hashed here, at the
+/// title's call, and watched from before they are read until the content is sealed (a range
+/// taken back while they were read leaves the job unkeyed: `CONTENT_RELEASES` and
+/// `CONTENT_WATCHED` are read and written in one total order, so a release either sees the
+/// watch or is seen here).
+fn key_content(job: &mut Job) {
+    if blas_cache_cap() == 0 || job.top || job.flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0 {
+        return;
+    }
+    let releases = CONTENT_RELEASES.load(Ordering::SeqCst);
+    let keyed = content_plan(job).and_then(|plan| {
+        let (key, read_at) = plan.digest()?;
+        let content = Arc::new(Content::new(key));
+        {
+            let mut watch = content_watch();
+            if watch.len() >= 64 {
+                watch.retain(|(c, _)| c.strong_count() != 0);
+            }
+            watch.push((Arc::downgrade(&content), read_at));
+            CONTENT_WATCHED.store(watch.len() as u64, Ordering::SeqCst);
+        }
+        (CONTENT_RELEASES.load(Ordering::SeqCst) == releases).then_some(JobContent { content, plan })
+    });
+    if keyed.is_none() {
+        BLAS_CACHE_N[N_UNKEYED].fetch_add(1, Ordering::Relaxed);
+    }
+    job.content = keyed;
+}
+
+/// The streaming allocator takes `[from, to)` back ([`released`]): the contents not yet sealed
+/// that read a byte of it are spoiled.
+fn content_released(from: u64, to: u64) {
+    CONTENT_RELEASES.fetch_add(1, Ordering::SeqCst);
+    if CONTENT_WATCHED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut watch = content_watch();
+    watch.retain(|(content, reads)| {
+        let Some(content) = content.upgrade() else { return false };
+        if !reads_meet(reads, from, to) {
+            return true;
+        }
+        content.spoil();
+        BLAS_CACHE_N[N_SPOILED].fetch_add(1, Ordering::Relaxed);
+        false
+    });
+    CONTENT_WATCHED.store(watch.len() as u64, Ordering::SeqCst);
+}
+
+/// The contents of the keyed builds of one list's submission, dropped once that submission has
+/// run on the card (`crate::host::retire`, as [`CompactReady`]): each is sealed when its inputs,
+/// read again now, are still its key's and nothing spoiled it meanwhile, else spoiled. The
+/// build read its inputs between the two reads.
+struct ContentSeal(Vec<JobContent>);
+
+impl Drop for ContentSeal {
+    fn drop(&mut self) {
+        for JobContent { content, plan } in self.0.drain(..) {
+            let same = plan.digest().is_some_and(|(key, _)| key == content.key);
+            {
+                let mut watch = content_watch();
+                watch.retain(|(c, _)| c.strong_count() != 0 && !std::ptr::eq(c.as_ptr(), Arc::as_ptr(&content)));
+                CONTENT_WATCHED.store(watch.len() as u64, Ordering::SeqCst);
+            }
+            if same && content.seal() {
+                BLAS_CACHE_N[N_SEALED].fetch_add(1, Ordering::Relaxed);
+            } else {
+                content.spoil();
+                BLAS_CACHE_N[N_SPOILED].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// `built`, the contents of the keyed builds recorded on `l`, are sealed once the list's first
+/// submission has run ([`ContentSeal`]). A list that is submitted again builds its structures
+/// again, from inputs read then that nobody checks: its contents are spoiled for good.
+fn seal_on_submission(l: &HostList, built: Vec<JobContent>) {
+    BLAS_CACHE_N[N_KEYED].fetch_add(built.len() as u64, Ordering::Relaxed);
+    let contents: Vec<Arc<Content>> = built.iter().map(|b| b.content.clone()).collect();
+    let pending = Mutex::new(Some(built));
+    l.defer_host(move || match pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(built) => crate::host::retire(ContentSeal(built)),
+        None => {
+            for content in &contents {
+                content.spoil();
+            }
+            BLAS_CACHE_N[N_SPOILED].fetch_add(contents.len() as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Gives each keyed job of a rehydrate call the structure of its content, where one is kept
+/// ([`Job::alias`]): the one standing at the job's own name, else the cache's. Such a job
+/// decodes and builds nothing: its name is recorded over that structure ([`record_jobs`]).
+fn blas_cache_claim(jobs: &mut [Job]) {
+    if !jobs.iter().any(|j| j.content.is_some()) {
+        return;
+    }
+    {
+        let guard = map_read();
+        if let Some(m) = guard.as_ref() {
+            for job in jobs.iter_mut() {
+                let Some(keyed) = &job.content else { continue };
+                job.alias = m.get(&job.dest).and_then(|v| CachedBlas::of_standing(v, keyed.content.key));
+                if job.alias.is_some() {
+                    BLAS_CACHE_N[N_STANDING].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    let mut spoiled: Vec<CachedBlas> = Vec::new();
+    {
+        let mut cache = blas_cache();
+        for job in jobs.iter_mut() {
+            let Some(keyed) = job.content.as_ref().filter(|_| job.alias.is_none()) else { continue };
+            let key = keyed.content.key;
+            match cache.get(key).map(|kept| (kept.content.sealed(), kept.clone())) {
+                Some((true, kept)) => job.alias = Some(kept),
+                // Its builder's list ran again since it was kept.
+                Some((false, _)) => spoiled.extend(cache.remove(key)),
+                None => {}
+            }
+        }
+    }
+    if !spoiled.is_empty() {
+        crate::host::retire_release(0, spoiled);
+    }
+    for job in jobs.iter_mut().filter(|j| j.alias.is_some()) {
+        job.content = None;
+        job.decodes.clear();
+        job.positions.clear();
+        job.transforms.clear();
+    }
+}
+
+/// The names of `ended` are gone from [`MAP`] or written over: a static prebuilt bottom level
+/// of sealed content among them stays in the cache for a later name of the same content, and
+/// what the cap lets go of for it is retired as an ended structure is. With no lock of this
+/// module held, or [`MAP`] alone.
+fn blas_cache_keep<'a>(ended: impl IntoIterator<Item = &'a Generation>) {
+    let cap = blas_cache_cap();
+    if cap == 0 {
+        return;
+    }
+    let mut let_go: Vec<CachedBlas> = Vec::new();
+    for g in ended {
+        let Some(kept) = CachedBlas::of(g) else { continue };
+        let (key, bytes) = (kept.content.key, kept.bytes());
+        let mut cache = blas_cache();
+        // One kept under the key that was spoiled since gives way.
+        if cache.get(key).is_some_and(|old| !old.content.sealed()) {
+            let_go.extend(cache.remove(key));
+        }
+        // (for a key kept already, or a value over the cap alone, `put` returns the value
+        // itself: nothing new is kept and nothing kept is let go of)
+        let new = bytes <= cap && !cache.by_key.contains_key(&key);
+        let before = let_go.len();
+        let_go.extend(cache.put(key, kept, bytes, cap));
+        if new {
+            BLAS_CACHE_N[N_KEPT].fetch_add(1, Ordering::Relaxed);
+            BLAS_CACHE_N[N_LET_GO].fetch_add((let_go.len() - before) as u64, Ordering::Relaxed);
+        }
+    }
+    if !let_go.is_empty() {
+        crate::host::retire_release(0, let_go);
     }
 }
 
@@ -3020,7 +3749,15 @@ impl Drop for CompactPublish {
                             indices: cur.indices.clone(),
                             build_flags: cur.build_flags,
                             geom_sig: cur.geom_sig,
+                            // The same structure, compacted: its content goes with it, in a
+                            // range written this once (marked before the record is seen).
+                            content: cur.content.clone(),
                         };
+                        if compacted.content.is_some()
+                            && let Some(lease) = &compacted.lease
+                        {
+                            lease.shared.store(true, Ordering::Release);
+                        }
                         if let Some(old_gen) = v.compact_in_place(spec.src_build, compacted) {
                             retired_old.push(old_gen);
                         }
@@ -3961,6 +4698,15 @@ struct Job {
     /// Stable geometry/instance layout signature computed once in [`size_job`] for validating
     /// in-place `PERFORM_UPDATE` compatibility.
     geom_sig: u64,
+    /// Bottom level: where its buffers' host copies stand in this thread's [`COPIES`], from
+    /// [`job`] until [`record`] takes them.
+    inputs: (usize, usize),
+    /// A static prebuilt bottom level's content, keyed at the call ([`key_content`]); `None`
+    /// for any other job, with the cache off, or with inputs the CPU cannot read.
+    content: Option<JobContent>,
+    /// The structure of the same content this job's name takes in place of a build
+    /// ([`blas_cache_claim`]).
+    alias: Option<CachedBlas>,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -4022,20 +4768,31 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
+            let source = (job.flags & PERFORM_UPDATE != 0)
+                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).map(|s| (s.update_source(), s.size)))
+                .flatten();
+            // The update's flags and sizes are those of the build it updates. Not for a destination
+            // this call builds before: its source is that build, not the one standing now.
+            if let Some((standing, _)) = source {
+                let flags = inherited_update_flags(job.flags, standing, job.top, job.geom_sig, amd);
+                if flags != job.flags && !jobs.iter().any(|j: &Job| j.dest == dest) {
+                    let asked = (job.flags, job.info);
+                    job.flags = flags;
+                    size_job(ready, &mut job);
+                    if !inherited_scratch_fits(job.info.UpdateScratchDataSizeInBytes, asked.1.ScratchDataSizeInBytes) {
+                        (job.flags, job.info) = asked;
+                    }
+                }
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An incompatible update falls back to a full
             // build ([`resolved_build_flags`]) and needs a full build's bytes.
-            let standing = (job.flags & PERFORM_UPDATE != 0)
-                .then(|| {
-                    map_read().as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                        let resolved =
-                            resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
-                        (resolved & PERFORM_UPDATE != 0).then_some(s.size)
-                    })
-                })
-                .flatten();
+            let standing = source.and_then(|(standing, size)| {
+                let resolved = resolved_build_flags(job.flags, Some(standing), job.top, job.geom_sig, amd);
+                (resolved & PERFORM_UPDATE != 0).then_some(size)
+            });
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & PERFORM_UPDATE != 0 => {
@@ -4175,9 +4932,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             // Rehydrated prebuilt BLASes are static non-updating world geometry; strip
-            // `PERFORM_UPDATE` and promote to `PREFER_FAST_TRACE` where enabled (NVIDIA default).
+            // `PERFORM_UPDATE` and promote to `PREFER_FAST_TRACE` where enabled (NVIDIA default),
+            // or strip `PREFER_FAST_TRACE` where disabled (AMD default).
             // When transparent rehydrate compaction is enabled, request `ALLOW_COMPACTION` for
-            // static non-updatable BLASes >= 4 KiB so post-build compaction shrinks VRAM by ~33-35%.
+            // static non-updatable BLASes >= 32 KiB so post-build compaction shrinks VRAM by ~33-35%.
             let base = effective_blas_flags(job.top, job.flags & !(PERFORM_UPDATE | ALLOW_COMPACTION), fast_trace);
             let can_compact = compact_rehydrates && !job.top && (base & ALLOW_UPDATE) == 0;
             job.flags = if can_compact { base | ALLOW_COMPACTION } else { base };
@@ -4188,6 +4946,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             }
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            // Its flags are final: a static one is keyed by what it is built from, for the
+            // structures kept by content ([`BLAS_CACHE`]).
+            key_content(&mut job);
             jobs.push(job);
         }
     }
@@ -4370,6 +5131,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                     indices: from.indices.clone(),
                     build_flags: from_build_flags,
                     geom_sig: from_geom_sig,
+                    // The title's own copy, in memory it gave: not the cache's to share.
+                    content: None,
                 },
             );
         }
@@ -4475,6 +5238,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         scratch: None,
         posts: Vec::new(),
         geom_sig: 0,
+        inputs: (0, 0),
+        content: None,
+        alias: None,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -4533,7 +5299,12 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             Err(r) => return refuse(r),
         }
     }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
+    job.inputs = COPIES.with(|c| {
+        let mut c = c.borrow_mut();
+        let from = c.len();
+        c.extend(copies);
+        (from, c.len())
+    });
     Some(job)
 }
 
@@ -4683,14 +5454,20 @@ fn static_blas_fast_trace() -> bool {
     })
 }
 
-/// Normalizes BLAS build flags when `fast_trace` is active: static / non-updating BLASes
-/// get `PREFER_FAST_TRACE` (clearing mutually exclusive `PREFER_FAST_BUILD`), while TLASes
-/// and dynamic (`ALLOW_UPDATE` / `PERFORM_UPDATE`) BLASes keep their flags untouched.
+/// Normalizes BLAS build flags: static / non-updating BLASes get `PREFER_FAST_TRACE`
+/// (clearing mutually exclusive `PREFER_FAST_BUILD`) when `fast_trace` is active, or
+/// strip title `PREFER_FAST_TRACE` when `!fast_trace` (keeping streaming builds light
+/// on AMD/RDNA 4), while TLASes and dynamic (`ALLOW_UPDATE` / `PERFORM_UPDATE`) BLASes
+/// keep their flags untouched.
 fn effective_blas_flags(top: bool, flags: u32, fast_trace: bool) -> u32 {
     let mut f = flags & 0x3F;
-    if fast_trace && !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
-        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
-        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
+    if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+        if fast_trace {
+            f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+            debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
+        } else {
+            f &= !PREFER_FAST_TRACE;
+        }
     }
     f
 }
@@ -5337,6 +6114,9 @@ struct AcceptedBuild<'p> {
     do_rehydrate_compact: bool,
     counter: usize,
     desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    /// No build: the name takes a kept structure of its content ([`BLAS_CACHE`]). Its record
+    /// is published as it is, and nothing of it is written, sized or queried.
+    alias: bool,
     /// Its record; `compactable`, `compacted` and `updated` are finalized at publication from
     /// the standing record then.
     structure: Structure,
@@ -5372,10 +6152,10 @@ impl DestBatch {
     }
 }
 
-/// Whether the record at `dest` is still the generation of build `previous`
-/// (`None`: none). Never erase a newer writer.
-fn still_previous<T>(m: &BTreeMap<u64, Versions<T>>, dest: u64, previous: Option<u64>) -> bool {
-    m.get(&dest).map(|s| s.build) == previous
+/// Whether `standing`, the newest generation at a destination, is still build
+/// `previous` (`None`: none). Never erase a newer writer.
+fn still_previous<T>(standing: Option<&Generation<T>>, previous: Option<u64>) -> bool {
+    standing.map(|s| s.build) == previous
 }
 
 /// Publishes `accepted` (emptied) into [`MAP`] under one write lock, in job order: each is
@@ -5392,8 +6172,17 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
         let mut guard = map();
         let m = guard.get_or_insert_with(BTreeMap::new);
         for mut b in accepted.drain(..) {
-            if !still_previous(m, b.dest, b.previous) {
+            // Looked up once: nothing changes the record before `Recordings::put` below.
+            let standing: Option<&Generation> = m.get(&b.dest).map(|s| &**s);
+            if !still_previous(standing, b.previous) {
                 rejected.push(b);
+                continue;
+            }
+            if b.alias {
+                into.recording.put(m, b.dest, into.list, b.structure);
+                BLAS_CACHE_N[N_SERVED].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                into.published.push((b.k, false));
                 continue;
             }
             if !b.structure.top
@@ -5430,16 +6219,15 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             });
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if b.updating && m.get(&b.dest).is_some_and(|s| s.resized()) {
+            if b.updating && standing.is_some_and(|s| s.resized()) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated, prev_compactable, stored_flags) = if b.updating {
-                let prev = m.get(&b.dest);
                 (
-                    prev.and_then(|s| s.compacted.clone()),
+                    standing.and_then(|s| s.compacted.clone()),
                     slot.clone(),
-                    prev.is_some_and(|s| s.compactable),
-                    prev.map_or(b.structure.build_flags, |s| s.build_flags),
+                    standing.is_some_and(|s| s.compactable),
+                    standing.map_or(b.structure.build_flags, |s| s.build_flags),
                 )
             } else {
                 (slot.clone(), None, false, b.structure.build_flags)
@@ -5490,6 +6278,11 @@ fn record_jobs(
     // Drain any amortized batch of fence-completed static `rehydrated()` BLAS compactions
     // into persistent `SLABS` (1 atomic load fast path when queue is empty).
     drain_rehydrate_compactions(&l4, l);
+    // A static prebuilt structure whose content is kept takes the kept structure: its job
+    // decodes, places and builds nothing ([`BLAS_CACHE`]).
+    if rehydrate {
+        blas_cache_claim(&mut jobs);
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -5505,20 +6298,6 @@ fn record_jobs(
         return false;
     }
     let amd = host_is_amd();
-    // Collect unique UAV-capable input `Shadow` buffers read by this batch's passes/builds.
-    // Used to emit targeted post-build WAR barriers when all builds use layer-owned scratch
-    // (title-scratch builds emit a global UAV barrier via `build_barriers`).
-    let mut uav_inputs: smallvec::SmallVec<[&ID3D12Resource; 8]> = smallvec::SmallVec::new();
-    let mut uav_seen: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
-    for (copy, _, _) in copies {
-        if (copy.host_shape().1 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != D3D12_RESOURCE_FLAG_NONE {
-            let raw = copy.buffer.as_raw() as usize;
-            if !uav_seen.contains(&raw) {
-                uav_seen.push(raw);
-                uav_inputs.push(&copy.buffer);
-            }
-        }
-    }
     // Every job's standing generation, snapshotted once under ONE `MAP` read lock for both
     // kept-index reuse and batched build sizing.
     let mut snapshot: Vec<Option<Arc<Generation>>> = {
@@ -5629,7 +6408,7 @@ fn record_jobs(
             continue;
         }
         let keep = kept_out.is_some() && keeps(job);
-        let mut at_kept = Vec::new();
+        let mut at_kept = if keep { Vec::with_capacity(job.decodes.len()) } else { Vec::new() };
         for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
             // SAFETY: triangle geometry descriptions (`geometry` makes only those).
             let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
@@ -5654,10 +6433,11 @@ fn record_jobs(
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
             }
             *at += decoded_indices(triangles);
-            if !keep {
+            if keep {
+                at_kept.push((g, to, triangles, swap));
+            } else {
                 last_decode = Some((key, to));
             }
-            at_kept.push((g, to, triangles, swap));
             C[C_DECODED].fetch_add(1, Ordering::Relaxed);
         }
         if keep && let Some(resource) = &kept_out {
@@ -5773,6 +6553,27 @@ fn record_jobs(
             } else {
                 snapshot[k].clone()
             };
+            // A kept structure of the job's content: the name is recorded over it, as over a
+            // build, and published with the batch (in job order, against the same standing
+            // generation); nothing is placed, sized, built or queried.
+            if let Some(kept) = job.alias.take() {
+                accepted.push(AcceptedBuild {
+                    k,
+                    dest: job.dest,
+                    previous: previous.as_ref().map(|s| s.build),
+                    title_scratch: None,
+                    need: 0,
+                    post: None,
+                    keep_whole: false,
+                    updating: false,
+                    do_rehydrate_compact: false,
+                    counter: C_REHYDRATES,
+                    desc: Default::default(),
+                    alias: true,
+                    structure: kept.structure(),
+                });
+                continue;
+            }
             let (source, was_compactable, old_lease) = previous
                 .as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
@@ -5781,6 +6582,11 @@ fn record_jobs(
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let why = rebuild_reason(source, job.top, geom_sig, job.flags, amd);
+                    REBUILDS[why as usize].fetch_add(1, Ordering::Relaxed);
+                }
             }
             let need = job.scratch_size(updating);
             let title_scratch = match job.scratch {
@@ -5850,8 +6656,10 @@ fn record_jobs(
                     (resource, gpu, Some(Arc::new(l)), None, cap)
                 }),
                 Placement::Slab => {
+                    // (never in a range a keyed structure lies in: other names may share it)
                     let reusable = old_lease.filter(|l| {
                         !l.staging
+                            && !l.shared.load(Ordering::Acquire)
                             && previous.as_ref().is_some_and(|s| {
                                 s.top == job.top && (updating || s.size >= info.ResultDataMaxSizeInBytes)
                             })
@@ -5912,6 +6720,23 @@ fn record_jobs(
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            // A keyed build, made with the flags its key was taken with: its range and its
+            // positions' copy are written this once, marked before the record is seen.
+            let content = job
+                .content
+                .as_ref()
+                .filter(|_| !updating && flags == job.flags && lease.is_some())
+                .map(|keyed| keyed.content.clone());
+            if content.is_some() {
+                if let Some(lease) = &lease {
+                    lease.shared.store(true, Ordering::Release);
+                }
+                if let Some(range) = &range {
+                    range.shared.store(true, Ordering::Release);
+                }
+            } else {
+                job.content = None;
+            }
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
@@ -5929,6 +6754,7 @@ fn record_jobs(
                     SourceAccelerationStructureData: if updating { gpu } else { 0 },
                     ScratchAccelerationStructureData: 0,
                 },
+                alias: false,
                 structure: Structure {
                     resource,
                     gpu,
@@ -5947,6 +6773,7 @@ fn record_jobs(
                     indices: job.kept.clone(),
                     build_flags: flags & !PERFORM_UPDATE,
                     geom_sig,
+                    content,
                 },
             });
         }
@@ -6009,6 +6836,14 @@ fn record_jobs(
         passes
     };
     if descs.is_empty() {
+        // Names that took kept structures are this list's writes all the same: they stand
+        // from its submission, and are taken back should it be reset without one.
+        if !recording.writes.is_empty() {
+            l.hold(Box::new(access));
+            l.note_rt_write();
+            l.mark_work();
+            recording.attach(l);
+        }
         return finish_preparation();
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -6087,8 +6922,22 @@ fn record_jobs(
     }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // Whether any accepted build uses the title's scratch buffer rather than layer scratch.
-    let title_scratch = scratch_at.iter().any(Result::is_ok);
+    // Deduplicated host buffer resources for title-scratch ranges (`title_scratch` pushed every
+    // accepted scratch `Shadow` into `copies`); falls back to unscoped global barrier only if a
+    // title scratch VA ever failed to match a buffer in `copies`.
+    let (title_scratch_res, title_scratch_unscoped) =
+        resolve_title_scratch_resources(&scratch_at, |title_va| {
+            copies
+                .iter()
+                .find(|(c, a, _)| {
+                    c.gpu(*a) == title_va || {
+                        let (start, len) = c.span();
+                        let base_va = c.gpu(start);
+                        title_va >= base_va && title_va < base_va.saturating_add(len)
+                    }
+                })
+                .map(|(c, _, _)| &c.buffer)
+        });
     // Merge `written` (DECODE/POSITIONS/INSTANCES) transitions and pre-build UAV barriers
     // into ONE `ResourceBarrier` call.
     // If a preparation pass started this batch, it already ordered prior title work via a
@@ -6131,6 +6980,7 @@ fn record_jobs(
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut batch = BuildBatch::default();
         let mut batch_res: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
+        let mut postbuild_queries = PostbuildQueryBatch::default();
         for (((desc, k, slot), &at), (res_bytes, scr_bytes, dest_res)) in
             descs.iter_mut().zip(&scratch_at).zip(&build_spans)
         {
@@ -6143,52 +6993,51 @@ fn record_jobs(
             };
             desc.ScratchAccelerationStructureData = scratch_va;
             if batch.push(jobs[*k].top, desc.DestAccelerationStructureData, *res_bytes, scratch_va, *scr_bytes) {
-                let barriers = build_barriers(&batch_res, scratch.as_ref(), title_scratch);
+                let barriers = build_barriers(
+                    &batch_res,
+                    scratch.as_ref(),
+                    title_scratch_unscoped,
+                    title_scratch_res.iter().copied(),
+                );
                 l4.ResourceBarrier(&barriers);
+                postbuild_queries.emit(&l4, post_gpu);
                 batch_res.clear();
                 C[C_INTER_BUILD_BARRIER].fetch_add(1, Ordering::Relaxed);
             }
-            if !title_scratch && batch_res.iter().all(|r| r.as_raw() != dest_res.as_raw()) {
+            if !title_scratch_unscoped && batch_res.iter().all(|r| r.as_raw() != dest_res.as_raw()) {
                 batch_res.push(dest_res.clone());
             }
-            let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s.index),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            l4.BuildRaytracingAccelerationStructure(desc, None);
+            if let Some(s) = slot.filter(|s| s.query) {
+                postbuild_queries.push(desc.DestAccelerationStructureData, s.index);
+            }
         }
-        // Scoped to the built structures, layer scratch, and auxiliary buffers when all builds
-        // used layer scratch, or global when any build used the title's scratch (so later title
-        // passes cannot overwrite title scratch while a build is still using it).
+        // Scoped to the built structures, layer or title scratch buffers, and auxiliary buffers
+        // (falling back to global only if a title scratch buffer lacked a resolved `Shadow`, or
+        // when the distinct resource count exceeds `MOST_SCOPED`).
         // (`post.resource` is transitioned lazily in `give_sizes` only if a GPU copy reads it.)
-        let mut after = build_barriers(&dest_resources, scratch.as_ref(), title_scratch);
-        if !title_scratch {
-            let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 16]> = smallvec::SmallVec::new();
-            for r in dest_resources.iter().chain(scratch.iter()) {
-                seen.push(r.as_raw());
-            }
-            let mut push_extra = |res: &ID3D12Resource| {
-                let raw = res.as_raw();
-                if !seen.contains(&raw) {
-                    seen.push(raw);
-                    after.push(uav_barrier_for(res));
-                }
-            };
-            for &res in &uav_inputs {
-                push_extra(res);
-            }
-            if !writes.is_empty() || !instances_prepared.arrays.is_empty() {
-                push_extra(&ready.copies._pool);
-            }
-            #[cfg(feature = "diagnostics")]
-            if !instances_prepared.arrays.is_empty() {
-                push_extra(&ready.counts);
-            }
-        }
+        let instances = !instances_prepared.arrays.is_empty();
+        let extras = title_scratch_res
+            .iter()
+            .copied()
+            .chain(copies.iter().filter_map(|(copy, _, _)| {
+                ((copy.host_shape().1 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != D3D12_RESOURCE_FLAG_NONE)
+                    .then_some(&copy.buffer)
+            }))
+            .chain((!writes.is_empty() || instances).then_some(&ready.copies._pool));
+        #[cfg(feature = "diagnostics")]
+        let extras = extras.chain(instances.then_some(&ready.counts));
+        let after = build_barriers(&dest_resources, scratch.as_ref(), title_scratch_unscoped, extras);
         l4.ResourceBarrier(&after);
+        postbuild_queries.emit(&l4, post_gpu);
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
+    // The keyed builds' contents are sealed once this submission has run.
+    let keyed: Vec<JobContent> = descs.iter().filter_map(|(_, k, _)| jobs[*k].content.take()).collect();
+    if !keyed.is_empty() {
+        seal_on_submission(l, keyed);
+    }
     if !rehydrate_compacts.is_empty() {
         let pending = Mutex::new(Some(rehydrate_compacts));
         l.defer_host(move || {
@@ -6687,7 +7536,7 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 /// skuza-oss/vodka da49dd6 (GPL-3.0-or-later).
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     const MOST_SCOPED: usize = 32;
-    let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; 8]> = smallvec::SmallVec::new();
+    let mut seen: smallvec::SmallVec<[*mut core::ffi::c_void; MOST_SCOPED]> = smallvec::SmallVec::new();
     let mut barriers = Vec::new();
     for resource in resources {
         let ptr = resource.as_raw();
@@ -6709,19 +7558,102 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
     if barriers.is_empty() { vec![uav_barrier()] } else { barriers }
 }
 
+/// Deduplicated host buffer handles for every `Ok(title_va)` entry in `scratch_at`,
+/// matched via `lookup`. Returns `(resources, unscoped)` where `unscoped` is `true`
+/// only when a title-scratch VA had no resolved buffer resource.
+fn resolve_title_scratch_resources<'a>(
+    scratch_at: &[Result<u64, u64>],
+    mut lookup: impl FnMut(u64) -> Option<&'a ID3D12Resource>,
+) -> (smallvec::SmallVec<[&'a ID3D12Resource; 4]>, bool) {
+    let mut resources: smallvec::SmallVec<[&'a ID3D12Resource; 4]> = smallvec::SmallVec::new();
+    for &at in scratch_at {
+        let Ok(title_va) = at else { continue };
+        let Some(res) = lookup(title_va) else {
+            return (smallvec::SmallVec::new(), true);
+        };
+        let ptr = res.as_raw();
+        if !resources.iter().any(|r| r.as_raw() == ptr) {
+            resources.push(res);
+        }
+    }
+    (resources, false)
+}
+
+/// Batches `POSTBUILD_INFO_COMPACTED_SIZE` queries out of individual
+/// `BuildRaytracingAccelerationStructure` calls so multi-BLAS builds run in parallel,
+/// emitting one `EmitRaytracingAccelerationStructurePostbuildInfo` call per contiguous
+/// `slot.index` run right after the build batch's UAV barrier.
+#[derive(Default)]
+struct PostbuildQueryBatch {
+    vas: smallvec::SmallVec<[u64; 16]>,
+    slots: smallvec::SmallVec<[u32; 16]>,
+}
+
+impl PostbuildQueryBatch {
+    #[inline]
+    fn push(&mut self, source_va: u64, slot_index: u32) {
+        self.vas.push(source_va);
+        self.slots.push(slot_index);
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.vas.is_empty()
+    }
+
+    fn drain_runs(&mut self, mut emit: impl FnMut(u32, &[u64])) {
+        debug_assert_eq!(self.vas.len(), self.slots.len());
+        let len = self.slots.len();
+        let mut start = 0;
+        while start < len {
+            let base_slot = self.slots[start];
+            let mut end = start + 1;
+            while end < len && self.slots[end - 1].checked_add(1) == Some(self.slots[end]) {
+                end += 1;
+            }
+            emit(base_slot, &self.vas[start..end]);
+            start = end;
+        }
+        self.vas.clear();
+        self.slots.clear();
+    }
+
+    /// Emits all queued compacted-size queries onto `l4` into `post_gpu`.
+    ///
+    /// # Safety
+    /// `l4` must be open, a UAV barrier ordering the builds of all queued source ASes must
+    /// have just been recorded, and `post_gpu` must hold `(slot + 1) * 8` bytes in UAV state.
+    unsafe fn emit(&mut self, l4: &ID3D12GraphicsCommandList4, post_gpu: u64) {
+        if self.is_empty() {
+            return;
+        }
+        self.drain_runs(|base_slot, source_vas| {
+            let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: post_gpu + 8 * u64::from(base_slot),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            };
+            // SAFETY: guaranteed by caller contract above.
+            unsafe { l4.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, source_vas) };
+        });
+    }
+}
+
 /// The UAV barriers that order AS builds against preceding or subsequent work:
-/// scoped to `resources` (built destinations) and `scratch` (the layer's scratch) when all
-/// builds use layer-owned scratch; global (`uav_barrier()`) when any build uses the title's
-/// scratch so strict scoped-barrier hardware never races on title scratch or aliased buffers.
-fn build_barriers(
-    resources: &[ID3D12Resource],
-    scratch: Option<&ID3D12Resource>,
-    title_scratch: bool,
+/// scoped to destinations, layer or title scratch and any extra post-build inputs,
+/// falling back to a global barrier only when `unscoped_title_scratch` is set, no
+/// specific resource is known, or distinct resources exceed `MOST_SCOPED`.
+fn build_barriers<'a>(
+    resources: &'a [ID3D12Resource],
+    scratch: Option<&'a ID3D12Resource>,
+    unscoped_title_scratch: bool,
+    extras: impl IntoIterator<Item = &'a ID3D12Resource>,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if title_scratch {
+    if unscoped_title_scratch {
         return vec![uav_barrier()];
     }
-    uav_barriers_or_global(resources.iter().chain(scratch))
+    // Count auxiliary and title-scratch buffers towards the same cap. Once the
+    // global barrier is needed, the iterator stops asking for host shapes.
+    uav_barriers_or_global(resources.iter().chain(scratch).chain(extras))
 }
 
 // ---- our passes ----
@@ -7909,6 +8841,14 @@ pub(crate) fn report(frames: f64) {
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
     let per = |i: usize| c[i] as f64 / frames;
     let tier = TIER.load(Ordering::Relaxed);
+    let rebuilds = REBUILDS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if rebuilds.iter().any(|&count| count != 0) {
+        let [missing, level, static_source, geometry, flags, amd_compaction_only] = rebuilds;
+        tracing::debug!(
+            missing, level, static_source, geometry, flags, amd_compaction_only,
+            "ray tracing: refit requests requiring full builds this interval"
+        );
+    }
     let Some(ready) = made() else {
         tracing::debug!(
             "  host ray tracing: not running (builder hooked {}, tier {}.{}); prebuilds answered by the console \
@@ -7947,7 +8887,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
-         (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
+         (format 16) geometries decoded {:.2} with {:.0} vertices; updates requiring full builds {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
@@ -8017,6 +8957,33 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+        );
+    }
+    {
+        let n: [u64; 8] = std::array::from_fn(|i| BLAS_CACHE_N[i].swap(0, Ordering::Relaxed));
+        let (kept, kept_bytes) = {
+            let cache = blas_cache();
+            (cache.len(), cache.bytes)
+        };
+        let per = |i: usize| n[i] as f64 / frames;
+        tracing::debug!(
+            "  host ray tracing, static prebuilt structures kept by content (VICTORYX_RT_BLAS_CACHE, cap {} MB): kept \
+             past their names {kept} ({:.1} MB); per frame: rehydrates that took a kept structure, nothing built \
+             {:.2} (claimed from the one standing at their own name {:.2}), keyed builds {:.2}, static rehydrates \
+             not keyed (inputs not the CPU's to read, or over {} MB) {:.2}, contents sealed {:.2}, spoiled (inputs \
+             changed or taken back before the build ran, or its list ran again) {:.2}, structures kept at their \
+             name's end {:.2}, let go of for the cap {:.2}",
+            blas_cache_cap() >> 20,
+            kept_bytes as f64 / (1 << 20) as f64,
+            per(N_SERVED),
+            per(N_STANDING),
+            per(N_KEYED),
+            CONTENT_MOST_BYTES >> 20,
+            per(N_UNKEYED),
+            per(N_SEALED),
+            per(N_SPOILED),
+            per(N_KEPT),
+            per(N_LET_GO),
         );
     }
     {
@@ -8953,11 +9920,33 @@ void main(uint3 id : SV_DispatchThreadID) {
             ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
             effective_blas_flags,
         };
-        // When disabled (AMD default), flags pass through masked to 0x3F unchanged.
+        // When disabled (AMD default), static BLASes strip title PREFER_FAST_TRACE while
+        // dynamic (`ALLOW_UPDATE` / `PERFORM_UPDATE`) BLASes and TLASes pass through masked to 0x3F.
         for raw in 0u32..=0x3F {
-            assert_eq!(effective_blas_flags(false, raw | 0xFF00, false), raw);
+            let expected_blas = if (raw & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+                raw & !PREFER_FAST_TRACE
+            } else {
+                raw
+            };
+            assert_eq!(effective_blas_flags(false, raw | 0xFF00, false), expected_blas);
             assert_eq!(effective_blas_flags(true, raw | 0xFF00, false), raw);
         }
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_COMPACTION | PREFER_FAST_TRACE, false),
+            ALLOW_COMPACTION
+        );
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD, false),
+            ALLOW_COMPACTION | PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            effective_blas_flags(false, ALLOW_UPDATE | PREFER_FAST_TRACE, false),
+            ALLOW_UPDATE | PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            effective_blas_flags(false, PERFORM_UPDATE | PREFER_FAST_TRACE, false),
+            PERFORM_UPDATE | PREFER_FAST_TRACE
+        );
         // When enabled (NVIDIA default), static BLASes get PREFER_FAST_TRACE and clear PREFER_FAST_BUILD.
         assert_eq!(effective_blas_flags(false, 0, true), PREFER_FAST_TRACE);
         assert_eq!(effective_blas_flags(false, PREFER_FAST_BUILD, true), PREFER_FAST_TRACE);
@@ -9079,6 +10068,119 @@ mod kept_whole_tests {
 }
 
 #[cfg(test)]
+mod blas_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_gives_the_cap_in_bytes() {
+        assert_eq!(parse_blas_cache(None), BLAS_CACHE_MB << 20);
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(parse_blas_cache(Some(off)), 0, "{off}");
+        }
+        assert_eq!(parse_blas_cache(Some("16")), 16 << 20);
+        assert_eq!(parse_blas_cache(Some(" 64 ")), 64 << 20);
+        assert_eq!(parse_blas_cache(Some("4096")), 4096 << 20);
+        for other in ["1", "15", "4097", "on", "", "-1"] {
+            assert_eq!(parse_blas_cache(Some(other)), BLAS_CACHE_MB << 20, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_content_is_sealed_from_pending_only_and_spoiled_for_good() {
+        let c = Content::new(7);
+        assert!(!c.sealed());
+        assert!(c.seal());
+        assert!(c.sealed());
+        // (sealed already: not sealed a second time)
+        assert!(!c.seal());
+        assert!(c.sealed());
+        c.spoil();
+        assert!(!c.sealed());
+        assert!(!c.seal());
+        assert!(!c.sealed());
+        // Spoiled while pending (its inputs were taken back): never sealed after.
+        let c = Content::new(8);
+        c.spoil();
+        assert!(!c.seal());
+        assert!(!c.sealed());
+    }
+
+    #[test]
+    fn the_least_recently_used_is_let_go_first_and_the_cap_holds() {
+        let mut q = Quarantine::<&str>::new();
+        assert!(q.put(1, "a", 40, 100).is_empty());
+        assert!(q.put(2, "b", 40, 100).is_empty());
+        // `a` is used: `b` is now the least recently used.
+        assert_eq!(q.get(1), Some(&"a"));
+        assert_eq!(q.put(3, "c", 40, 100), vec!["b"]);
+        assert_eq!((q.len(), q.bytes), (2, 80));
+        assert!(q.get(2).is_none());
+        // One that needs the room of both.
+        assert_eq!(q.put(4, "d", 100, 100), vec!["a", "c"]);
+        assert_eq!((q.len(), q.bytes), (1, 100));
+        assert_eq!(q.remove(4), Some("d"));
+        assert_eq!((q.len(), q.bytes), (0, 0));
+        assert!(q.by_use.is_empty());
+        assert!(q.remove(4).is_none());
+    }
+
+    #[test]
+    fn a_key_kept_already_keeps_its_value_and_one_over_the_cap_alone_is_not_kept() {
+        let mut q = Quarantine::<&str>::new();
+        assert!(q.put(1, "first", 10, 100).is_empty());
+        assert!(q.put(2, "other", 10, 100).is_empty());
+        // The value given is returned, the kept one stays and is used now.
+        assert_eq!(q.put(1, "second", 10, 100), vec!["second"]);
+        assert_eq!((q.len(), q.bytes), (2, 20));
+        assert_eq!(q.put(3, "large", 85, 100), vec!["other"]);
+        assert_eq!(q.get(1), Some(&"first"));
+        // Over the cap alone: returned, and nothing kept is let go of for it.
+        assert_eq!(q.put(4, "huge", 101, 100), vec!["huge"]);
+        assert_eq!((q.len(), q.bytes), (2, 95));
+        // A cap of 0 keeps nothing.
+        assert_eq!(Quarantine::<&str>::new().put(1, "any", 1, 0), vec!["any"]);
+    }
+
+    #[test]
+    fn what_is_let_go_of_is_the_callers_to_drop_and_a_shared_value_lives_on() {
+        let range = Arc::new(());
+        let mut q = Quarantine::<Arc<()>>::new();
+        // Kept at its first name's end.
+        assert!(q.put(1, range.clone(), 60, 100).is_empty());
+        // A second name takes it: one count more, the kept one stays.
+        let second = q.get(1).cloned().unwrap();
+        assert_eq!(Arc::strong_count(&range), 3);
+        // The second name ends: its count comes back from `put` and is dropped by the caller.
+        let back = q.put(1, second, 60, 100);
+        assert_eq!((back.len(), q.len()), (1, 1));
+        drop(back);
+        assert_eq!(Arc::strong_count(&range), 2);
+        // Let go of for the cap: the last count is the caller's.
+        let let_go = q.put(2, Arc::new(()), 60, 100);
+        assert_eq!(let_go.len(), 1);
+        assert!(Arc::ptr_eq(&let_go[0], &range));
+        drop(let_go);
+        assert_eq!(Arc::strong_count(&range), 1);
+    }
+
+    #[test]
+    fn a_range_taken_back_meets_only_the_reads_it_shares_a_byte_with() {
+        let reads = [(0x1000, 0x100), (0x4000, 0x10), (0x9000, 0)];
+        assert!(reads_meet(&reads, 0x1000, 0x1001));
+        assert!(reads_meet(&reads, 0x10ff, 0x2000));
+        assert!(reads_meet(&reads, 0x0, 0x1_0000));
+        assert!(reads_meet(&reads, 0x400f, 0x4010));
+        // Beside them, and at a read of no bytes.
+        assert!(!reads_meet(&reads, 0x1100, 0x4000));
+        assert!(!reads_meet(&reads, 0x0, 0x1000));
+        assert!(!reads_meet(&reads, 0x4010, 0x5000));
+        assert!(!reads_meet(&reads, 0x9000, 0x9001));
+        assert!(!reads_meet(&[(u64::MAX - 1, 16)], 0, 16));
+        assert!(reads_meet(&[(u64::MAX - 1, 16)], u64::MAX - 1, u64::MAX));
+    }
+}
+
+#[cfg(test)]
 mod rt_optimization_tests {
     use super::*;
 
@@ -9154,8 +10256,53 @@ mod rt_optimization_tests {
         // Persistent slab skips tiny savings (< 2 KiB).
         assert_eq!(rehydrate_compaction_plan(65_536, 64_512, false), None);
         assert_eq!(rehydrate_compaction_plan(65_536, 63_488, false), Some(63_488));
-        // Tiny compacted size floors to 256 bytes.
+        // Tiny compacted size floors to 256 bytes, and minimum raw threshold is 32 KiB.
         assert_eq!(rehydrate_compaction_plan(4096, 128, true), Some(256));
+        assert_eq!(super::REHYDRATE_COMPACT_MIN_BYTES, 32_768);
+    }
+
+    #[test]
+    fn postbuild_query_batch_groups_contiguous_slot_runs() {
+        let mut batch = super::PostbuildQueryBatch::default();
+        assert!(batch.is_empty());
+        let mut runs: Vec<(u32, Vec<u64>)> = Vec::new();
+        batch.drain_runs(|base, vas| runs.push((base, vas.to_vec())));
+        assert!(runs.is_empty());
+
+        // Common monotonic case `0, 1, 2, 3` collapses to ONE single D3D12 call.
+        for i in 0..4u32 {
+            batch.push(0x10_0000 + u64::from(i) * 0x1000, i);
+        }
+        batch.drain_runs(|base, vas| runs.push((base, vas.to_vec())));
+        assert_eq!(runs, vec![(0, vec![0x10_0000, 0x10_1000, 0x10_2000, 0x10_3000])]);
+        assert!(batch.is_empty());
+
+        // Non-consecutive `slot.index` gaps (e.g. `keep_whole` CPU-answered slots) split cleanly.
+        runs.clear();
+        for (va, slot) in [
+            (0xA000, 0u32),
+            (0xB000, 1),
+            (0xC000, 4),
+            (0xD000, 5),
+            (0xE000, 6),
+            (0xF000, 9),
+            (0x1_0000, u32::MAX),
+            (0x1_1000, 0),
+        ] {
+            batch.push(va, slot);
+        }
+        batch.drain_runs(|base, vas| runs.push((base, vas.to_vec())));
+        assert_eq!(
+            runs,
+            vec![
+                (0, vec![0xA000, 0xB000]),
+                (4, vec![0xC000, 0xD000, 0xE000]),
+                (9, vec![0xF000]),
+                (u32::MAX, vec![0x1_0000]),
+                (0, vec![0x1_1000]),
+            ]
+        );
+        assert!(batch.is_empty());
     }
 
     #[test]
@@ -9169,6 +10316,90 @@ mod rt_optimization_tests {
         assert!(batch.push(true, 0x8000, 0x1000, 0x20_0000, 0x1000));
         assert!(batch.push(true, 0x8800, 0x1000, 0x20_2000, 0x1000));
         assert!(batch.push(true, 0x20_2800, 0x1000, 0x30_0000, 0x1000));
+    }
+
+    #[test]
+    fn only_otherwise_compatible_amd_updates_count_as_compaction_fallbacks() {
+        let flags = ALLOW_UPDATE | PERFORM_UPDATE | ALLOW_COMPACTION;
+        let reason = |src| {
+            assert_eq!(resolved_build_flags(flags, src, false, 42, true) & PERFORM_UPDATE, 0);
+            rebuild_reason(src, false, 42, flags, true)
+        };
+        use RebuildReason::*;
+        assert_eq!(reason(None), Missing);
+        assert_eq!(reason(Some((true, true, ALLOW_UPDATE, 42))), Level);
+        assert_eq!(reason(Some((false, false, ALLOW_UPDATE, 42))), Static);
+        assert_eq!(reason(Some((false, true, ALLOW_UPDATE, 43))), Geometry);
+        assert_eq!(reason(Some((false, true, ALLOW_UPDATE | PREFER_FAST_TRACE, 42))), Flags);
+        let source = Some((false, true, ALLOW_UPDATE, 42));
+        assert_eq!(reason(source), AmdCompaction);
+        assert_ne!(resolved_build_flags(flags, source, false, 42, false) & PERFORM_UPDATE, 0);
+    }
+
+    /// An update that leaves out its source's `ALLOW_COMPACTION` refits on AMD with the source's
+    /// flags; nothing else about a request changes, and nothing changes on other vendors.
+    #[test]
+    fn amd_updates_inherit_only_their_sources_compaction_flag() {
+        const SIG: u64 = 42;
+        let source = (false, true, ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_BUILD, SIG);
+        let asked = ALLOW_UPDATE | PREFER_FAST_BUILD | PERFORM_UPDATE;
+        assert_eq!(resolved_build_flags(asked, Some(source), false, SIG, true) & PERFORM_UPDATE, 0);
+        let flags = inherited_update_flags(asked, source, false, SIG, true);
+        assert_eq!(flags, source.2 | PERFORM_UPDATE);
+        assert_eq!(resolved_build_flags(flags, Some(source), false, SIG, true), flags);
+        // The full build's flags stay with the structure, so the next request is the same.
+        assert_eq!(inherited_update_flags(asked, source, false, SIG, true), flags);
+
+        let same = |flags, source, top, sig, amd| {
+            assert_eq!(inherited_update_flags(flags, source, top, sig, amd), flags);
+        };
+        same(asked, source, false, SIG, false);
+        same(asked & !PERFORM_UPDATE, source, false, SIG, true);
+        same(asked, source, true, SIG, true);
+        same(asked, source, false, SIG + 1, true);
+        same(asked, (false, false, source.2, SIG), false, SIG, true);
+        same(asked ^ (PREFER_FAST_BUILD | PREFER_FAST_TRACE), source, false, SIG, true);
+        same(asked | ALLOW_COMPACTION, source, false, SIG, true);
+        // A request that adds the flag is still a full build, which answers the title's size.
+        let plain = (false, true, ALLOW_UPDATE | PREFER_FAST_BUILD, SIG);
+        same(asked | ALLOW_COMPACTION, plain, false, SIG, true);
+        assert_eq!(
+            resolved_build_flags(asked | ALLOW_COMPACTION, Some(plain), false, SIG, true),
+            ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_BUILD
+        );
+    }
+
+    /// A compaction-flag mismatch costs one full build, not one a frame: that build leaves the
+    /// request's own flags on the structure, and the same request refits from then on.
+    #[test]
+    fn a_compaction_mismatch_falls_back_to_one_full_build() {
+        for (built, asked) in [(ALLOW_UPDATE, ALLOW_COMPACTION), (ALLOW_UPDATE | ALLOW_COMPACTION, 0)] {
+            let request = ALLOW_UPDATE | PERFORM_UPDATE | asked;
+            let mut source = (false, true, built, 42);
+            let mut full = 0;
+            for _ in 0..8 {
+                let flags = resolved_build_flags(request, Some(source), false, 42, true);
+                if flags & PERFORM_UPDATE == 0 {
+                    // As `record_jobs` and `publish_builds` record a full build.
+                    source = (false, flags & ALLOW_UPDATE != 0, flags, 42);
+                    full += 1;
+                }
+            }
+            assert_eq!(full, 1);
+        }
+    }
+
+    #[test]
+    fn inherited_scratch_never_refuses_a_range_the_full_build_fitted() {
+        for full in 0u64..32 {
+            for update in 0u64..32 {
+                for range in 0u64..32 {
+                    // What the inherited update needs, or the full build where it is not taken.
+                    let need = if inherited_scratch_fits(update, full) { update } else { full };
+                    assert!(range < full || range >= need, "full {full} update {update} range {range}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -9284,6 +10515,10 @@ mod rt_optimization_tests {
         assert_eq!(h.flags, PREFER_FAST_TRACE | ALLOW_COMPACTION);
         assert_eq!(h.count, 4);
         assert_eq!(h.descs, 0x1_0000_1234);
+
+        let h_amd = parse_header_words([1, PREFER_FAST_TRACE | ALLOW_COMPACTION, 4, 0, 0x1234, 0x1], false, TopLevel::FastTrace).unwrap();
+        assert!(!h_amd.top);
+        assert_eq!(h_amd.flags, ALLOW_COMPACTION);
 
         let ht = parse_header_words([0, PREFER_FAST_TRACE | ALLOW_COMPACTION, 128, 0, 0x2000, 0], true, TopLevel::FastBuild).unwrap();
         assert!(ht.top);
@@ -9671,6 +10906,7 @@ mod cpu_overhaul_tests {
             refitted: false,
             updated: None,
             indices: None,
+            content: None,
         }
     }
 
@@ -9688,6 +10924,7 @@ mod cpu_overhaul_tests {
             do_rehydrate_compact: false,
             counter: super::C_BUILDS,
             desc: Default::default(),
+            alias: false,
             structure: structure(resource, dest, false),
         }
     }
@@ -9795,6 +11032,103 @@ mod cpu_overhaul_tests {
         }
     }
 
+    /// An update inherits its full build's flags, compactability and compacted
+    /// size from the generation standing as it publishes, and takes only its own
+    /// newest size; one sized against an overtaken generation changes nothing.
+    #[test]
+    fn published_updates_inherit_the_standing_full_build() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: update publication check skipped");
+            return;
+        };
+        let resource = warp_buffer(&device).expect("a WARP buffer");
+        // Unique address and list: MAP and COPY_ACCESS are process-wide.
+        let (dest, ours) = (0x7A5E_0000_D000u64, 0x7A5E_0005u64);
+        let mut full_sizes = [128u64, 64];
+        let mut update_sizes = [0u64; 1];
+        let sizes = |data: &mut [u64]| Arc::new(super::PostBuild { resource: resource.clone(), data: data.as_mut_ptr().cast() });
+        let (full, fresh) = (sizes(&mut full_sizes), sizes(&mut update_sizes));
+        let flags = super::ALLOW_UPDATE | super::ALLOW_COMPACTION;
+        let standing = {
+            let mut guard = map();
+            let v = guard.get_or_insert_with(BTreeMap::new).entry(dest).or_insert_with(Versions::new);
+            let data = Structure {
+                updatable: true,
+                build_flags: flags,
+                compactable: true,
+                compacted: Some((full.clone(), 0)),
+                updated: Some((full.clone(), 1)),
+                ..structure(&resource, dest, false)
+            };
+            let g = v.record_on(data, false, ours);
+            v.submit(&g, false).unwrap();
+            g.build
+        };
+        let mut access = ListAccess::new(ours);
+        {
+            let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..3 {
+                assert!(access.write(&mut active, dest));
+            }
+        }
+        let update = |k, previous, post| {
+            let mut b = AcceptedBuild { updating: true, post, ..accepted(k, dest, Some(previous), &resource) };
+            // As resolved on NVIDIA: the update itself is built without `ALLOW_COMPACTION`.
+            b.structure.build_flags = super::ALLOW_UPDATE;
+            b
+        };
+        let (mut writes, mut scratch_len, mut scratch_at, mut build_spans) = (Vec::new(), 0u64, Vec::new(), Vec::new());
+        let (mut dest_resources, mut rehydrate_compacts) = (smallvec::SmallVec::new(), Vec::new());
+        let (mut slots, mut recording, mut descs) = (0u32, Recordings::default(), Vec::new());
+        #[cfg(feature = "diagnostics")]
+        let mut published = Vec::new();
+        let mut into = PublishedInto {
+            list: ours,
+            writes: &mut writes,
+            scratch_len: &mut scratch_len,
+            scratch_at: &mut scratch_at,
+            build_spans: &mut build_spans,
+            dest_resources: &mut dest_resources,
+            rehydrate_compacts: &mut rehydrate_compacts,
+            slots: &mut slots,
+            recording: &mut recording,
+            descs: &mut descs,
+            #[cfg(feature = "diagnostics")]
+            published: &mut published,
+        };
+        // The newest generation's build, after checking what every update inherits.
+        let inherited = |own: Option<&Arc<super::PostBuild>>| {
+            let guard = map_read();
+            let s = &guard.as_ref().unwrap()[&dest];
+            assert_eq!(s.build_flags, flags, "the full build's flags stay");
+            assert!(s.compactable);
+            let (post, slot) = s.compacted.as_ref().expect("the full build's size");
+            assert!(Arc::ptr_eq(post, &full) && *slot == 0);
+            match (&s.updated, own) {
+                (Some((post, slot)), Some(own)) => assert!(Arc::ptr_eq(post, own) && *slot == 0),
+                (None, None) => {}
+                _ => panic!("an update keeps only its own newest size"),
+            }
+            s.build
+        };
+        let resized = super::C[super::C_UPDATE_RESIZED].load(Ordering::Relaxed);
+        publish_builds(&mut vec![update(0, standing, Some(&fresh))], &mut into, &mut access);
+        assert!(super::C[super::C_UPDATE_RESIZED].load(Ordering::Relaxed) > resized);
+        let first = inherited(Some(&fresh));
+        assert_ne!(first, standing);
+        // One sized against the overtaken build, then one against the first update.
+        publish_builds(&mut vec![update(1, standing, None), update(2, first, None)], &mut into, &mut access);
+        assert_ne!(inherited(None), first);
+        assert_eq!(descs.iter().map(|d| d.1).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(access.writes, [dest, dest], "only the rejected update's claim went back");
+        // The unsubmitted recording rolls back; then the standing build goes.
+        drop(recording);
+        drop(access);
+        let gone = map().as_mut().unwrap().remove(&dest);
+        assert_eq!(gone.as_ref().map(|s| s.build), Some(standing));
+        drop(gone);
+    }
+
     /// The final locked pass checks the epoch on every path: a concurrent
     /// `show()` that retargets a slot after the dispatch's snapshot (on the
     /// fast path, no slot stale or unmade) is read again under the lock, so
@@ -9856,10 +11190,10 @@ mod cpu_overhaul_tests {
     fn destination_repeats_are_flagged() {
         let mut m: BTreeMap<u64, Versions<u32>> = BTreeMap::new();
         let a = m.entry(0x100).or_insert_with(Versions::new).record_on(1, false, 1);
-        assert!(still_previous(&m, 0x100, Some(a.build)));
-        assert!(still_previous(&m, 0x200, None));
+        assert!(still_previous(m.get(&0x100).map(|s| &**s), Some(a.build)));
+        assert!(still_previous(m.get(&0x200).map(|s| &**s), None));
         m.entry(0x200).or_insert_with(Versions::new).record_on(2, false, 2);
-        assert!(!still_previous(&m, 0x200, None), "a newer writer stands");
+        assert!(!still_previous(m.get(&0x200).map(|s| &**s), None), "a newer writer stands");
         let mut dests = DestBatch::default();
         assert!(!dests.repeat(0x100));
         assert!(!dests.repeat(0x200));
@@ -9972,6 +11306,16 @@ mod cpu_overhaul_tests {
     }
 
     #[test]
+    fn title_scratch_never_inspects_post_build_inputs() {
+        let inputs = std::iter::from_fn(|| -> Option<&'static ID3D12Resource> {
+            panic!("a global barrier covers every input")
+        });
+        let barriers = super::build_barriers(&[], None, true, inputs);
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(barriers[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+    }
+
+    #[test]
     fn build_barriers_selects_global_for_title_scratch_and_scoped_for_layer_scratch() {
         let Some(device) = warp_device() else {
             eprintln!("no WARP device: build_barriers check skipped");
@@ -9982,14 +11326,14 @@ mod cpu_overhaul_tests {
         let scratch = warp_buffer(&device).expect("scratch buffer");
 
         // Title scratch always collapses to one global UAV barrier (`pResource == None`).
-        let global = super::build_barriers(&[res_a.clone(), res_b.clone()], Some(&scratch), true);
+        let global = super::build_barriers(&[res_a.clone(), res_b.clone()], Some(&scratch), true, []);
         assert_eq!(global.len(), 1);
         assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV`.
         assert!(unsafe { (*global[0].Anonymous.UAV).pResource.is_none() });
 
         // Layer scratch emits deduplicated per-resource UAV barriers for destinations + scratch.
-        let scoped = super::build_barriers(&[res_a.clone(), res_a.clone(), res_b.clone()], Some(&scratch), false);
+        let scoped = super::build_barriers(&[res_a.clone(), res_a.clone(), res_b.clone()], Some(&scratch), false, []);
         assert_eq!(scoped.len(), 3);
         let ptrs: Vec<*mut core::ffi::c_void> = scoped
             .iter()
@@ -10001,12 +11345,60 @@ mod cpu_overhaul_tests {
             .collect();
         assert_eq!(ptrs, vec![res_a.as_raw(), res_b.as_raw(), scratch.as_raw()]);
 
+        // Post-build inputs can alias a destination, scratch or an earlier input.
+        let input = warp_buffer(&device).expect("input buffer");
+        let extras = [&res_a, &input, &scratch, &res_b, &input];
+        let after = super::build_barriers(std::slice::from_ref(&res_a), Some(&scratch), false, extras);
+        assert_scoped(&after, &[&res_a, &scratch, &input, &res_b]);
+
+        // Extras count towards the same cap as destinations and scratch.
+        let many: Vec<_> = (0..33).map(|_| warp_buffer(&device).expect("buffer")).collect();
+        let limit = super::build_barriers(&many[..1], None, false, &many[1..32]);
+        assert_eq!(limit.len(), 32);
+        let mut touched = 0;
+        let extras = many[1..].iter().chain([&input]).inspect(|_| touched += 1);
+        let capped = super::build_barriers(&many[..1], None, false, extras);
+        assert_eq!(touched, 32);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: the barrier's type was checked above.
+        assert!(unsafe { (*capped[0].Anonymous.UAV).pResource.is_none() });
+
         // Empty resource list with no layer scratch safely falls back to a global UAV barrier.
-        let fallback = super::build_barriers(&[], None, false);
+        let fallback = super::build_barriers(&[], None, false, []);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
         // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV`.
         assert!(unsafe { (*fallback[0].Anonymous.UAV).pResource.is_none() });
+
+        // Resolved title-scratch buffers stay resource-scoped (deduplicated alongside destinations).
+        let title_scr = warp_buffer(&device).expect("title scratch buffer");
+        let scratch_at = [Ok(0x5000_0000), Ok(0x5000_1000), Err(0), Ok(0x6000_0000)];
+        let (resolved, unscoped) = super::resolve_title_scratch_resources(&scratch_at, |va| match va {
+            0x5000_0000 | 0x5000_1000 => Some(&title_scr),
+            0x6000_0000 => Some(&input),
+            _ => None,
+        });
+        assert!(!unscoped);
+        assert_eq!(resolved.len(), 2);
+        let title_scoped = super::build_barriers(
+            &[res_a.clone(), res_b.clone()],
+            None,
+            unscoped,
+            resolved.iter().copied(),
+        );
+        assert_scoped(&title_scoped, &[&res_a, &res_b, &title_scr, &input]);
+
+        // Any unresolved title-scratch VA safely falls back to unscoped global barrier.
+        let (unresolved, fallback_unscoped) =
+            super::resolve_title_scratch_resources(&scratch_at, |va| (va < 0x6000_0000).then_some(&title_scr));
+        assert!(fallback_unscoped);
+        assert!(unresolved.is_empty());
+        let title_fallback =
+            super::build_barriers(std::slice::from_ref(&res_a), None, fallback_unscoped, []);
+        assert_eq!(title_fallback.len(), 1);
+        // SAFETY: `Type == D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+        assert!(unsafe { (*title_fallback[0].Anonymous.UAV).pResource.is_none() });
     }
 
     #[test]

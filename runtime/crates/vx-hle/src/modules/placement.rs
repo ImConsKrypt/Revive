@@ -426,7 +426,7 @@ fn try_host_proc(dll: &[u8], name: &[u8]) -> Option<*const c_void> {
     (!proc.is_null()).then_some(proc)
 }
 
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| try_host_proc(b"ntdll.dll\0", b"wine_get_version\0").is_some())
 }

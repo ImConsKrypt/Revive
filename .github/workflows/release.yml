@@ -39,7 +39,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # Keep full opt-level=3 and ThinLTO, but parallelize ThinLTO across cores
+  # Keep full opt-level=3 and the runtime's LTO setting. Split code generation
   # instead of single-threaded codegen-units=1.
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 8
 
@@ -156,8 +156,10 @@ jobs:
         id: shaders-cache
         uses: actions/cache@v4
         with:
-          path: runtime/target/shader-replace
-          key: shader-replace-dxc-v1-${{ runner.os }}-${{ hashFiles('runtime/shaders/**') }}-${{ hashFiles('packaging/third-party.txt') }}
+          path: |
+            runtime/target/shader-replace
+            runtime/target/shader-replace-dxc.txt
+          key: shader-replace-dxc-v2-${{ runner.os }}-${{ hashFiles('runtime/shaders/**', 'runtime/apps/victory/build.rs', 'runtime/apps/victory/build_support/**') }}-${{ hashFiles('packaging/third-party.txt') }}
       - name: Compile replacement shaders (dxc 1.8.2502)
         shell: powershell
         env:
@@ -170,12 +172,17 @@ jobs:
             Get-ChildItem runtime\target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = $now }
           } else {
             Remove-Item -Recurse -Force runtime\target\shader-replace -ErrorAction SilentlyContinue
-            Push-Location runtime
-            cmd /c "cargo check --locked -p victory 2>&1"
-            $code = $LASTEXITCODE
-            Pop-Location
-            if ($code -ne 0) { exit $code }
           }
+          # A previous job may have finished on the diagnostics profile.
+          # Reconcile both the compiler and counter stamps before staging.
+          Push-Location runtime
+          try {
+            cargo check --locked -p victory
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-Content -Raw -LiteralPath 'target\shader-replace\rt-counts.txt').Trim() -ne 'release') {
+              throw 'Refusing to stage diagnostic shaders in the release package.'
+            }
+          } finally { Pop-Location }
           $dst = "$env:RUNNER_TEMP\shader-replace"
           Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue
           Copy-Item -Recurse runtime\target\shader-replace $dst

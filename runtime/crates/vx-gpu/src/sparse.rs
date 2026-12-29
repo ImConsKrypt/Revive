@@ -46,16 +46,18 @@
 //! the sends.
 //!
 //! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
-//! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
-//! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
-//! rounded up past a piece's end may reach a chunk with no memory).
+//! going up, `Host::pieces_send` / `Host::small_and_heap_send`), which nothing above orders
+//! against the graphics queue. All `UpdateTileMappings` calls stay on the graphics (`DIRECT`)
+//! queue so tile updates remain legal across every D3D12 tier, driver, capture layer, and
+//! `vkd3d-proton` transfer queue without stalling async copy uploads behind graphics/compute
+//! work during unmaps. With `VICTORYX_SPARSE_GEOM_SYNC` (on by default), `UpdateTileMappings`
+//! (both maps and unmaps) on a geometry reserved buffer waits on `copy_fence` only for in-flight
+//! copy-queue writes targeting that same reserved buffer (preventing D3D12 debug error 1047 and
+//! RDNA 3/4 concurrent page-table/SDMA hazards with zero bubbles on unrelated buffers), signals
+//! `tiles_fence` after both geometry maps and geometry unmaps so subsequent copy-queue writes go
+//! behind both (`Host::copies_behind_tiles`), joins active graphics and compute readers before
+//! unmapping, publishes tile updates to both graphics and compute consumers, and holds retired
+//! heap [`crate::heaps::Tiles`] and ended reserved buffers behind multi-queue fence completion.
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
@@ -66,7 +68,7 @@
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -179,8 +181,19 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// When [`send`] next has work, in [`crate::host::now_us`]'s microseconds: [`DUE_NOW`] with a
+/// chunk to map or a buffer ended, else when the oldest idle entry has stood for [`IDLE_US`],
+/// else [`DUE_NEVER`]. Written under [`SPARSE`]'s lock, read without it: a send before then
+/// would find nothing to do, so it does not take the lock.
+static DUE: AtomicU64 = AtomicU64::new(DUE_NEVER);
+const DUE_NOW: u64 = 0;
+const DUE_NEVER: u64 = u64::MAX;
+
+/// What [`DUE`] is for a registry with work to send at once (`now`), or whose oldest idle
+/// entry is of the time `oldest`.
+fn due(now: bool, oldest: Option<u64>) -> u64 {
+    if now { DUE_NOW } else { oldest.map_or(DUE_NEVER, |at| at.saturating_add(IDLE_US)) }
+}
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -196,6 +209,116 @@ static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+
+/// Since the last copy/sparse report line (`crate::host::copy_line`): geometry
+/// tile submissions by kind (map-only, unmap-only, combined), RT tile
+/// submissions, per-buffer `copy_fence` -> `UpdateTileMappings` waits and
+/// zero-bubble elisions, `UpdateTileMappings` -> `copy_queue` signals,
+/// async-compute reader joins before unmaps, and multi-queue fence-gated
+/// retirement batches (with any reaper fence waits).
+static GEOM_MAP_ONLY: AtomicU64 = AtomicU64::new(0);
+static GEOM_UNMAP_ONLY: AtomicU64 = AtomicU64::new(0);
+static GEOM_COMBINED: AtomicU64 = AtomicU64::new(0);
+static RT_SENDS: AtomicU64 = AtomicU64::new(0);
+static COPY_TO_TILE_WAITS: AtomicU64 = AtomicU64::new(0);
+static COPY_TO_TILE_ELIDED: AtomicU64 = AtomicU64::new(0);
+static TILE_TO_COPY_SIGNALS: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_JOINS: AtomicU64 = AtomicU64::new(0);
+static FENCE_RETIREMENTS: AtomicU64 = AtomicU64::new(0);
+static FENCE_RETIRE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+const SPARSE_GEOM_SYNC_WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+
+/// [`geom_sync`] for a value read: on unless explicitly set to an off word.
+pub(crate) fn parse_sparse_geom_sync(value: Option<&std::ffi::OsStr>) -> bool {
+    !matches!(
+        vx_core::switch::word_in("VICTORYX_SPARSE_GEOM_SYNC", value, &SPARSE_GEOM_SYNC_WORDS),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether per-buffer geometry copy/tile queue ordering and multi-queue
+/// fence-gated tile retirement are active (`VICTORYX_SPARSE_GEOM_SYNC`, on by default).
+pub(crate) fn geom_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sparse_geom_sync(std::env::var_os("VICTORYX_SPARSE_GEOM_SYNC").as_deref());
+        tracing::info!(
+            on,
+            "sparse: per-buffer geometry copy/tile queue ordering and multi-queue fence retirement \
+             (VICTORYX_SPARSE_GEOM_SYNC=0 disables)"
+        );
+        on
+    })
+}
+
+pub(crate) fn note_copy_to_tile_wait() {
+    COPY_TO_TILE_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_copy_to_tile_elided() {
+    COPY_TO_TILE_ELIDED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_tile_to_copy_signal() {
+    TILE_TO_COPY_SIGNALS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_compute_join() {
+    COMPUTE_JOINS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_fence_retirement() {
+    FENCE_RETIREMENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_fence_retire_wait() {
+    FENCE_RETIRE_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Sparse queue-ordering and retirement counters drained per report interval.
+pub(crate) struct SyncCounts {
+    pub(crate) geom_map_only: u64,
+    pub(crate) geom_unmap_only: u64,
+    pub(crate) geom_combined: u64,
+    pub(crate) rt_sends: u64,
+    pub(crate) copy_to_tile_waits: u64,
+    pub(crate) copy_to_tile_elided: u64,
+    pub(crate) tile_to_copy_signals: u64,
+    pub(crate) compute_joins: u64,
+    pub(crate) fence_retirements: u64,
+    pub(crate) fence_retire_waits: u64,
+}
+
+impl SyncCounts {
+    pub(crate) fn any(&self) -> bool {
+        self.geom_map_only != 0
+            || self.geom_unmap_only != 0
+            || self.geom_combined != 0
+            || self.rt_sends != 0
+            || self.copy_to_tile_waits != 0
+            || self.copy_to_tile_elided != 0
+            || self.tile_to_copy_signals != 0
+            || self.compute_joins != 0
+            || self.fence_retirements != 0
+            || self.fence_retire_waits != 0
+    }
+}
+
+pub(crate) fn take_sync_counts() -> SyncCounts {
+    SyncCounts {
+        geom_map_only: GEOM_MAP_ONLY.swap(0, Ordering::Relaxed),
+        geom_unmap_only: GEOM_UNMAP_ONLY.swap(0, Ordering::Relaxed),
+        geom_combined: GEOM_COMBINED.swap(0, Ordering::Relaxed),
+        rt_sends: RT_SENDS.swap(0, Ordering::Relaxed),
+        copy_to_tile_waits: COPY_TO_TILE_WAITS.swap(0, Ordering::Relaxed),
+        copy_to_tile_elided: COPY_TO_TILE_ELIDED.swap(0, Ordering::Relaxed),
+        tile_to_copy_signals: TILE_TO_COPY_SIGNALS.swap(0, Ordering::Relaxed),
+        compute_joins: COMPUTE_JOINS.swap(0, Ordering::Relaxed),
+        fence_retirements: FENCE_RETIREMENTS.swap(0, Ordering::Relaxed),
+        fence_retire_waits: FENCE_RETIRE_WAITS.swap(0, Ordering::Relaxed),
+    }
+}
 
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
@@ -505,7 +628,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+            DUE.store(DUE_NOW, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
     }
@@ -530,13 +653,19 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                DUE.store(DUE_NOW, Ordering::Release);
                 None
             }
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire_release(0, resource);
+            if geom_sync()
+                && let Some(host) = crate::host::host()
+            {
+                host.retire_dropped_sparse(resource);
+            } else {
+                crate::host::retire_release(0, resource);
+            }
         }
     }
 }
@@ -570,7 +699,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            // (sooner work already due stays so)
+            DUE.fetch_min(due(false, Some(now)), Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -593,13 +723,23 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let next = DUE.load(Ordering::Acquire);
+    if next == DUE_NEVER {
         return;
     }
     let now = crate::host::now_us();
+    if now < next {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
+    let mut geom_map_targets: Vec<usize> = Vec::new();
+    let mut geom_unmap_targets: Vec<usize> = Vec::new();
+    let mut rt_touched = false;
+    let push_unique = |targets: &mut Vec<usize>, raw: usize| {
+        if !targets.contains(&raw) {
+            targets.push(raw);
+        }
+    };
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -612,7 +752,11 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            if e.class == Class::Geometry {
+                push_unique(&mut geom_map_targets, e.resource.as_raw() as usize);
+            } else {
+                rt_touched = true;
+            }
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -633,6 +777,11 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            if e.class == Class::Geometry {
+                push_unique(&mut geom_unmap_targets, e.resource.as_raw() as usize);
+            } else {
+                rt_touched = true;
+            }
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -643,6 +792,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            if e.class == Class::Geometry {
+                push_unique(&mut geom_unmap_targets, e.resource.as_raw() as usize);
+            } else {
+                rt_touched = true;
+            }
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -655,20 +809,60 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        let at_once = !to_map.is_empty() || !dead.is_empty();
+        DUE.store(due(at_once, idle.front().map(|&(at, ..)| at)), Ordering::Release);
     }
-    if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+    let geom_maps = !geom_map_targets.is_empty();
+    let geom_unmaps = !geom_unmap_targets.is_empty();
+    match (geom_maps, geom_unmaps) {
+        (true, false) => {
+            GEOM_MAP_ONLY.fetch_add(1, Ordering::Relaxed);
+        }
+        (false, true) => {
+            GEOM_UNMAP_ONLY.fetch_add(1, Ordering::Relaxed);
+        }
+        (true, true) => {
+            GEOM_COMBINED.fetch_add(1, Ordering::Relaxed);
+        }
+        (false, false) => {}
     }
-    if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+    if rt_touched {
+        RT_SENDS.fetch_add(1, Ordering::Relaxed);
     }
-    if geometry {
-        host.geometry_tiles_sent();
-    }
-    // The buffers before their pieces: no buffer left maps a piece given back.
-    if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire_release(0, (ended, back));
+    if geom_sync() {
+        let (mut compute_val, mut copy_val) = (0u64, 0u64);
+        if !unmaps.is_empty() {
+            (compute_val, copy_val) =
+                host.sparse_unmaps_send(&geom_unmap_targets, |queue| update(queue, &mut unmaps));
+        }
+        if !maps.is_empty() {
+            host.sparse_maps_send(&geom_map_targets, |queue| update(queue, &mut maps));
+        }
+        let need_retire = !back.is_empty() || !ended.is_empty();
+        let geom_touched = geom_maps || geom_unmaps;
+        let tiles_val = if geom_touched || need_retire {
+            host.signal_tiles_fence(geom_touched)
+        } else {
+            0
+        };
+        // The buffers before their pieces: no buffer left maps a piece given back.
+        if need_retire {
+            host.retire_sparse(tiles_val, compute_val, copy_val, ended, back);
+        }
+    } else {
+        if !unmaps.is_empty() {
+            host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        }
+        if !maps.is_empty() {
+            host.tiles_send(false, |queue| update(queue, &mut maps));
+        }
+        if geom_maps {
+            host.geometry_tiles_sent();
+        }
+        // The buffers before their pieces: no buffer left maps a piece given back.
+        if !back.is_empty() || !ended.is_empty() {
+            crate::host::retire_release(0, (ended, back));
+        }
     }
 }
 
@@ -885,6 +1079,36 @@ mod span_tests {
 }
 
 #[cfg(test)]
+mod due_tests {
+    use super::{DUE_NEVER, DUE_NOW, IDLE_US, due};
+
+    #[test]
+    fn work_to_send_at_once_is_due_whatever_stands_idle() {
+        assert_eq!(due(true, None), DUE_NOW);
+        assert_eq!(due(true, Some(5)), DUE_NOW);
+        assert_eq!(due(false, None), DUE_NEVER);
+    }
+
+    #[test]
+    fn an_idle_chunk_is_due_exactly_when_send_would_unmap_it() {
+        for at in [0, 1, 7_000_000] {
+            for now in [at, at + 1, at + IDLE_US - 1, at + IDLE_US, at + IDLE_US + 1] {
+                // `send`'s walk of the idle entries stops at one with `at + IDLE_US > now`.
+                let walk_stops = at + IDLE_US > now;
+                assert_eq!(now < due(false, Some(at)), walk_stops, "at {at}, now {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_release_never_puts_off_sooner_work() {
+        assert_eq!(DUE_NOW.min(due(false, Some(9))), DUE_NOW);
+        assert_eq!(due(false, Some(3)).min(due(false, Some(9))), 3 + IDLE_US);
+        assert_eq!(DUE_NEVER.min(due(false, Some(9))), 9 + IDLE_US);
+    }
+}
+
+#[cfg(test)]
 mod merge_tests {
     use super::{Run, merge_runs};
 
@@ -928,5 +1152,22 @@ mod merge_tests {
         let runs = merge_runs([run(0, u32::MAX - 1, None), run(u32::MAX - 1, 4, None)]);
         assert_eq!(runs.len(), 2);
         assert!(merge_runs(std::iter::empty()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod geom_sync_tests {
+    use std::ffi::OsStr;
+
+    use super::parse_sparse_geom_sync;
+
+    #[test]
+    fn defaults_on_and_respects_explicit_off_and_on_words() {
+        for on in [None, Some(""), Some("  "), Some("1"), Some("on"), Some("TRUE"), Some("yes"), Some("bogus")] {
+            assert!(parse_sparse_geom_sync(on.map(OsStr::new)), "expected on for {on:?}");
+        }
+        for off in ["0", "off", "OFF", " false ", "no", "No"] {
+            assert!(!parse_sparse_geom_sync(Some(OsStr::new(off))), "expected off for {off:?}");
+        }
     }
 }

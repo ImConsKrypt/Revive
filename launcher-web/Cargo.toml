@@ -20,7 +20,17 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # custom-protocol: the page is served from the files built into the exe (no dev server).
-tauri = { version = "2", features = ["custom-protocol"] }
+# Tauri's defaults without dynamic-acl: it builds every permission's manifest into the release
+# exe for Manager::add_capability, which nothing here calls (capabilities/ is resolved at build
+# time and enforced the same). x11 and dbus are Linux only; listed so Cargo.lock stays as it is.
+tauri = { version = "2", default-features = false, features = [
+    "wry",
+    "compression",
+    "common-controls-v6",
+    "x11",
+    "dbus",
+    "custom-protocol",
+] }
 rfd = "0.18"
 arboard = { version = "3", default-features = false }
 # The launcher's own modules (shared with launcher/ through #[path]) need these.

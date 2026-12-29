@@ -50,11 +50,11 @@ export function installDialogs(api) {
             ${ui.btn('Open Paths', { act: 'paths' })}`;
           break;
         case 2:
-          body = `<div class="h3">2 · The first start</div>${text('At its first start the game compiles every shader pipeline for your graphics card: a counter runs at the top of its window and your input waits until it is done. On an empty cache that is 5 to 15 minutes. Leave it running; later starts take moments.')}${text('It happens again after a graphics driver update or a new ReVIve build. Already played with an earlier install? The Warm-up page imports its cache, which can save most of that wait.')}
-            <div class="g-row">${g.cache_filled ? `<span class="ok">${icon('check', 15)} The cache holds pipelines from an earlier start.</span>` : '<span class="attn">● The cache is empty: the next start compiles them all.</span>'}</div>${ui.btn('Open Warm-up', { act: 'warmup' })}`;
+          body = `<div class="h3">2 · The first start</div>${text('A first run records pipelines as new effects appear. You may see stutters during that run. Warm-up can prepare those pipelines before later starts.')}${text('Prepare again after a graphics driver or ReVIve update. Already played with an earlier install? The Warm-up page imports its cache, which can save most of that wait.')}
+            <div class="g-row">${g.cache_filled ? `<span class="ok">${icon('check', 15)} The cache holds pipelines from an earlier start.</span>` : '<span class="attn">● No recording yet. Import a cache or play once.</span>'}</div>${ui.btn('Open Warm-up', { act: 'warmup' })}`;
           break;
         case 3:
-          body = `<div class="h3">3 · Settings</div>${text('The defaults are the known-stable start, the combination known to run well. The console and the stream budget follow your card. Change them any time on the Settings page; the picture (upscaler, frame generation, quality) is set in the game\'s menu, F10.')}
+          body = `<div class="h3">3 · Settings</div>${text('These are the launcher defaults. On a fresh setup, Play tunes graphics for your PC automatically. Open Quick setup in Settings to review the suggestions or tune an existing installation.')}
             <div class="g-list">${g.settings.map(([what, ok, why]) => `<div class="g-row"><span class="${ok ? 'ok' : 'attn'}">${ok ? '✔' : '○'}</span><span class="semi">${esc(what)}</span><span class="faint">${esc(why)}</span></div>`).join('')}</div>${ui.btn('Use these settings', { act: 'defaults' })}`;
           break;
         default:

@@ -67,6 +67,8 @@ input, textarea, select, button { font: inherit; color: inherit; }
 b, strong, .semi { font-family: var(--font-semi); font-weight: 600; }
 a { color: inherit; }
 [hidden] { display: none !important; }
+/* Where the keyboard is (not shown for the mouse). Fields have their own (.field:focus). */
+:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
 
 /* Scrollbars: thin, light handle in a gutter of its own. */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -184,6 +186,8 @@ a { color: inherit; }
 /* Slant: the brand's leaning primary (Detect settings, Save): the same solid call to action. */
 .btn.slant { clip-path: polygon(9px 0, 100% 0, calc(100% - 9px) 100%, 0 100%); padding: 0 22px; border: 0; background: var(--cta-bg); color: var(--cta-text); border-radius: 0; }
 .btn.slant:hover:not(:disabled) { background: var(--cta-bg-hover); }
+/* Its slanted edge clips an outline around it: inside instead. */
+.btn.slant:focus-visible { outline-color: var(--cta-text); outline-offset: -5px; }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
 .btn.ghost:hover { color: var(--text-primary); background: var(--bg-card-hover); }
 .btn.danger { color: var(--accent-hover); border-color: var(--accent-border); background: var(--accent-surface); }
@@ -288,7 +292,8 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; font-family:
 .fold.open > .fold-head .chev { transform: rotate(45deg); }
 .fold-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.4s var(--ease), opacity 0.3s; opacity: 0; }
 .fold.open > .fold-body { grid-template-rows: 1fr; opacity: 1; }
-.fold-body > div { overflow: hidden; min-height: 0; }
+/* clip, not hidden: its margin leaves room for the focus outline of controls at the edge. */
+.fold-body > div { overflow: clip; overflow-clip-margin: 5px; min-height: 0; }
 
 /* ---- Log view --------------------------------------------------------------------------- */
 .log {

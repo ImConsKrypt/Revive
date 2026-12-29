@@ -498,12 +498,7 @@ impl LauncherApp {
         let now = crate::state::now();
         let runs = self.runs().to_vec();
         if let Some(last) = runs.first().filter(|_| self.last_run_crashed()) {
-            let fg = self
-                .game_page
-                .current(&self.d.facts.paths.data_dir.clone(), "frame_generation");
-            let fg_on = fg != "off" && fg != "default";
-            let helps = if fg_on { "fg_hudless" } else { "dred" };
-            let fix = crate::problems::FIXES.iter().find(|f| f.key == helps);
+            let fix = crate::problems::FIXES.iter().find(|f| last.end.gpu_failure() && f.key == "dred");
             let mut report = false;
             let mut turn_on = false;
             let r = egui::Frame::new()
@@ -542,15 +537,17 @@ impl LauncherApp {
                             .font(theme::body(13.0))
                             .color(theme::LILAC),
                     );
+                    if let Some(hint) = last.end.guidance() {
+                        ui.label(hint);
+                    }
                     if let Some(f) = fix {
                         let on = crate::problems::picked(&self.user, f).is_some();
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("A fix that often helps:")
+                                RichText::new("GPU diagnostics (DRED)")
                                     .font(theme::body(13.0))
                                     .color(MUTED),
                             );
-                            ui.label(RichText::new(f.symptom).font(theme::semi(13.0)).color(WHITE));
                             if on {
                                 ui.label(RichText::new("· already on").font(theme::body(13.0)).color(GREEN));
                             } else {
@@ -585,7 +582,7 @@ impl LauncherApp {
                 && let Some((_, v)) = f.choices.first()
             {
                 self.user.fixes.insert(f.key.to_owned(), (*v).to_owned());
-                self.message = Some((format!("Fix on: {}. It applies at the next start.", f.symptom), GREEN));
+                self.message = Some(("GPU diagnostics enabled. Turn them off in Fix problems after recording.".into(), GREEN));
             }
             ui.add_space(16.0);
         }
@@ -647,7 +644,7 @@ impl LauncherApp {
                                     WHITE,
                                 );
                                 let (t, c) = match r.end {
-                                    crate::runs::End::Crash(_) => ("Crashed", RED),
+                                    crate::runs::End::Crash(_) | crate::runs::End::HostGpu { .. } => ("Crashed", RED),
                                     crate::runs::End::Clean => ("Clean exit", MUTED),
                                     crate::runs::End::Stopped => ("Stopped", ORANGE),
                                     crate::runs::End::Unknown => ("End not recorded", FAINT),
