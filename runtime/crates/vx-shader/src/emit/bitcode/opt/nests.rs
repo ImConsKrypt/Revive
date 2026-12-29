@@ -20,7 +20,7 @@
 //!
 //! Ported and adapted from `Xiaohu`
 //! (`crates/xiaohu-shader/src/emit/bitcode/opt/nests.rs`), originally by
-//! **mandy** (**Leonida**), under `GPL-3.0-or-later`, including the 1,200-seed
+//! **mandy**, under `GPL-3.0-or-later`, including the 1,200-seed
 //! tangled-CFG equivalence test suite.
 
 use super::super::{Attr, FxHashMap, Module, Op, Term, Ty, V, pred, successors};

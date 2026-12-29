@@ -449,8 +449,13 @@ pub fn is_system_or_own_process(exe_lower: &str) -> bool {
             | "victoryx"
             | "xiaohu"
             | "nxiaohu"
-            | "game_scarlett_master"
     ) {
+        return true;
+    }
+    let title_stem = crate::settings::GAME_EXE
+        .strip_suffix(".exe")
+        .unwrap_or(crate::settings::GAME_EXE);
+    if stem.eq_ignore_ascii_case(title_stem) {
         return true;
     }
     false

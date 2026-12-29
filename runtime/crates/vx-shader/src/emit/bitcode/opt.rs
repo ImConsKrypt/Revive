@@ -51,7 +51,7 @@
 //!   edges) in targeted compute programs (`CS_ScreenProbes_ActivateRays`,
 //!   `0x39f0_e9ae_b156_a61c`) are structured into a nested `meet` chain on
 //!   native Windows AMD so `amdxc64.dll` does not duplicate downstream code per
-//!   incoming path. Ported from `Xiaohu` / **mandy** (**Leonida**),
+//!   incoming path. Ported from `Xiaohu` / **mandy**,
 //!   GPL-3.0-or-later.
 //! - [`LICM`]: invariant host-table, constant-buffer, handle, read-only buffer
 //!   and integer address work inside a loop is moved to the loop's preheader
