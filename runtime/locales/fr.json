@@ -54,6 +54,7 @@
         "hud.label.pipelines": "pipelines",
         "hud.label.ram": "RAM",
         "hud.label.resolution": "resolution",
+        "hud.label.session": "session",
         "hud.label.upscaler": "upscaler",
         "hud.label.vram": "VRAM",
         "hud.layout.auto": "Preset's own",

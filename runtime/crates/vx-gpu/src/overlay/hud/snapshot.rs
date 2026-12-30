@@ -141,6 +141,8 @@ pub(crate) struct Snapshot {
     pub copied_mb: Option<f32>,
     /// Hours and minutes, local time.
     pub clock: Option<(u8, u8)>,
+    /// How long the process has run.
+    pub session: Option<Duration>,
 }
 
 /// How long the memory figures' change is over.
@@ -281,6 +283,9 @@ impl Taker {
         if wants(Widget::Clock) {
             s.clock = Some(local_time());
         }
+        if wants(Widget::Session) {
+            s.session = session_time();
+        }
         s
     }
 
@@ -354,6 +359,32 @@ fn system_memory() -> Option<(u64, u64)> {
     })
 }
 
+/// How long the process has run: its age as the system gives it at the first call, counted on from
+/// there, so that a change of the PC's clock does not move it. None when the system does not say.
+fn session_time() -> Option<Duration> {
+    static FIRST: std::sync::OnceLock<Option<(Instant, Duration)>> = std::sync::OnceLock::new();
+    let (at, age) = (*FIRST.get_or_init(|| process_age().map(|age| (Instant::now(), age))))?;
+    Some(age + at.elapsed())
+}
+
+/// The time since the process was created, by the system's clock.
+fn process_age() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: our own process and valid out pointers.
+    let ok = unsafe {
+        GetSystemTimeAsFileTime(&mut now);
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user)
+    };
+    // (Counts of 100 ns.)
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let age = ticks(now).checked_sub(ticks(created))?;
+    (ok != 0).then(|| Duration::from_nanos(age.saturating_mul(100)))
+}
+
 /// Hours and minutes, local time.
 fn local_time() -> (u8, u8) {
     // SAFETY: a plain query into a SYSTEMTIME of ours.
@@ -369,6 +400,15 @@ fn local_time() -> (u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_time_counts_on_from_the_processes_start() {
+        let first = session_time().expect("the process has a start");
+        // (A test process is young: not the years an epoch mixed up would make.)
+        assert!(first < Duration::from_secs(24 * 3600), "{first:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(session_time().unwrap() >= first + Duration::from_millis(20));
+    }
 
     #[test]
     fn rates_of_steady_and_uneven_frames() {
