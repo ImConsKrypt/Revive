@@ -443,6 +443,7 @@ mod tests {
             pipelines: Some((89_215, 2, 5)),
             copied_mb: Some(0.3),
             clock: Some((21, 47)),
+            session: Some(std::time::Duration::from_secs(3_723)),
         }
     }
 
@@ -468,6 +469,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_session_reads_as_hours_minutes_and_seconds() {
+        let text = |s| paint::session_text(std::time::Duration::from_secs(s));
+        assert_eq!(text(59), "0:00:59");
+        assert_eq!(text(3_723), "1:02:03");
+        assert_eq!(text(100 * 3600), "100:00:00");
     }
 
     #[test]

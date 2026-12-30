@@ -167,14 +167,21 @@ pub(super) enum Item {
 /// says those on a line of their own under its header; the rest are chips in the header).
 type Badge = (String, [u8; 3], bool);
 
+/// A session's time as hours, minutes and seconds.
+pub(super) fn session_text(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
 /// The kind of a widget's cells, for the panel's grid: cells of one kind stand side by side
-/// (the lows, the loads, the memory, the pacing, the rest).
+/// (the lows, the loads, the memory, the pacing, the times, the rest).
 fn group_of(w: Widget) -> u8 {
     match w {
         Widget::Low1 | Widget::Low01 | Widget::MinMaxAvg => 1,
         Widget::Gpu | Widget::Cpu => 2,
         Widget::Vram | Widget::VramPools | Widget::Ram => 3,
         Widget::Hitches | Widget::Pacing => 4,
+        Widget::Clock | Widget::Session => 6,
         _ => 5,
     }
 }
@@ -539,6 +546,11 @@ pub(super) fn items(s: &Snapshot, c: &Config, p: &Palette, bar: bool) -> Vec<Ite
                 s.clock.map_or_else(missing, |(h, m)| {
                     vec![num(format!("{h:02}:{m:02}"), p.value)]
                 }),
+            )),
+            Widget::Session => out.push(row(
+                t("hud.label.session"),
+                None,
+                s.session.map_or_else(missing, |d| vec![num(session_text(d), p.value)]),
             )),
         }
         // The panel's grid pairs a widget's cells with others of its kind.

@@ -45,6 +45,8 @@ pub enum Widget {
     Copied,
     /// The time of day.
     Clock,
+    /// How long the title has been running.
+    Session,
     /// Hitches a minute: frames more than twice as long as the median.
     Hitches,
     /// Frame pacing: the share of frames within 2 ms of the median, and the frame times' spread.
@@ -54,9 +56,9 @@ pub enum Widget {
 use Widget::*;
 
 impl Widget {
-    pub const ALL: [Widget; 19] = [
+    pub const ALL: [Widget; 20] = [
         Fps, FrameTime, Low1, Low01, MinMaxAvg, Graph, Gpu, Cpu, Vram, VramPools, Ram, Upscaler,
-        FrameGen, Resolution, Pipelines, Copied, Clock, Hitches, Pacing,
+        FrameGen, Resolution, Pipelines, Copied, Clock, Session, Hitches, Pacing,
     ];
 
     /// Its name in `hud_widgets`.
@@ -81,6 +83,7 @@ impl Widget {
             Hitches => "hitches",
             Pacing => "pacing",
             Clock => "clock",
+            Session => "session",
         }
     }
 
@@ -106,6 +109,7 @@ impl Widget {
             Hitches => "Hitches per minute",
             Pacing => "Frame pacing",
             Clock => "Clock",
+            Session => "Session time",
         }
     }
 
@@ -131,6 +135,7 @@ impl Widget {
             "hitches" | "stutter" => Hitches,
             "pacing" | "consistency" => Pacing,
             "clock" | "time" => Clock,
+            "session" | "uptime" => Session,
             _ => return None,
         })
     }
@@ -175,7 +180,7 @@ const STANDARD: &[Widget] = &[
 ];
 const DETAILED: &[Widget] = &[
     Fps, FrameTime, Graph, Low1, Low01, MinMaxAvg, Gpu, Cpu, Copied, Vram, VramPools, Ram, Hitches,
-    Pacing, Upscaler, FrameGen, Resolution, Pipelines, Clock,
+    Pacing, Upscaler, FrameGen, Resolution, Pipelines, Clock, Session,
 ];
 const BENCHMARK: &[Widget] = &[
     Fps, FrameTime, Graph, Low1, Low01, MinMaxAvg, Hitches, Pacing,
@@ -946,6 +951,14 @@ pub fn start(perf_overlay: &str, small_detail: bool) -> (bool, Option<Preset>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_time_follows_the_clock_in_the_detailed_preset_only() {
+        assert!(DETAILED.ends_with(&[Clock, Session]));
+        for list in [MINIMAL, COMPACT, STANDARD, BENCHMARK] {
+            assert!(!list.contains(&Session));
+        }
+    }
 
     #[test]
     fn every_key_round_trips_through_its_text() {
