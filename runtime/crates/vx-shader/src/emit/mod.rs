@@ -124,6 +124,9 @@ mod loop_exit_tests;
 /// `VICTORYX_QUAD_DERIVS`'s derivatives: counted, and compared bit for bit on the host GPU.
 #[cfg(test)]
 mod quad_derivs_tests;
+/// `VICTORYX_SPLIT_MAD`: which multiply-adds stay one `FMad`.
+#[cfg(test)]
+mod split_mad_tests;
 mod made;
 mod meshexact;
 mod origins;

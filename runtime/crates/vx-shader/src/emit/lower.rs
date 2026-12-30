@@ -3123,6 +3123,38 @@ pub fn host_native_amd() -> bool {
     }
 }
 
+/// Whether the console's multiply-adds that round the product (`v_mad_f32`, `v_mac_f32`, their
+/// constant and legacy forms) stay a multiplication and an addition. As one DXIL `FMad` the driver
+/// may round the product or not, program by program: a character's depth pass and colour pass then
+/// give positions that differ in the last bit, and the colour pass (depth test EQUAL) leaves black
+/// spots. `v_fma_f32` and `v_fmac_f32`, which the console fuses, are `FMad` either way. On by
+/// default on NVIDIA, off elsewhere; `VICTORYX_SPLIT_MAD=0|1` overrides. Adapted from
+/// `skuza-oss/vodka` (GPL-3.0-or-later).
+pub fn split_mad() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SPLIT_MAD.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_split_mad(std::env::var("VICTORYX_SPLIT_MAD").ok().as_deref()));
+    asked.unwrap_or_else(host_nvidia)
+}
+
+/// `VICTORYX_SPLIT_MAD`'s value (`None`: by the host).
+pub(crate) fn parse_split_mad(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`split_mad`] on this thread (`None`: as the process says).
+    pub(crate) static TEST_SPLIT_MAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether RNE (`rtz == false`) f32-to-f16 narrowing uses the exact carry-free f32 rounding
 /// form ([`Lower::f16_bits_carry_free_rne`], ~10 instructions) instead of the ~45-instruction
 /// bitwise conversion. On by default on AMD GPUs, off on NVIDIA; `VICTORYX_F16_CARRY_FREE=0|1`
@@ -14776,9 +14808,14 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
+                let split = split_mad();
                 let r = match name {
+                    "v_mac_f32" if split => {
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
+                    }
                     "v_fmac_f32" | "v_mac_f32" => self.fmad(a, bb, acc),
-                    _ if self.same_fsrc(inst, 0, 1) => self.fmad(a, a, acc),
+                    _ if !split && self.same_fsrc(inst, 0, 1) => self.fmad(a, a, acc),
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -14788,9 +14825,15 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let split = split_mad();
                 let r = if name != "v_mad_legacy_f32" {
-                    self.fmad(a, bb, cc)
-                } else if self.same_fsrc(inst, 0, 1) {
+                    if split {
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, cc)
+                    } else {
+                        self.fmad(a, bb, cc)
+                    }
+                } else if !split && self.same_fsrc(inst, 0, 1) {
                     self.fmad(a, a, cc)
                 } else {
                     let m = self.legacy_mul(inst, a, bb);
