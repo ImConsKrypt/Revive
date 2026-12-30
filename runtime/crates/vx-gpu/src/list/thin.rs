@@ -2843,6 +2843,115 @@ enum StateCall<'a> {
     set_targets(&'a [u64], u64),
 }
 
+/// Scans forward from `from_cmd` across a barrier-free, compute-dispatch-free,
+/// UAV-store-free graphics/mesh render-pass segment of `stream`, collecting up
+/// to 512 eligible `EXECUTE_INDIRECT` calls so their GPU argument/count clamps
+/// run in one batch with a single `Wait::ClampAfter` barrier. Returns the last
+/// stream command index visited by the segment.
+fn scan_indirect_segment(
+    stream: &[u64],
+    from_cmd: usize,
+    mut pipeline: This,
+    mut topology: u32,
+    batch: &mut Vec<crate::draw::IndirectPreclamp>,
+) -> usize {
+    batch.clear();
+    let mut pos = from_cmd;
+    let mut last_visited = from_cmd;
+    while pos < stream.len() && batch.len() < 512 {
+        let cmd_at = pos;
+        let (op, len) = (stream[pos] & 0xffff, (stream[pos] >> 16) as usize);
+        let w = &stream[pos + 1..(pos + 1 + len).min(stream.len())];
+        pos += 1 + len;
+        match op {
+            n if n == Plain::TOPOLOGY as u64 => {
+                topology = w_at(w, 0) as u32;
+                last_visited = cmd_at;
+            }
+            n if n == Plain::SET_PIPELINE as u64 => {
+                pipeline = This::unword(w_at(w, 0));
+                last_visited = cmd_at;
+            }
+            VIEWPORTS
+            | SCISSORS
+            | BLEND_FACTOR
+            | HEAPS
+            | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS
+            | INDEX_BUFFER
+            | VERTEX_BUFFERS
+            | ROOT_VIEW
+            | TABLE
+            | TARGETS
+            | CLEAR_RTV
+            | CLEAR_DSV => {
+                last_visited = cmd_at;
+            }
+            n if n == Plain::STENCIL_REF as u64
+                || n == Plain::DEPTH_BOUNDS as u64
+                || n == Plain::QUAD_MASK as u64
+                || n == Plain::COMPUTE_CONSTANT as u64
+                || n == Plain::GRAPHICS_CONSTANT as u64
+                || n == Plain::COMPUTE_VIEW as u64
+                || n == Plain::GRAPHICS_VIEW as u64
+                || n == Plain::BEGIN_QUERY as u64
+                || n == Plain::END_QUERY as u64 =>
+            {
+                last_visited = cmd_at;
+            }
+            n if n == Plain::DRAW as u64
+                || n == Plain::DRAW_INDEXED as u64
+                || n == Plain::DISPATCH_MESH as u64
+                || n == Plain::DISPATCH_MESH_X as u64 =>
+            {
+                if op == Plain::DISPATCH_MESH_X as u64 && w_at(w, 2) != 0 {
+                    break;
+                }
+                last_visited = cmd_at;
+            }
+            n if n == Plain::EXECUTE_INDIRECT as u64 => {
+                let max = w_at(w, 1) as u32;
+                if max == 0 {
+                    last_visited = cmd_at;
+                    continue;
+                }
+                let Some((spec, address, counter)) = super::resolve_indirect_call(
+                    This::unword(w_at(w, 0)),
+                    max,
+                    This::unword(w_at(w, 2)),
+                    w_at(w, 3),
+                    This::unword(w_at(w, 4)),
+                    w_at(w, 5),
+                ) else {
+                    last_visited = cmd_at;
+                    continue;
+                };
+                let Some((expand_rects, must_break_before, needs_clamp)) =
+                    crate::draw::pipeline_indirect_info(pipeline, spec, counter.is_some(), topology)
+                else {
+                    last_visited = cmd_at;
+                    continue;
+                };
+                if must_break_before {
+                    break;
+                }
+                if needs_clamp {
+                    batch.push(crate::draw::IndirectPreclamp {
+                        cmd_at,
+                        spec,
+                        address,
+                        counter,
+                        expand_rects,
+                    });
+                }
+                last_visited = cmd_at;
+            }
+            _ => break,
+        }
+    }
+    last_visited
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -2855,6 +2964,9 @@ fn translate(
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut counts = super::ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
+    let clamp_indirect = crate::indirect::clamp_indirect_enabled();
+    let mut preclamped_until: Option<usize> = None;
+    let mut preclamp_scratch: Vec<crate::draw::IndirectPreclamp> = Vec::new();
     // Helper re-borrows `back` freshly per opcode with ZERO mutex locking
     // (`List::recorded.get_mut()`), while ensuring cold `super::*` calls
     // (`RESET`, `CLOSE`, `WAIT_*`, `WRITE*`, barriers, clears, copies) never
@@ -2878,7 +2990,11 @@ fn translate(
             super::with_back_state(back_mut(), |$host, s| s.$method($($prefix)* $($arg),+));
         }};
     }
+    if clamp_indirect {
+        back_mut().state.clear_preclamped_indirect();
+    }
     while i < stream.len() {
+        let cmd_at = i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
@@ -3026,6 +3142,22 @@ fn translate(
                     continue;
                 }
                 counts.draws += 1;
+                if clamp_indirect && preclamped_until.is_none_or(|until| cmd_at > until) {
+                    super::with_back_state(back_mut(), |h, s| {
+                        let (cur_pipe, cur_topo) = s.current_pipeline_and_topology();
+                        let until = scan_indirect_segment(
+                            stream,
+                            cmd_at,
+                            cur_pipe,
+                            cur_topo,
+                            &mut preclamp_scratch,
+                        );
+                        preclamped_until = Some(until);
+                        if preclamp_scratch.len() >= 2 {
+                            s.preclamp_indirect_batch(h, &preclamp_scratch);
+                        }
+                    });
+                }
                 super::execute_indirect_with(
                     This::unword(w_at(w, 0)),
                     max,
@@ -3037,7 +3169,7 @@ fn translate(
                         const DISPATCH: u32 = 2;
                         let mut ran = false;
                         super::with_back_state(back_mut(), |h, s| {
-                            ran = s.execute_indirect(h, spec, address, counter);
+                            ran = s.execute_indirect_at(h, spec, address, counter, Some(cmd_at));
                             if spec.0 != DISPATCH {
                                 s.queried(h, ran);
                             }
@@ -3142,6 +3274,7 @@ fn translate(
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                preclamped_until = None;
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
@@ -3213,6 +3346,9 @@ fn translate(
             }
             _ => {}
         }
+    }
+    if clamp_indirect {
+        back_mut().state.clear_preclamped_indirect();
     }
     (calls, closed)
 }

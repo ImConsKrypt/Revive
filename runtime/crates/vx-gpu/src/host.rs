@@ -3750,6 +3750,12 @@ pub(crate) struct HostList {
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
     /// Fast-path flag indicating `deferred.gpu_writes` is non-empty for this recording.
     has_gpu_writes: std::sync::atomic::AtomicBool,
+    /// Bit 0 (`1`): a UAV-storing shader ran on this list.
+    /// Bit 1 (`2`): a barrier/sync ran on this list after bit 0 was set.
+    /// Bit 2 (`4`): a UAV-storing shader ran since the last indirect-ordering barrier.
+    shader_since_indirect_wait: std::sync::atomic::AtomicU8,
+    /// Fast-path flag indicating `deferred.hoisted_clamps` is non-empty.
+    has_hoisted_clamps: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -5900,6 +5906,9 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
+    /// Hoisted `NO_BUDGET` indirect argument/count sanitizer passes executed
+    /// in a pooled pre-list immediately ahead of `self.list` at submission.
+    hoisted_clamps: Vec<crate::indirect::Pass>,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -5975,6 +5984,7 @@ impl Deferred {
             budget_zeroed,
             budget_charged,
             indirect_used,
+            hoisted_clamps,
             open_uses,
             at_close,
             #[cfg(feature = "diagnostics")]
@@ -6006,6 +6016,7 @@ impl Deferred {
         *budget_zeroed = false;
         *budget_charged = false;
         *indirect_used = 0;
+        hoisted_clamps.reuse();
         open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
@@ -9132,6 +9143,8 @@ impl Host {
                 work: std::sync::atomic::AtomicU8::new(LIST_EMPTY),
                 barrier_batches: Mutex::default(),
                 has_gpu_writes: std::sync::atomic::AtomicBool::new(false),
+                shader_since_indirect_wait: std::sync::atomic::AtomicU8::new(0),
+                has_hoisted_clamps: std::sync::atomic::AtomicBool::new(false),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -9266,6 +9279,30 @@ impl Host {
         }
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
+        let closed = unsafe { list.Close() }.is_ok();
+        let out = if recorded && closed { list.cast().ok() } else { None };
+        keep_small_kind(kind, number, (lease, list), Vec::new());
+        out
+    }
+
+    fn clamp_list(
+        &self,
+        queue: usize,
+        number: u64,
+        passes: &[crate::indirect::Pass],
+    ) -> Option<ID3D12CommandList> {
+        if passes.is_empty() {
+            return None;
+        }
+        let kind = Self::sync_kind(queue);
+        let is_compute = kind == crate::allocators::COMPUTE;
+        let (lease, list) = self.small_list_kind(kind)?;
+        crate::cardzones::layer(&list, is_compute, "layer: indirect argument sanitizer");
+        let recorded = crate::indirect::record_hoisted_on(&list, is_compute, passes);
+        if recorded {
+            crate::cardzones::layer_close(&list);
+        }
+        // SAFETY: an open list of ours; closed before queueing or returning to pool.
         let closed = unsafe { list.Close() }.is_ok();
         let out = if recorded && closed { list.cast().ok() } else { None };
         keep_small_kind(kind, number, (lease, list), Vec::new());
@@ -13473,6 +13510,13 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                if list.has_hoisted_clamps.load(Ordering::Relaxed)
+                    && let Some(clamps) =
+                        self.clamp_list(queue, this_submission, &list.deferred().hoisted_clamps)
+                {
+                    lists.push(Some(clamps));
+                    prelude_lists += 1;
+                }
                 lists.push(Some((&*list.list).clone()));
                 // The budget's copy zeroed at the close of the list's last
                 // run on the other queue: this run goes behind it.
@@ -14552,6 +14596,8 @@ impl HostList {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.has_gpu_writes.store(false, Ordering::Relaxed);
+        self.shader_since_indirect_wait.store(0, Ordering::Relaxed);
+        self.has_hoisted_clamps.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -14820,6 +14866,66 @@ impl HostList {
     #[inline]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a UAV-storing shader draw or dispatch ran on this list.
+    #[inline]
+    pub(crate) fn note_shader_work(&self) {
+        if self.shader_since_indirect_wait.load(Ordering::Relaxed) & 5 != 5 {
+            self.shader_since_indirect_wait.fetch_or(1 | 4, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes a barrier or cache sync on this list; if a UAV-storing shader
+    /// already ran in this list, sets bit 1 (`2`) so later indirect calls stay
+    /// ordered behind that in-list producer, and clears bit 2 (`4`) when
+    /// `orders_indirect` is true.
+    #[inline]
+    pub(crate) fn note_list_barrier(&self, orders_indirect: bool) {
+        let cur = self.shader_since_indirect_wait.load(Ordering::Relaxed);
+        if cur == 0 {
+            return;
+        }
+        let mut next = cur | if cur & 1 != 0 { 2 } else { 0 };
+        if orders_indirect {
+            next &= !4;
+        }
+        if next != cur {
+            self.shader_since_indirect_wait.store(next, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks that a barrier ordering indirect execution ran on this list.
+    #[inline]
+    pub(crate) fn clear_shader_since_indirect_wait(&self) {
+        let cur = self.shader_since_indirect_wait.load(Ordering::Relaxed);
+        if cur & 4 != 0 {
+            self.shader_since_indirect_wait.fetch_and(!4, Ordering::Relaxed);
+        }
+    }
+
+    /// Atomically consumes whether a UAV-storing shader ran since the last
+    /// indirect-ordering barrier on this list.
+    #[inline]
+    pub(crate) fn take_shader_since_indirect_wait(&self) -> bool {
+        (self.shader_since_indirect_wait.fetch_and(!4, Ordering::Relaxed) & 4) != 0
+    }
+
+    /// Whether an indirect clamp can be hoisted into a pre-list executed
+    /// immediately ahead of `self.list` (true when no in-list UAV store has
+    /// been followed by an in-list barrier/sync).
+    #[inline]
+    pub(crate) fn can_hoist_clamp(&self) -> bool {
+        (self.shader_since_indirect_wait.load(Ordering::Relaxed) & 2) == 0
+    }
+
+    /// Appends a hoisted `NO_BUDGET` clamp pass to run ahead of `self.list`.
+    #[inline]
+    pub(crate) fn push_hoisted_clamp(&self, pass: crate::indirect::Pass) {
+        self.deferred().hoisted_clamps.push(pass);
+        if !self.has_hoisted_clamps.load(Ordering::Relaxed) {
+            self.has_hoisted_clamps.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -23051,6 +23157,8 @@ pub(crate) mod pix_test_support {
             work: std::sync::atomic::AtomicU8::new(LIST_EMPTY),
             barrier_batches: Mutex::default(),
             has_gpu_writes: std::sync::atomic::AtomicBool::new(false),
+            shader_since_indirect_wait: std::sync::atomic::AtomicU8::new(0),
+            has_hoisted_clamps: std::sync::atomic::AtomicBool::new(false),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),

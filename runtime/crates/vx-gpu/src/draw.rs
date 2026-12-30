@@ -819,6 +819,9 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// Pre-clamped scratch slots queued for upcoming `EXECUTE_INDIRECT` commands
+    /// in the active deferred stream chunk (`list::thin`), keyed by stream index.
+    preclamped_indirect: std::collections::VecDeque<(usize, crate::indirect::BoundedSlot)>,
 }
 
 #[derive(Clone, Default)]
@@ -3751,6 +3754,7 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            preclamped_indirect,
         } = self;
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
@@ -3859,6 +3863,7 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
         promoted_stage_cache.invalidate();
+        preclamped_indirect.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -5520,9 +5525,14 @@ impl State {
         }
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
-        // next draw. Dispatch advances its epoch when recorded.
-        if writes_buffers && !compute {
-            list.bump_indirect_epoch();
+        // next draw. Dispatch advances its epoch when recorded. Only compute
+        // dispatches write indirect argument/count buffers.
+        if writes_buffers {
+            if compute {
+                list.note_shader_work();
+            } else {
+                list.bump_indirect_epoch();
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -10260,7 +10270,170 @@ impl State {
     }
 }
 
+/// One upcoming indirect draw/mesh execution discovered by `list::thin`
+/// segment lookahead for batched GPU pre-clamping.
+#[derive(Clone, Copy)]
+pub(crate) struct IndirectPreclamp {
+    pub(crate) cmd_at: usize,
+    pub(crate) spec: (u32, u32, u32),
+    pub(crate) address: u64,
+    pub(crate) counter: Option<u64>,
+    pub(crate) expand_rects: bool,
+}
+
+/// Inspects `pipeline` for an upcoming `ExecuteIndirect` of `spec = (kind, stride, max)`
+/// (`0` draw, `1` indexed, `2` compute dispatch, `10` mesh) under `topology`,
+/// returning `Some((expand_rects, must_break_before, needs_clamp))` when valid,
+/// or `None` if the pipeline is skipped, unmade, or incompatible with `kind`.
+pub(crate) fn pipeline_indirect_info(
+    pipeline: This,
+    (kind, _stride, max): (u32, u32, u32),
+    has_count: bool,
+    topology: u32,
+) -> Option<(bool, bool, bool)> {
+    if crate::pipeline::is_skipped(pipeline) || crate::pipeline::is_builder(pipeline) {
+        return None;
+    }
+    let p = crate::pipeline::host_pipeline(pipeline)?;
+    let expand_rects = p.rect_mode == crate::pipeline::host::RectMode::ExpandTriangles
+        && kind == 0
+        && topology == RECTANGLES;
+    let completes_rects = p.rect_mode == crate::pipeline::host::RectMode::PassThrough
+        || (p.rect_mode == crate::pipeline::host::RectMode::ExpandTriangles && kind == 0);
+    let made_rects = p.rect_mode == crate::pipeline::host::RectMode::None
+        && kind == 0
+        && topology == RECTANGLES
+        && !p.inputs.iter().any(|e| !e.per_instance);
+    let matches_kind = match kind {
+        0 | 1 => (topology != RECTANGLES || made_rects || completes_rects) && !p.compute && !p.mesh,
+        10 => !p.compute && p.mesh,
+        2 => p.compute,
+        _ => false,
+    };
+    if !matches_kind {
+        return None;
+    }
+    let window_mask = needs_window_mask_wait(
+        p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+        crate::barriers::window_fence_enabled,
+    );
+    let compute_stores = kind == 2 && p.stages.iter().any(|s| s.translated().stores);
+    let compute_special = kind == 2
+        && (compute_stores
+            || (crate::barriers::night_window_barrier_on()
+                && p.stages
+                    .first()
+                    .and_then(|s| crate::barriers::Wait::after_compute(s.shader.hash.as_str(), true))
+                    .is_some())
+            || (max == 1
+                && !has_count
+                && group_base(p).is_some()
+                && (cfg!(feature = "diagnostics")
+                    || p.stages
+                        .first()
+                        .is_some_and(|s| crate::indirect::bounded(s.shader.hash.as_str()).is_none()))));
+    let needs_clamp =
+        expand_rects || crate::indirect::should_clamp_unsplit(kind, max, has_count);
+    Some((expand_rects, window_mask || compute_special, needs_clamp))
+}
+
 impl State {
+    pub(crate) fn current_pipeline_and_topology(&self) -> (This, u32) {
+        (self.pipeline as This, self.topology)
+    }
+
+    pub(crate) fn clear_preclamped_indirect(&mut self) {
+        self.preclamped_indirect.clear();
+    }
+
+    /// Pre-clamps a barrier-free batch of upcoming indirect draw/mesh calls
+    /// into scratch memory with one compute dispatch batch and one
+    /// `Wait::ClampAfter` barrier.
+    pub(crate) fn preclamp_indirect_batch(&mut self, list: &HostList, specs: &[IndirectPreclamp]) {
+        if specs.len() < 2 {
+            return;
+        }
+        struct Resolved {
+            cmd_at: usize,
+            spec: (u32, u32, u32),
+            expand_rects: bool,
+            args: std::sync::Arc<crate::shadow::Shadow>,
+            args_off: u64,
+            cnt: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        }
+        let mut resolved: Vec<Resolved> = Vec::with_capacity(specs.len());
+        let mut any_in_list_write = false;
+        for item in specs {
+            let (kind, stride, max) = item.spec;
+            if max == 0 || host_signature(kind, stride).is_none() {
+                continue;
+            }
+            let len = u64::from(stride) * u64::from(max);
+            let Some(args) = self.memo.find(item.address, len, Asker::Indirect).cloned() else {
+                continue;
+            };
+            let cnt = match item.counter {
+                Some(at) => match self.memo.find(at, 4, Asker::Indirect).cloned() {
+                    Some(s) => Some((s, at)),
+                    None => continue,
+                },
+                None => None,
+            };
+            any_in_list_write |= list.defers_gpu_write(item.address as usize, len as usize)
+                || item.counter.is_some_and(|at| list.defers_gpu_write(at as usize, 4));
+            args.refresh(list, item.address, len, Ask::sized(Who::Indirect, len));
+            if let Some((s, at)) = &cnt {
+                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            }
+            let args_off = args.offset(item.address);
+            resolved.push(Resolved {
+                cmd_at: item.cmd_at,
+                spec: item.spec,
+                expand_rects: item.expand_rects,
+                args,
+                args_off,
+                cnt,
+            });
+        }
+        if resolved.len() < 2 {
+            return;
+        }
+        if !any_in_list_write && list.can_hoist_clamp() {
+            for r in resolved {
+                let count_arg = r.cnt.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                if let Some(slot) = crate::indirect::hoist_record(
+                    list,
+                    (&r.args.buffer, r.args_off),
+                    count_arg,
+                    r.spec,
+                    r.expand_rects,
+                ) {
+                    self.preclamped_indirect.push_back((r.cmd_at, slot));
+                }
+            }
+            return;
+        }
+        let batch_items: Vec<crate::indirect::BatchItem<'_>> = resolved
+            .iter()
+            .map(|r| crate::indirect::BatchItem {
+                src: (&r.args.buffer, r.args_off),
+                count: r.cnt.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                spec: r.spec,
+                expand_rects: r.expand_rects,
+            })
+            .collect();
+        let mut slots = Vec::with_capacity(batch_items.len());
+        if crate::indirect::bound_batch(list, &batch_items, any_in_list_write, &mut slots) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            for (r, slot) in resolved.into_iter().zip(slots) {
+                if let Some(slot) = slot {
+                    self.preclamped_indirect.push_back((r.cmd_at, slot));
+                }
+            }
+        }
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -10270,10 +10443,28 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
-        (kind, stride, max): (u32, u32, u32),
+        spec: (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        self.execute_indirect_at(list, spec, arguments, count, None)
+    }
+
+    pub(crate) fn execute_indirect_at(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+        cmd_at: Option<usize>,
+    ) -> bool {
+        let preclamped = cmd_at.and_then(|idx| {
+            while self.preclamped_indirect.front().is_some_and(|&(at, _)| at < idx) {
+                self.preclamped_indirect.pop_front();
+            }
+            (self.preclamped_indirect.front().map(|&(at, _)| at) == Some(idx))
+                .then(|| self.preclamped_indirect.pop_front().unwrap().1)
+        });
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -10287,6 +10478,9 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        if max == 0 {
+            return true;
+        }
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -10424,33 +10618,65 @@ impl State {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
             list.bump_indirect_epoch();
         }
-        let (bounded, at) = {
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        let (bounded, at, clamped_count, unclamped) = if let Some((b, a, c)) = preclamped {
+            (b, a, c, false)
+        } else {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             // The title's own record is executed where it is, in its host
-            // copy: an indirect execution as the title made it. By the
-            // title's ordering a record holds what its writer put there when
-            // it is executed (its barrier to execute-indirect after the
-            // write, passed through, or its wait for the writer's value: a
-            // barrier at the start of the host list after it, `crate::list`
-            // `cut`), and the title bounds nothing itself;
-            // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
-            let unclamped = parts.is_none() && !expand_rects;
+            // copy, unless split in parts, expanded for Zero-GS rectangles, or
+            // sanitized on the GPU (`VICTORYX_CLAMP_INDIRECT`, default on for
+            // NVIDIA GPUs whose command streamer halts with `0x887A0006` on
+            // unfilled `0xFFFFFFFF` sentinel slots).
+            let clamp_unsplit =
+                crate::indirect::should_clamp_unsplit(kind, max, count.is_some());
+            let unclamped = parts.is_none() && !expand_rects && !clamp_unsplit;
+            let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let mut clamped_in_list = false;
             let bounded = if parts.is_some() {
+                clamped_in_list = true;
+                if list.defers_gpu_write(arguments as usize, len as usize)
+                    && crate::indirect::clamp_indirect_enabled()
+                    && list.take_shader_since_indirect_wait()
+                {
+                    list.flush_pending_barriers();
+                    crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+                }
                 crate::indirect::bound_split(list, (&args.buffer, offset))
-            } else if expand_rects {
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                crate::indirect::bound_expand_rects(list, (&args.buffer, offset), count_arg, stride, max)
+                    .map(|(b, a)| (b, a, None))
+            } else if expand_rects || clamp_unsplit {
+                let in_list_write = list.defers_gpu_write(arguments as usize, len as usize)
+                    || count.is_some_and(|at| list.defers_gpu_write(at as usize, 4));
+                if !in_list_write && list.can_hoist_clamp() {
+                    crate::indirect::hoist_record(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        (kind, stride, max),
+                        expand_rects,
+                    )
+                } else {
+                    clamped_in_list = true;
+                    crate::indirect::bound_records(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        (kind, stride, max),
+                        expand_rects,
+                        in_list_write,
+                    )
+                }
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((
+                    args.buffer.clone(),
+                    offset,
+                    counter.as_ref().map(|(s, at)| (s.buffer.clone(), s.offset(*at))),
+                ))
             };
-            let Some((bounded, at)) = bounded else {
+            let Some((bounded, at, clamped_count)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -10467,14 +10693,15 @@ impl State {
             });
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            // (An in-list clamp or a check bound its own compute pipeline and root;
+            // hoisted clamps execute in a separate pre-list and leave `list` intact.)
+            if clamped_in_list || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, clamped_count, unclamped)
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
@@ -10500,7 +10727,7 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() || expand_rects {
+                host: if !unclamped {
                     Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
@@ -10532,8 +10759,8 @@ impl State {
                     max,
                     &bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    clamped_count.as_ref().map(|(buf, _)| buf),
+                    clamped_count.as_ref().map_or(0, |(_, off)| *off),
                 )
             }
         };
@@ -10543,7 +10770,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(if !unclamped { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             order_compute_output(list, p);
             self.local_dispatched += 1;

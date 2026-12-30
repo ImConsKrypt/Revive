@@ -54,10 +54,16 @@ cbuffer Record : register(b0) {
     // Bit 0: a count buffer bounds the records. Bit 1: expand rectangle-list
     // draw counts (3->6 vertices per rect) for Zero-GS pipelines. Bit 2: one
     // dispatch, written as SPLIT records of at most 65,535 groups in x each.
-    // Bit 3: the check below.
+    // Bit 3: the check below. Bit 4: write `eff_count` at
+    // `dst_args[records * stride_words]` so `ExecuteIndirect` reads a clamped,
+    // barrier-ordered command count from scratch memory. Bit 5: per-record
+    // sanitization without touching `budget[]` or group-shared barriers.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
+    // Host `D3D12_OPTIONS22::Max1DDispatchSize` cap for 1D (`y <= 1 && z <= 1`)
+    // unsplit compute dispatches (at least 65,535, at most GROUPS).
+    uint max_1d;
 };
 StructuredBuffer<uint> src_args : register(t0);
 StructuredBuffer<uint> count_buf : register(t1);
@@ -112,15 +118,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
-    bool active = id.x < eff_count;
     uint stride_words = stride / 4u;
+    if ((has_count & 16u) != 0u && (has_count & 8u) == 0u && id.x == 0u) {
+        dst_args[records * stride_words] = eff_count;
+    }
+    // Threads past the records take part in the group's charge (cost 0)
+    // and store nothing; inactive slots within `records` are zeroed in scratch
+    // memory so an indirect prefetcher reading up to `MaxCommandCount` never
+    // sees stale scratch bytes.
+    bool active = id.x < eff_count;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
     uint cost = 0;
     uint asked = 0;
+    bool record_invalid = false;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
@@ -131,15 +143,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances, then start locations
+        // (preserving signed INT BaseVertexLocation at word 3 of indexed draws).
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        bool invalid = want.x >= MOST_DRAW;
+        uint start_loc = src_args[src_at + 2u];
+        uint start_inst = src_args[src_at + ((rkind == 0u) ? 3u : 4u)];
+        bool invalid = want.x >= MOST_DRAW
+            || want.y > (1u << 26)
+            || start_loc >= (1u << 29)
+            || start_inst >= (1u << 28);
+        record_invalid = invalid;
         uint expanded = (rkind == 0 && expand_rects) ? ((want.x / 3u) * 6u) : want.x;
         orig = uint3(expanded, want.y, 0u);
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (a window checker found 90 records of 2^24
-        // vertices in one list).
+        // A record of MOST_DRAW vertices or indices an instance, or sentinel
+        // instance/offset words (such as 0xFFFFFFFF), is a slot the title has
+        // not filled: it runs empty, zeroes the whole record, and charges
+        // nothing (a window checker found 90 records of 2^24 vertices in one list).
         if (invalid) {
             want = uint2(0, 0);
             expanded = 0;
@@ -151,35 +170,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
-        }
+        uint cap_x = (given.y <= 1u && given.z <= 1u)
+            ? (split ? (SPLIT * 65535u) : max(max_1d, 65535u))
+            : 65535u;
+        bool bad = given.x > cap_x || given.y > 65535u || given.z > 65535u;
+        uint3 g = bad ? uint3(0u, 0u, 0u) : given;
         // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
+        if (g.z != 0u && g.x * g.y > GROUPS / g.z) {
+            g = uint3(0u, 0u, 0u);
+            bad = true;
         }
+        record_invalid = bad;
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = g;
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
+        // A record over the most a dispatch runs in any dimension is a slot
+        // the title has not filled (e.g. all ones 0xFFFFFFFF): empty, and not
+        // counted as asked either.
+        bool mesh_invalid = g.x > 65535u || g.y > 65535u || g.z > 65535u;
+        record_invalid = mesh_invalid;
+        if (mesh_invalid) {
             g = uint3(0, 0, 0);
         }
-        asked = g.x;
+        asked = (g.y == 0u || g.z == 0u) ? 0u : g.x;
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
+    bool over = false;
+    if ((has_count & 32u) == 0u) {
+        costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
@@ -253,7 +276,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+    over = active && group_all_fit == 0u && fits[gi] == 0u;
     if (active) {
         // Diagnostics, budget words 5 and 6: aggregate changed records in
         // group-shared memory instead of issuing per-thread global atomics,
@@ -261,10 +284,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         bool changed;
         if (rkind <= 1) {
             uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != orig.x || out2.y != orig.y;
+            changed = record_invalid || out2.x != orig.x || out2.y != orig.y;
         } else {
             uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+            changed = record_invalid || out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
         }
         if (changed) {
             uint was;
@@ -283,21 +306,30 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
+    }
     if (!active) {
+        if ((has_count & 8u) == 0u && !split && id.x < records) {
+            for (uint off = 0u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = 0u;
+            }
+        }
         return;
     }
     if (rkind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
-        }
-        dst_args[dst_at] = draw_counts.x;
-        dst_args[dst_at + 1u] = draw_counts.y;
-        for (uint off = 2u; off < stride_words; off += 1u) {
-            uint word = src_args[src_at + off];
-            if (rkind == 0 && expand_rects && off == 2u) {
-                word = (word / 3u) * 6u;
+        if (record_invalid || over) {
+            for (uint off = 0u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = 0u;
             }
-            dst_args[dst_at + off] = word;
+        } else {
+            dst_args[dst_at] = draw_counts.x;
+            dst_args[dst_at + 1u] = draw_counts.y;
+            for (uint off = 2u; off < stride_words; off += 1u) {
+                uint word = src_args[src_at + off];
+                if (rkind == 0 && expand_rects && off == 2u) {
+                    word = (word / 3u) * 6u;
+                }
+                dst_args[dst_at + off] = word;
+            }
         }
     } else {
         if (over) {
@@ -313,11 +345,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             return;
         }
-        dst_args[dst_at] = groups.x;
-        dst_args[dst_at + 1u] = groups.y;
-        dst_args[dst_at + 2u] = groups.z;
-        for (uint off = 3u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+        if (record_invalid || over) {
+            for (uint off = 0u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = 0u;
+            }
+        } else {
+            dst_args[dst_at] = groups.x;
+            dst_args[dst_at + 1u] = groups.y;
+            dst_args[dst_at + 2u] = groups.z;
+            for (uint off = 3u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
         }
     }
 }
@@ -413,12 +451,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     }
 }
 
-/// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
+/// Constants b0 (seven words), SRVs t0..t1, and UAVs u0..u1.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_constants(0, 7),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -450,8 +488,116 @@ fn validate_layout(
     if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
         return None;
     }
+    if records > PART * 64 {
+        return None;
+    }
     let bytes = u64::from(stride).checked_mul(u64::from(records))?;
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
+}
+
+/// Sanitization scope for `VICTORYX_CLAMP_INDIRECT`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ClampIndirectMode {
+    /// Disabled: unsplit, non-rectangle `ExecuteIndirect` arguments execute
+    /// directly in place.
+    Off,
+    /// Default on NVIDIA (`auto` / `1` / `on`): sanitizes all indirect
+    /// `DRAW` (`0`), `INDEXED` (`1`), and `MESH` (`10`) calls, plus any
+    /// multi-record or count-buffered `DISPATCH` (`2`) calls.
+    Auto,
+    /// Sanitizes every unsplit `ExecuteIndirect` call, including single-record
+    /// uncounted compute dispatches (`VICTORYX_CLAMP_INDIRECT=all`).
+    All,
+}
+
+/// Evaluates `VICTORYX_CLAMP_INDIRECT` for a host (`is_nvidia`):
+/// - unset, blank, or `auto`: `Auto` on NVIDIA adapters (whose hardware
+///   command streamer halts with `0x887A0006` on unfilled `0xFFFFFFFF`
+///   indirect draw/mesh sentinel records), `Off` on AMD/Intel;
+/// - `1`/`on`/`true`/`yes`: `Auto` on any adapter;
+/// - `all`/`2`/`full`: `All` on any adapter;
+/// - `0`/`off`/`false`/`no`: `Off` on any adapter;
+/// - unknown value: `Err` (caller warns once and uses `Auto` on NVIDIA, `Off` otherwise).
+fn parse_clamp_indirect(value: Option<&str>, is_nvidia: bool) -> Result<ClampIndirectMode, &str> {
+    let default_mode = if is_nvidia {
+        ClampIndirectMode::Auto
+    } else {
+        ClampIndirectMode::Off
+    };
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_mode);
+    };
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(default_mode);
+    }
+    if ["1", "on", "true", "yes"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+        return Ok(ClampIndirectMode::Auto);
+    }
+    if ["all", "2", "full"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+        return Ok(ClampIndirectMode::All);
+    }
+    if ["0", "off", "false", "no"].iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+        return Ok(ClampIndirectMode::Off);
+    }
+    Err(raw)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLAMP_INDIRECT_TEST: std::cell::Cell<Option<ClampIndirectMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Effective `VICTORYX_CLAMP_INDIRECT` mode for this run.
+pub(crate) fn clamp_indirect_mode() -> ClampIndirectMode {
+    #[cfg(test)]
+    if let Some(v) = CLAMP_INDIRECT_TEST.with(std::cell::Cell::get) {
+        return v;
+    }
+    static MODE: std::sync::OnceLock<ClampIndirectMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let is_nvidia = host().is_some_and(|h| h.is_nvidia());
+        let fallback = if is_nvidia {
+            ClampIndirectMode::Auto
+        } else {
+            ClampIndirectMode::Off
+        };
+        let value = std::env::var("VICTORYX_CLAMP_INDIRECT").ok();
+        let mode = match parse_clamp_indirect(value.as_deref(), is_nvidia) {
+            Ok(v) => v,
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    ?fallback,
+                    "VICTORYX_CLAMP_INDIRECT: unknown value; using default"
+                );
+                fallback
+            }
+        };
+        tracing::info!(
+            on = mode != ClampIndirectMode::Off,
+            ?mode,
+            nvidia = is_nvidia,
+            asked = value.is_some(),
+            "indirect execution: GPU argument and count sanitizer (VICTORYX_CLAMP_INDIRECT)"
+        );
+        mode
+    })
+}
+
+/// Whether GPU `ExecuteIndirect` sanitization (`VICTORYX_CLAMP_INDIRECT`) is active.
+pub(crate) fn clamp_indirect_enabled() -> bool {
+    clamp_indirect_mode() != ClampIndirectMode::Off
+}
+
+/// Whether an unsplit `ExecuteIndirect` of `(kind, max, has_count)` should be
+/// copied and sanitized into scratch memory before execution.
+pub(crate) fn should_clamp_unsplit(kind: u32, max: u32, has_count: bool) -> bool {
+    match clamp_indirect_mode() {
+        ClampIndirectMode::Off => false,
+        ClampIndirectMode::All => true,
+        ClampIndirectMode::Auto => kind != 2 || max != 1 || has_count,
+    }
 }
 
 /// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
@@ -480,24 +626,195 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
-/// Records, in `list`, the non-destructive expansion of `records` indirect
-/// draw (`kind == 0`) records (`stride` bytes apart) at `src` into a
-/// device-local scratch buffer (`HostList::indirect_slot`), scaling
-/// `VertexCountPerInstance` and `StartVertexLocation` from 3 vertices per
-/// console rectangle to 6 vertices (2 triangles) for Zero-GS
-/// `RectMode::ExpandTriangles` pipelines while leaving `src` untouched.
-pub(crate) fn bound_expand_rects(
+pub(crate) type BoundedSlot = (ID3D12Resource, u64, Option<(ID3D12Resource, u64)>);
+
+/// Input specification for one item in a batched render-pass pre-clamp
+/// ([`bound_batch`]).
+pub(crate) struct BatchItem<'a> {
+    pub(crate) src: (&'a ID3D12Resource, u64),
+    pub(crate) count: Option<(&'a ID3D12Resource, u64)>,
+    pub(crate) spec: (u32, u32, u32),
+    pub(crate) expand_rects: bool,
+}
+
+/// Records, in `list`, the non-destructive GPU sanitization (and optional
+/// Zero-GS `3 -> 6` rectangle vertex expansion when `expand_rects` is true)
+/// of `records` indirect argument records (`kind`, `stride` bytes apart) at
+/// `src` into a device-local scratch buffer (`HostList::indirect_slot`),
+/// leaving `src` and `count` untouched. When `count` is `Some`, thread 0 also
+/// writes `min(records, raw_count)` into a trailing 4-byte scratch slot
+/// ordered by `Wait::ClampAfter`, returned as the third tuple element.
+pub(crate) fn bound_records(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-    stride: u32,
-    records: u32,
-) -> Option<(ID3D12Resource, u64)> {
-    let spec = (0, stride, records);
+    spec: (u32, u32, u32),
+    expand_rects: bool,
+    in_list_write: bool,
+) -> Option<BoundedSlot> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, EXPAND_RECTS).then_some((dst, at))
+    let extra = if count.is_some() { 4u64 } else { 0u64 };
+    let alloc_bytes = bytes.checked_add(extra)?;
+    let c = clamp()?;
+    let (dst, at) = list.indirect_slot(alloc_bytes)?;
+    // SAFETY: live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() + at };
+    let how = NO_BUDGET
+        | (if expand_rects { EXPAND_RECTS } else { 0 })
+        | (if count.is_some() { WRITE_COUNT } else { 0 });
+    if in_list_write && clamp_indirect_enabled() && list.take_shader_since_indirect_wait() {
+        list.flush_pending_barriers();
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
+    list.flush_pending_barriers();
+    let max_1d = host()
+        .map_or(PART, |h| crate::byteviews::max_1d_dispatch(&h.device))
+        .clamp(PART, 1 << 20);
+    let pass = build_clamp_pass(dst_gpu, dst_gpu, src, count, spec, bytes, how, max_1d)?;
+    record_passes(c, &list.list, dst_gpu, &[pass]);
+    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    let count_slot = count.map(|_| (dst.clone(), at + bytes));
+    Some((dst, at, count_slot))
+}
+
+/// Reserves scratch space for an indirect execution and appends its
+/// `NO_BUDGET` clamp pass to `list`'s hoisted pre-list (`Host::clamp_list`),
+/// recording zero pipeline switches or barriers inside `list.list` itself.
+pub(crate) fn hoist_record(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    expand_rects: bool,
+) -> Option<BoundedSlot> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let extra = if count.is_some() { 4u64 } else { 0u64 };
+    let alloc_bytes = bytes.checked_add(extra)?;
+    let _ = clamp()?;
+    let (dst, at) = list.indirect_slot(alloc_bytes)?;
+    // SAFETY: live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() + at };
+    let how = NO_BUDGET
+        | (if expand_rects { EXPAND_RECTS } else { 0 })
+        | (if count.is_some() { WRITE_COUNT } else { 0 });
+    let max_1d = host()
+        .map_or(PART, |h| crate::byteviews::max_1d_dispatch(&h.device))
+        .clamp(PART, 1 << 20);
+    let pass = build_clamp_pass(dst_gpu, dst_gpu, src, count, spec, bytes, how, max_1d)?;
+    list.keep(src.0);
+    if let Some((cbuf, _)) = count {
+        list.keep(cbuf);
+    }
+    list.keep(&dst);
+    list.push_hoisted_clamp(pass);
+    let count_slot = count.map(|_| (dst.clone(), at + bytes));
+    Some((dst, at, count_slot))
+}
+
+/// Records all hoisted `NO_BUDGET` clamp passes for a `HostList` onto a
+/// pooled pre-list executed immediately ahead of `HostList::list`.
+pub(crate) fn record_hoisted_on(
+    l: &ID3D12GraphicsCommandList,
+    compute: bool,
+    passes: &[Pass],
+) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    let Some(&(_, _, first_dst_gpu, _, _)) = passes.first() else {
+        return false;
+    };
+    if crate::barriers::clamp_before_on(l, compute).is_err() {
+        return false;
+    }
+    record_passes(c, l, first_dst_gpu, passes);
+    crate::barriers::clamp_after_on(l).is_ok()
+}
+
+/// Pre-clamps a contiguous barrier-free batch of indirect executions into one
+/// shared device-local scratch reservation with a single compute pipeline bind
+/// and a single trailing `Wait::ClampAfter` barrier, avoiding per-draw
+/// front-end pipeline drains and graphics PSO thrashing across multi-draw
+/// render passes.
+pub(crate) fn bound_batch(
+    list: &HostList,
+    items: &[BatchItem<'_>],
+    any_in_list_write: bool,
+    out: &mut Vec<Option<BoundedSlot>>,
+) -> bool {
+    out.clear();
+    if items.is_empty() {
+        return false;
+    }
+    let Some(c) = clamp() else {
+        out.resize(items.len(), None);
+        return false;
+    };
+    let max_1d = host()
+        .map_or(PART, |h| crate::byteviews::max_1d_dispatch(&h.device))
+        .clamp(PART, 1 << 20);
+    let mut sizes: Vec<Option<(u64, u64)>> = Vec::with_capacity(items.len());
+    let mut total_bytes = 0u64;
+    for item in items {
+        let slot = validate_layout(item.spec, item.src.1, item.count.map(|(_, off)| off)).and_then(|bytes| {
+            let extra = if item.count.is_some() { 4u64 } else { 0u64 };
+            let alloc = bytes.checked_add(extra)?;
+            total_bytes = total_bytes.checked_add(alloc)?;
+            Some((bytes, alloc))
+        });
+        sizes.push(slot);
+    }
+    if total_bytes == 0 {
+        out.resize(items.len(), None);
+        return false;
+    }
+    let Some((dst, base_at)) = list.indirect_slot(total_bytes) else {
+        out.resize(items.len(), None);
+        return false;
+    };
+    // SAFETY: live D3D12 buffer resource.
+    let dst_base_va = unsafe { dst.GetGPUVirtualAddress() };
+    let mut passes: Vec<Pass> = Vec::with_capacity(items.len());
+    out.reserve(items.len());
+    let mut cursor = 0u64;
+    for (item, slot_size) in items.iter().zip(sizes) {
+        let Some((bytes, alloc)) = slot_size else {
+            out.push(None);
+            continue;
+        };
+        let at = base_at + cursor;
+        cursor += alloc;
+        let dst_gpu = dst_base_va + at;
+        let how = NO_BUDGET
+            | (if item.expand_rects { EXPAND_RECTS } else { 0 })
+            | (if item.count.is_some() { WRITE_COUNT } else { 0 });
+        if let Some(pass) = build_clamp_pass(
+            dst_gpu,
+            dst_base_va,
+            item.src,
+            item.count,
+            item.spec,
+            bytes,
+            how,
+            max_1d,
+        ) {
+            passes.push(pass);
+            let count_slot = item.count.map(|_| (dst.clone(), at + bytes));
+            out.push(Some((dst.clone(), at, count_slot)));
+        } else {
+            out.push(None);
+        }
+    }
+    if passes.is_empty() {
+        return false;
+    }
+    list.flush_pending_barriers();
+    if any_in_list_write && clamp_indirect_enabled() && list.take_shader_since_indirect_wait() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
+    record_passes(c, &list.list, dst_base_va, &passes);
+    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    true
 }
 
 /// Bits of the clamp's `has_count`.
@@ -506,6 +823,10 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Write clamped `eff_count` at `dst_args[records * stride_words]`.
+const WRITE_COUNT: u32 = 16;
+/// Sanitize records without touching `budget[]` or group-shared barriers.
+const NO_BUDGET: u32 = 32;
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -833,7 +1154,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     }
     list.note_op(|| format!("check (ours, the group counts of a record executed in {parts} part(s) against its bound)"));
     // In the check, `records` carries the parts the record is executed in.
-    let constants = [2u32, 12, parts.clamp(1, SPLIT), args_offset, CHECK, tag];
+    let constants = [2u32, 12, parts.clamp(1, SPLIT), args_offset, CHECK, tag, PART];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -842,7 +1163,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
@@ -907,6 +1228,83 @@ fn record_clamp_at(
     (kind, stride, records): (u32, u32, u32),
     how: u32,
 ) -> bool {
+    let max_1d = host()
+        .map_or(PART, |h| crate::byteviews::max_1d_dispatch(&h.device))
+        .clamp(PART, 1 << 20);
+    record_clamp_at_max1d(
+        c,
+        l,
+        (dst, dst_at),
+        budget,
+        (src, src_offset),
+        count,
+        (kind, stride, records),
+        how,
+        max_1d,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clamp_pass(
+    dst_gpu: u64,
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    bytes: u64,
+    how: u32,
+    max_1d: u32,
+) -> Option<Pass> {
+    // SAFETY: live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => (src_base.checked_add(src_offset)?, 0),
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => (base.checked_add(off)?, 1u32, 0u32),
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | how,
+        count_offset,
+        max_1d.clamp(PART, 1 << 20),
+    ];
+    Some((src_gpu, count_gpu, dst_gpu, constants, records))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_at_max1d(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, dst_at): (&ID3D12Resource, u64),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    how: u32,
+    max_1d: u32,
+) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -914,50 +1312,27 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // SAFETY: live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() + dst_at };
+    let Some(pass) = build_clamp_pass(
+        dst_gpu,
+        budget,
+        (src, src_offset),
+        count,
+        (kind, stride, records),
+        bytes,
+        how,
+        max_1d,
+    ) else {
         return false;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
     };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    record_passes(c, l, budget, &[pass]);
     true
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
 /// GPU addresses, its constants, and its records.
-type Pass = (u64, u64, u64, [u32; 6], u32);
+pub(crate) type Pass = (u64, u64, u64, [u32; 7], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
@@ -981,7 +1356,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -1418,7 +1793,7 @@ mod clamp_shader_tests {
             for (i, ((_, _, _, parts), _)) in cases.iter().enumerate() {
                 let budget = budgets[i].0.GetGPUVirtualAddress();
                 // The check's constants as `record_check` sets them (bit 3 is 8).
-                let constants = [2u32, 12, *parts, (i * 12) as u32, 8, 0xabc0 + i as u32];
+                let constants = [2u32, 12, *parts, (i * 12) as u32, 8, 0xabc0 + i as u32, super::PART];
                 record_passes(&clamp, &list, budget, &[(src_gpu, src_gpu, budget, constants, 1)]);
             }
             list.Close().expect("Close");
@@ -1554,5 +1929,411 @@ mod clamp_shader_tests {
         SMART_SPLIT_TEST.with(|c| c.set(None));
         assert_eq!(off_val, Some(SPLIT));
         assert_eq!(split_parts("0000000000000000"), Some(SPLIT));
+    }
+
+    #[test]
+    fn clamp_indirect_policy_defaults_to_nvidia_only() {
+        use super::{
+            CLAMP_INDIRECT_TEST, ClampIndirectMode, PART, clamp_indirect_enabled,
+            parse_clamp_indirect, should_clamp_unsplit, validate_layout,
+        };
+        for auto in [None, Some(""), Some("  "), Some("auto"), Some("AUTO"), Some(" Auto ")] {
+            assert_eq!(
+                parse_clamp_indirect(auto, true),
+                Ok(ClampIndirectMode::Auto),
+                "{auto:?} nvidia"
+            );
+            assert_eq!(
+                parse_clamp_indirect(auto, false),
+                Ok(ClampIndirectMode::Off),
+                "{auto:?} non-nvidia"
+            );
+        }
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", " Yes "] {
+            assert_eq!(parse_clamp_indirect(Some(on), true), Ok(ClampIndirectMode::Auto), "{on:?}");
+            assert_eq!(
+                parse_clamp_indirect(Some(on), false),
+                Ok(ClampIndirectMode::Auto),
+                "{on:?}"
+            );
+        }
+        for all in ["all", "ALL", "2", "full", " Full "] {
+            assert_eq!(parse_clamp_indirect(Some(all), true), Ok(ClampIndirectMode::All), "{all:?}");
+            assert_eq!(
+                parse_clamp_indirect(Some(all), false),
+                Ok(ClampIndirectMode::All),
+                "{all:?}"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", " No "] {
+            assert_eq!(parse_clamp_indirect(Some(off), true), Ok(ClampIndirectMode::Off), "{off:?}");
+            assert_eq!(
+                parse_clamp_indirect(Some(off), false),
+                Ok(ClampIndirectMode::Off),
+                "{off:?}"
+            );
+        }
+        assert_eq!(parse_clamp_indirect(Some("bogus"), true), Err("bogus"));
+
+        CLAMP_INDIRECT_TEST.with(|c| c.set(Some(ClampIndirectMode::Auto)));
+        assert!(clamp_indirect_enabled());
+        // `DRAW` (0), `INDEXED` (1), and `MESH` (10) always clamp in `Auto`.
+        assert!(should_clamp_unsplit(0, 1, false));
+        assert!(should_clamp_unsplit(1, 1, false));
+        assert!(should_clamp_unsplit(10, 1, false));
+        assert!(should_clamp_unsplit(10, 64, true));
+        // Single-record uncounted compute dispatches (`kind == 2, max == 1, !has_count`)
+        // skip redundant clamping in `Auto` (`OVER` dispatches still go through `bound_split`),
+        // whereas multi-record or counted compute dispatches clamp.
+        assert!(!should_clamp_unsplit(2, 1, false));
+        assert!(should_clamp_unsplit(2, 2, false));
+        assert!(should_clamp_unsplit(2, 1, true));
+
+        CLAMP_INDIRECT_TEST.with(|c| c.set(Some(ClampIndirectMode::All)));
+        assert!(clamp_indirect_enabled());
+        assert!(should_clamp_unsplit(2, 1, false));
+
+        CLAMP_INDIRECT_TEST.with(|c| c.set(Some(ClampIndirectMode::Off)));
+        assert!(!clamp_indirect_enabled());
+        assert!(!should_clamp_unsplit(10, 64, true));
+        CLAMP_INDIRECT_TEST.with(|c| c.set(None));
+
+        // Guard `Dispatch(records.div_ceil(64), 1, 1)` against > 65,535 groups.
+        assert!(validate_layout((10, 12, PART * 64), 0, None).is_some());
+        assert!(validate_layout((10, 12, PART * 64 + 1), 0, None).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn clamp_shader_sanitizes_nvidia_sentinels_tail_slots_and_execute_indirect() {
+        use super::{NO_BUDGET, PART, WRITE_COUNT, record_clamp_at_max1d};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let clamp = make_for(&device).expect("compile clamp pipeline");
+
+        let make_shared = |bytes: u64, fill: u8| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("CreateCommittedResource failed");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
+                std::ptr::write_bytes(ptr.cast::<u8>(), fill, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+
+        // Case A: DrawIndexed (kind 1, stride 20 = 5 words), 6 max records, count = 3.
+        // Pre-fill dst with 0xAB to simulate stale scratch memory from prior recordings.
+        let (idx_src, idx_src_p) = make_shared(256, 0xFF);
+        let (idx_dst, idx_dst_p) = make_shared(256, 0xAB);
+        let (idx_cnt, idx_cnt_p) = make_shared(64, 0);
+        let (idx_budget, idx_budget_p) = make_shared(256, 0);
+        let neg_base = (-42i32) as u32;
+        // SAFETY: writing 6 * 5 = 30 dwords into 256-byte mapped buffer.
+        unsafe {
+            *idx_cnt_p = 3;
+            *idx_cnt_p.add(1) = u32::MAX;
+            let r0 = [360u32, 2, 1200, neg_base, 5];
+            let r1 = [u32::MAX; 5];
+            let r2 = [0u32, u32::MAX, u32::MAX, 0, u32::MAX];
+            for (i, rec) in [r0, r1, r2].into_iter().enumerate() {
+                for (w, val) in rec.into_iter().enumerate() {
+                    *idx_src_p.add(i * 5 + w) = val;
+                }
+            }
+        }
+
+        // Case B: DispatchMesh (kind 10, stride 12 = 3 words), 6 max records, count = 4.
+        let (m_src, m_src_p) = make_shared(256, 0xFF);
+        let (m_dst, m_dst_p) = make_shared(256, 0xAB);
+        let (m_cnt, m_cnt_p) = make_shared(64, 0);
+        let (m_budget, m_budget_p) = make_shared(256, 0);
+        // SAFETY: writing 4 * 3 = 12 dwords into 256-byte mapped buffer.
+        unsafe {
+            *m_cnt_p = 4;
+            let recs = [
+                [24u32, 1, 1],
+                [0, 1, 1],
+                [12, u32::MAX, 1],
+                [u32::MAX, u32::MAX, u32::MAX],
+            ];
+            for (i, rec) in recs.into_iter().enumerate() {
+                for (w, val) in rec.into_iter().enumerate() {
+                    *m_src_p.add(i * 3 + w) = val;
+                }
+            }
+        }
+
+        // Case C: Compute Dispatch (kind 2, stride 12 = 3 words) under legacy 65,535
+        // and D3D12_OPTIONS22 262,144 Max1DDispatchSize.
+        let (cs_src, cs_src_p) = make_shared(256, 0);
+        let (cs_dst_legacy, cs_dst_legacy_p) = make_shared(256, 0xAB);
+        let (cs_dst_wide, cs_dst_wide_p) = make_shared(256, 0xAB);
+        let (cs_budget, _) = make_shared(256, 0);
+        // SAFETY: writing 3 * 3 = 9 dwords into 256-byte mapped buffer.
+        unsafe {
+            let recs = [
+                [u32::MAX, 1u32, 1],
+                [115_200, 1, 1],
+                [32, 16, 1],
+            ];
+            for (i, rec) in recs.into_iter().enumerate() {
+                for (w, val) in rec.into_iter().enumerate() {
+                    *cs_src_p.add(i * 3 + w) = val;
+                }
+            }
+        }
+
+        let noop_cs = b"[numthreads(1, 1, 1)] void main() {}\0";
+        let mut noop_blob: Option<ID3DBlob> = None;
+        // SAFETY: static source bytes and null-terminated entry/profile literals.
+        unsafe {
+            D3DCompile(
+                noop_cs.as_ptr().cast(),
+                noop_cs.len() - 1,
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut noop_blob,
+                None,
+            )
+            .expect("compile noop cs");
+        }
+        let noop_blob = noop_blob.unwrap();
+
+        // SAFETY: D3D12 queue/list execution, barriers, ExecuteIndirect, and fence wait.
+        unsafe {
+            let empty_root = crate::host::root_signature_from_params(&device, &[])
+                .expect("empty root sig");
+            let noop_pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&empty_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: noop_blob.GetBufferPointer(),
+                        BytecodeLength: noop_blob.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .expect("CreateComputePipelineState");
+            let arg_desc = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                ..Default::default()
+            };
+            let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 12,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg_desc,
+                NodeMask: 0,
+            };
+            let mut dispatch_sig: Option<ID3D12CommandSignature> = None;
+            device
+                .CreateCommandSignature(&sig_desc, None, &mut dispatch_sig)
+                .expect("CreateCommandSignature");
+            let dispatch_sig = dispatch_sig.unwrap();
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&idx_dst, 0),
+                idx_budget.GetGPUVirtualAddress(),
+                (&idx_src, 0),
+                Some((&idx_cnt, 0)),
+                (1, 20, 6),
+                WRITE_COUNT,
+                PART,
+            ));
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&idx_dst, 128),
+                idx_budget.GetGPUVirtualAddress(),
+                (&idx_src, 0),
+                Some((&idx_cnt, 4)),
+                (1, 20, 4),
+                WRITE_COUNT,
+                PART,
+            ));
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&m_dst, 0),
+                m_budget.GetGPUVirtualAddress(),
+                (&m_src, 0),
+                Some((&m_cnt, 0)),
+                (10, 12, 6),
+                WRITE_COUNT,
+                PART,
+            ));
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&cs_dst_legacy, 0),
+                cs_budget.GetGPUVirtualAddress(),
+                (&cs_src, 0),
+                Some((&idx_cnt, 4)),
+                (2, 12, 3),
+                WRITE_COUNT,
+                PART,
+            ));
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&cs_dst_wide, 0),
+                cs_budget.GetGPUVirtualAddress(),
+                (&cs_src, 0),
+                None,
+                (2, 12, 3),
+                0,
+                262_144,
+            ));
+
+            let default_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let scratch_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut exec_scratch: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &default_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &scratch_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut exec_scratch,
+                )
+                .expect("CreateCommittedResource DEFAULT scratch");
+            let exec_scratch = exec_scratch.unwrap();
+            assert!(record_clamp_at_max1d(
+                &clamp,
+                &list,
+                (&exec_scratch, 0),
+                exec_scratch.GetGPUVirtualAddress(),
+                (&cs_src, 0),
+                Some((&idx_cnt, 4)),
+                (2, 12, 3),
+                WRITE_COUNT | NO_BUDGET,
+                PART,
+            ));
+            let list7: ID3D12GraphicsCommandList7 = list.cast().expect("ID3D12GraphicsCommandList7");
+            let global_barrier = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global_barrier },
+            };
+            list7.Barrier(&[group]);
+            list.SetComputeRootSignature(&empty_root);
+            list.SetPipelineState(&noop_pso);
+            list.ExecuteIndirect(&dispatch_sig, 3, &exec_scratch, 0, Some(&exec_scratch), 36);
+
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            device.GetDeviceRemovedReason().expect("device must stay healthy");
+
+            let read5 = |p: *const u32, idx: usize| -> [u32; 5] {
+                std::array::from_fn(|w| *p.add(idx * 5 + w))
+            };
+            assert_eq!(read5(idx_dst_p, 0), [360, 2, 1200, neg_base, 5]);
+            assert_eq!(read5(idx_dst_p, 1), [0; 5]);
+            assert_eq!(read5(idx_dst_p, 2), [0; 5]);
+            for tail in 3..6 {
+                assert_eq!(read5(idx_dst_p, tail), [0; 5], "inactive tail record {tail} zeroed");
+            }
+            assert_eq!(*idx_dst_p.add(6 * 5), 3);
+            assert_eq!(*idx_dst_p.add(128 / 4 + 4 * 5), 4);
+            assert_eq!(*idx_budget_p.add(5), 2 + 3);
+
+            let read3 = |p: *const u32, idx: usize| -> [u32; 3] {
+                std::array::from_fn(|w| *p.add(idx * 3 + w))
+            };
+            assert_eq!(read3(m_dst_p, 0), [24, 1, 1]);
+            assert_eq!(read3(m_dst_p, 1), [0, 1, 1]);
+            assert_eq!(read3(m_dst_p, 2), [0, 0, 0]);
+            assert_eq!(read3(m_dst_p, 3), [0, 0, 0]);
+            for tail in 4..6 {
+                assert_eq!(read3(m_dst_p, tail), [0, 0, 0], "inactive mesh tail {tail} zeroed");
+            }
+            assert_eq!(*m_dst_p.add(6 * 3), 4);
+            assert_eq!(*m_budget_p.add(5), 2);
+
+            assert_eq!(read3(cs_dst_legacy_p, 0), [0, 0, 0]);
+            assert_eq!(read3(cs_dst_legacy_p, 1), [0, 0, 0]);
+            assert_eq!(read3(cs_dst_legacy_p, 2), [32, 16, 1]);
+            assert_eq!(*cs_dst_legacy_p.add(3 * 3), 3);
+
+            assert_eq!(read3(cs_dst_wide_p, 0), [0, 0, 0]);
+            assert_eq!(read3(cs_dst_wide_p, 1), [115_200, 1, 1]);
+            assert_eq!(read3(cs_dst_wide_p, 2), [32, 16, 1]);
+        }
     }
 }

@@ -1548,6 +1548,9 @@ pub(crate) enum Wait {
     /// against both the argument fetch and the shader reads. Adapted from
     /// skuza-oss/vodka ae22008 (#4360, BUZZARDGTA and Obuk0, GPL-3.0-or-later).
     WindowMask,
+    /// Before the clamp's dispatch when an earlier shader in the same list
+    /// ran with no intervening indirect-ordering barrier (`crate::indirect`).
+    ClampBefore,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1604,6 +1607,10 @@ impl Wait {
                     ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE,
                 ],
             },
+            Wait::ClampBefore => Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1621,6 +1628,7 @@ impl Wait {
         match self {
             Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::WindowMask => "before a distant window draw",
+            Wait::ClampBefore => "before a clamp",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1634,6 +1642,7 @@ impl Wait {
         match self {
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::WindowMask => stats::SITE_WINDOW_MASK,
+            Wait::ClampBefore => stats::SITE_CLAMP_BEFORE,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1718,6 +1727,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.mark_work();
+    if wait == Wait::ClampBefore {
+        list.clear_shader_since_indirect_wait();
+    }
     let g = if list.is_compute() { sanitize_compute_global(wait.global()) } else { wait.global() };
     record(&list.list7, &[g], &[]);
 }
@@ -2525,6 +2537,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        if !read.kept.is_empty() {
+            list.note_list_barrier(read.orders_indirect);
+        }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
@@ -2564,6 +2579,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.note_list_barrier(true);
     if coalesce_list_barriers() {
         list.note_barriers(&[FULL], &[]);
         list.queue_barriers(&[FULL], &[]);
@@ -2581,6 +2597,29 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
     record(&list.cast()?, &[FULL], &[]);
+    Ok(())
+}
+
+/// Global barrier recorded at the start of a hoisted indirect-clamp pre-list,
+/// ordering earlier shader UAV writes and prelude buffer copies before the
+/// clamp compute shader's SRV reads.
+pub(crate) fn clamp_before_on(
+    list: &ID3D12GraphicsCommandList,
+    compute: bool,
+) -> windows::core::Result<()> {
+    let g = Global {
+        sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+    };
+    let g = if compute { sanitize_compute_global(g) } else { g };
+    record(&list.cast()?, &[g], &[]);
+    Ok(())
+}
+
+/// Global barrier recorded at the end of a hoisted indirect-clamp pre-list,
+/// ordering the clamp compute shader's scratch writes before `ExecuteIndirect`.
+pub(crate) fn clamp_after_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    record(&list.cast()?, &[Wait::ClampAfter.global()], &[]);
     Ok(())
 }
 
@@ -2905,7 +2944,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
     pub(crate) const SITE_WINDOW_MASK: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const SITE_CLAMP_BEFORE: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -3072,8 +3112,8 @@ pub(crate) mod stats {
         );
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
-             {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp, {:.1} after the window visibility dispatch, {:.1} before distant window draws; {:.1} of these between \
+             {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} before and \
+             {:.1} after a clamp, {:.1} after the window visibility dispatch, {:.1} before distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -3082,6 +3122,7 @@ pub(crate) mod stats {
             c[SITE_COPY_AFTER],
             c[SITE_DUMP],
             c[SITE_SYNC],
+            c[SITE_CLAMP_BEFORE],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_VISIBILITY],
             c[SITE_WINDOW_MASK],
@@ -3095,6 +3136,18 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_before_and_after_waits_are_legal_on_direct_and_compute_lists() {
+        for w in [Wait::ClampBefore, Wait::ClampAfter] {
+            let direct = w.global();
+            assert!(direct.global_takes(), "direct global_takes failed for {direct:?}");
+            let compute = sanitize_compute_global(direct);
+            assert!(compute.global_takes(), "compute global_takes failed for {compute:?}");
+            assert_eq!(compute.sync[0] & !SYNC_COMPUTE_LEGAL, 0);
+            assert_eq!(compute.sync[1] & !SYNC_COMPUTE_LEGAL, 0);
+        }
+    }
 
     #[test]
     fn only_read_layouts_keep_a_twin_in_step() {

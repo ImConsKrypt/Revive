@@ -1321,6 +1321,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            list.note_list_barrier(false);
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2419,11 +2420,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    #[cfg(feature = "diagnostics")]
     if let Some(list) = recording_host(this) {
+        list.note_list_barrier(false);
+        #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
     }
-    let _ = (this, flags, control);
+    let _ = (flags, control);
 }
 
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
@@ -2876,6 +2878,35 @@ fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Op
     let address = base.checked_add(offset)?;
     address.checked_add(bytes)?;
     Some(address)
+}
+
+/// Resolves a single-argument `ExecuteIndirect` signature and buffer extents
+/// without side effects or drop counters, for `thin` render-pass lookahead.
+pub(super) fn resolve_indirect_call(
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) -> Option<((u32, u32, u32), u64, Option<u64>)> {
+    let (stride, args) = crate::signature::layout(signature)?;
+    let bytes = indirect_record_bytes(args, stride, max)?;
+    let (p, width) = crate::resource::buffer_bytes(arguments)?;
+    let address = indirect_buffer_address(p as u64, width, offset, bytes)?;
+    let counter = if count.is_null() {
+        None
+    } else {
+        let (cp, cwidth) = crate::resource::buffer_bytes(count)?;
+        Some(indirect_buffer_address(cp as u64, cwidth, count_offset, 4)?)
+    };
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    const DISPATCH: u32 = 2;
+    const DISPATCH_SINGLE: u32 = 105;
+    let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+    Some(((kind, stride, max), address, counter))
 }
 
 /// Shared body of [`execute_indirect`] and the hoisted translator path in

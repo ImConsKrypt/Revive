@@ -247,6 +247,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORYX_COPY_MEMO",
     "VICTORYX_REBAR_OBJECTS",
     "VICTORYX_ELIDE_REDUNDANT_QUEUE_WAITS",
+    "VICTORYX_CLAMP_INDIRECT",
     "VICTORYX_D3D12_DRED",
     "VICTORYX_NAME_OBJECTS",
     "VICTORYX_GUARD_HOT",
@@ -1545,6 +1546,7 @@ mod tests {
             "VICTORYX_PIPELINE_ASK_AHEAD",
             "VICTORYX_TRAINER",
             "VICTORYX_TWIN_PREDICATE",
+            "VICTORYX_CLAMP_INDIRECT",
         ] {
             assert!(!affects_blobs(OsStr::new(key)), "{key} should not invalidate warm-manifest-v1.bin");
         }
