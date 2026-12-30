@@ -1,6 +1,6 @@
 //! Child processes: started with the plan's environment (every inherited
-//! `VICTORYX_*` cleared, as the reference launch.ps1 does), output streamed line by line,
-//! put in a job object so that a cancel ends the whole tree.
+//! `REVIVE_*` and legacy `VICTORYX_*` cleared, as the reference launch.ps1 does),
+//! output streamed line by line, put in a job object so that a cancel ends the whole tree.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -114,12 +114,21 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Inherited `VICTORYX_*` names: a child gets none of them, only the plan's (which
-/// set the paths again), as the reference launch.ps1 clears them all.
+/// Legacy runtime variable prefix before the Project ReVIve rename: always cleared from
+/// child processes so stale shell variables can never leak into `revive-runtime.exe`.
+pub const LEGACY_PREFIX: &str = "VICTORYX_";
+
+fn is_runtime_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with(PREFIX) || upper.starts_with(LEGACY_PREFIX)
+}
+
+/// Inherited `REVIVE_*` and `VICTORYX_*` names (case-insensitive): a child gets none of them,
+/// only the plan's (which set the paths again), as the reference launch.ps1 clears them all.
 pub fn inherited_to_clear() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| k.to_ascii_uppercase().starts_with(PREFIX))
+        .filter(|k| is_runtime_env_var(k))
         .collect()
 }
 
@@ -159,11 +168,13 @@ fn build_command(spec: &Spec) -> (Command, Vec<String>) {
     if let Some(w) = spec.workdir {
         cmd.current_dir(w);
     }
-    let discarded: Vec<String> = inherited_to_clear()
-        .into_iter()
-        .filter(|k| !spec.env.contains_key(k))
+    let to_clear = inherited_to_clear();
+    let discarded: Vec<String> = to_clear
+        .iter()
+        .filter(|k| !spec.env.keys().any(|sk| sk.eq_ignore_ascii_case(k)))
+        .cloned()
         .collect();
-    for k in inherited_to_clear() {
+    for k in &to_clear {
         cmd.env_remove(k);
     }
     cmd.envs(spec.env);
@@ -423,14 +434,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn streams_lines_sets_env_clears_inherited_and_reports_exit() {
-        // SAFETY: a name no other test reads or writes.
-        unsafe { std::env::set_var("VICTORYX_ZZ_INHERITED_TEST", "leak") };
+        // SAFETY: names no other test reads or writes.
+        unsafe {
+            std::env::set_var("REVIVE_ZZ_INHERITED_TEST", "leak");
+            std::env::set_var("VICTORYX_ZZ_INHERITED_TEST", "legacy-leak");
+            std::env::set_var("victoryx_zz_lower_test", "legacy-lower");
+        }
         let p = batch(
             "echo.cmd",
-            "@echo off\r\necho hello\r\necho in=[%VICTORYX_ZZ_INHERITED_TEST%]\r\necho set=[%VICTORYX_TRAINER%]\r\nexit /b 3\r\n",
+            "@echo off\r\necho hello\r\necho in=[%REVIVE_ZZ_INHERITED_TEST%]\r\necho vx=[%VICTORYX_ZZ_INHERITED_TEST%]\r\necho vxl=[%victoryx_zz_lower_test%]\r\necho set=[%REVIVE_TRAINER%]\r\nexit /b 3\r\n",
         );
         let mut env = BTreeMap::new();
-        env.insert("VICTORYX_TRAINER".to_owned(), "1".to_owned());
+        env.insert("REVIVE_TRAINER".to_owned(), "1".to_owned());
         let log = p.with_extension("log");
         let r = spawn(
             Spec {
@@ -444,10 +459,12 @@ mod tests {
             no_wake(),
         )
         .unwrap();
-        assert!(r.discarded.contains(&"VICTORYX_ZZ_INHERITED_TEST".to_owned()));
+        assert!(r.discarded.iter().any(|k| k.eq_ignore_ascii_case("REVIVE_ZZ_INHERITED_TEST")));
+        assert!(r.discarded.iter().any(|k| k.eq_ignore_ascii_case("VICTORYX_ZZ_INHERITED_TEST")));
+        assert!(r.discarded.iter().any(|k| k.eq_ignore_ascii_case("victoryx_zz_lower_test")));
         let (lines, code) = collect(&r);
         assert_eq!(code, Some(3));
-        assert_eq!(lines, vec!["hello", "in=[]", "set=[1]"]);
+        assert_eq!(lines, vec!["hello", "in=[]", "vx=[]", "vxl=[]", "set=[1]"]);
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(logged.contains("set=[1]") && logged.contains("exit code: Some(3)"));
     }
@@ -487,18 +504,18 @@ mod tests {
     #[test]
     fn spawn_detached_sets_env_clears_inherited_and_writes_log() {
         // SAFETY: a name no other test reads or writes.
-        unsafe { std::env::set_var("VICTORYX_ZZ_DETACHED_TEST", "leak") };
+        unsafe { std::env::set_var("REVIVE_ZZ_DETACHED_TEST", "leak") };
         let marker = batch("detached.done", "");
         let _ = std::fs::remove_file(&marker);
         let p = batch(
             "detached.cmd",
             &format!(
-                "@echo off\r\necho detached-ok\r\necho in=[%VICTORYX_ZZ_DETACHED_TEST%]\r\necho set=[%VICTORYX_TRAINER%]\r\necho done>\"{}\"\r\n",
+                "@echo off\r\necho detached-ok\r\necho in=[%REVIVE_ZZ_DETACHED_TEST%]\r\necho set=[%REVIVE_TRAINER%]\r\necho done>\"{}\"\r\n",
                 marker.display()
             ),
         );
         let mut env = BTreeMap::new();
-        env.insert("VICTORYX_TRAINER".to_owned(), "1".to_owned());
+        env.insert("REVIVE_TRAINER".to_owned(), "1".to_owned());
         let log = p.with_extension("log");
         let _ = std::fs::remove_file(&log);
         let discarded = spawn_detached(Spec {
@@ -510,7 +527,7 @@ mod tests {
             log_file: Some(log.clone()),
         })
         .unwrap();
-        assert!(discarded.contains(&"VICTORYX_ZZ_DETACHED_TEST".to_owned()));
+        assert!(discarded.contains(&"REVIVE_ZZ_DETACHED_TEST".to_owned()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(50));

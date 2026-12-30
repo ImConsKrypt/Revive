@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const LANGUAGE: &str = "VICTORYX_LANGUAGE";
+pub const LANGUAGE: &str = "REVIVE_LANGUAGE";
 
 struct Catalog {
     tag: &'static str,
@@ -72,7 +72,7 @@ fn select_index<T: AsRef<str>>(
 
 pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
+    let env = specified.is_none().then(|| crate::env::var(LANGUAGE).ok()).flatten();
     let system = std::iter::once_with(system_languages).flatten();
     let idx = select_index(specified, env.as_deref(), system);
     SELECTED.store(idx, Ordering::Release);

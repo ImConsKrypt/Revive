@@ -5,7 +5,7 @@
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
 //! the switch on, with a warning. A word variable ([`word`]) takes one of the
 //! words its reader lists. Both ignore case, and surrounding whitespace,
-//! which cmd keeps: `set VICTORYX_X=0 && ...` stores `"0 "`.
+//! which cmd keeps: `set REVIVE_X=0 && ...` stores `"0 "`.
 
 use std::ffi::OsStr;
 
@@ -14,14 +14,14 @@ use std::ffi::OsStr;
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    value_on(name, crate::env::var_os(name).as_deref())
 }
 
 /// Read the switch `name` from the environment: on when unset or an on
 /// word, off for an off word (an empty value is one), and on with a warning
 /// for any other value. For a switch whose default is on.
 pub fn on_unless_off(name: &str) -> bool {
-    value_on_unless_off(name, std::env::var_os(name).as_deref())
+    value_on_unless_off(name, crate::env::var_os(name).as_deref())
 }
 
 fn value_on_unless_off(name: &str, value: Option<&OsStr>) -> bool {
@@ -46,7 +46,7 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
 /// a caller that needs a fixed answer caches it.
 pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
-    word_in(name, std::env::var_os(name).as_deref(), words)
+    word_in(name, crate::env::var_os(name).as_deref(), words)
 }
 
 /// Read a word variable from a value already read, as [`word`] does; `name`
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn on_reads_unset_and_off_words_as_off_and_anything_else_as_on() {
-        let on = |value: Option<&str>| value_on("VICTORYX_TEST", value.map(OsStr::new));
+        let on = |value: Option<&str>| value_on("REVIVE_TEST", value.map(OsStr::new));
         assert!(!on(None), "unset");
         assert!(!on(Some("0")), "\"0\", the documented off");
         assert!(!on(Some("")), "empty");
@@ -173,12 +173,12 @@ mod tests {
     const WORDS: &[&str] = &["fast", "title", "free"];
 
     fn word_str(value: &str) -> Option<&'static str> {
-        word_in("VICTORYX_TEST", Some(OsStr::new(value)), WORDS)
+        word_in("REVIVE_TEST", Some(OsStr::new(value)), WORDS)
     }
 
     #[test]
     fn word_unset_and_empty_are_none() {
-        assert_eq!(word_in("VICTORYX_TEST", None, WORDS), None, "unset");
+        assert_eq!(word_in("REVIVE_TEST", None, WORDS), None, "unset");
         for value in ["", " ", "\r\n"] {
             assert_eq!(word_str(value), None, "{value:?} reads as unset");
         }
@@ -214,7 +214,7 @@ mod tests {
     fn word_reads_a_value_that_is_not_utf8_as_unset() {
         use std::os::unix::ffi::OsStrExt;
         let value = OsStr::from_bytes(b"fre\xffe");
-        assert_eq!(word_in("VICTORYX_TEST", Some(value), WORDS), None);
+        assert_eq!(word_in("REVIVE_TEST", Some(value), WORDS), None);
     }
 
     #[cfg(windows)]
@@ -223,12 +223,12 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         // `free` with a lone surrogate in it.
         let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
-        assert_eq!(word_in("VICTORYX_TEST", Some(&value), WORDS), None);
+        assert_eq!(word_in("REVIVE_TEST", Some(&value), WORDS), None);
     }
 
     #[test]
     fn word_with_no_words_reads_everything_as_unset() {
-        assert_eq!(word_in("VICTORYX_TEST", Some(OsStr::new("fast")), &[]), None);
+        assert_eq!(word_in("REVIVE_TEST", Some(OsStr::new("fast")), &[]), None);
     }
 
     #[test]
@@ -239,6 +239,38 @@ mod tests {
         }
         for v in ["1", "on", "true", "yes", "2"] {
             assert!(value_on_unless_off("X", Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn switches_and_words_honor_legacy_fallback_and_revive_precedence() {
+        const NEW: &str = "REVIVE_LOG_SWITCH_LEGACY_UNIT";
+        const OLD: &str = "VICTORYX_LOG_SWITCH_LEGACY_UNIT";
+        // SAFETY: isolated variable names read only by this test.
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::set_var(OLD, "1");
+        }
+        assert!(super::on(NEW));
+        assert!(super::on_unless_off(NEW));
+
+        // Explicit REVIVE_*="0" overrides VICTORYX_*="1".
+        unsafe { std::env::set_var(NEW, "0") };
+        assert!(!super::on(NEW));
+        assert!(!super::on_unless_off(NEW));
+
+        // Word fallback and override.
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::set_var(OLD, "fast");
+        }
+        assert_eq!(super::word(NEW, WORDS), Some("fast"));
+        unsafe { std::env::set_var(NEW, "") };
+        assert_eq!(super::word(NEW, WORDS), None);
+
+        unsafe {
+            std::env::remove_var(NEW);
+            std::env::remove_var(OLD);
         }
     }
 }

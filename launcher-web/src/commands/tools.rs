@@ -184,6 +184,10 @@ fn pc_tab(c: &mut Core) -> Value {
 
 /// The path rows, in the egui Paths section's order: (id, label, value, auto, folder, check).
 fn paths(c: &Core) -> Vec<Value> {
+    paths_in(c, &settings::local_appdata())
+}
+
+fn paths_in(c: &Core, local_appdata: &std::path::Path) -> Vec<Value> {
     let p = &c.d.facts.paths;
     let u = &c.user;
     let show = |o: Option<&PathBuf>| o.map(|p| p.display().to_string());
@@ -197,39 +201,46 @@ fn paths(c: &Core) -> Vec<Value> {
             "check": check(&check_runtime_exe(p.runtime_exe.as_deref(), c.d.runtime_version.as_deref())),
             "found": c.runtimes.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
             "hash": c.d.runtime_hash.as_deref().map(|h| format!("blake3 {}", &h[..16.min(h.len())]))}),
-        json!({"id": "fidelityfx_dir", "label": "FidelityFX folder (VICTORYX_FSR_PATH)",
+        json!({"id": "fidelityfx_dir", "label": "FidelityFX folder (REVIVE_FSR_PATH)",
             "value": show(u.fidelityfx_dir.as_ref()),
             "auto": show(settings::discover_fidelityfx(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_fidelityfx(p.fidelityfx_dir.as_deref()).check)}),
     ];
     if c.hw.gpu().is_some_and(|g| g.vendor_id == hw::VENDOR_NVIDIA) {
-        out.push(json!({"id": "dlss_dir", "label": "DLSS folder (VICTORYX_DLSS_PATH)",
+        out.push(json!({"id": "dlss_dir", "label": "DLSS folder (REVIVE_DLSS_PATH)",
             "value": show(u.dlss_dir.as_ref()),
             "auto": show(settings::discover_dlss(beside.as_deref()).as_ref()), "folder": true,
             "check": check(&check_dlss(p.dlss_dir.as_deref()).0),
             "note": "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for \
                      Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's."}));
     }
-    out.push(json!({"id": "xess_dir", "label": "XeSS folder (VICTORYX_XESS_PATH)",
+    out.push(json!({"id": "xess_dir", "label": "XeSS folder (REVIVE_XESS_PATH)",
         "value": show(u.xess_dir.as_ref()),
         "auto": show(settings::discover_xess(beside.as_deref()).as_ref()), "folder": true,
         "check": check(&check_xess(p.xess_dir.as_deref()).check),
         "note": "Intel's libxess.dll (and libxess_fg.dll + libxell.dll for XeFG frame generation) in an xess folder \
                  beside revive-runtime.exe. ReVIve ships nothing of Intel's."}));
-    out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (VICTORYX_DATA_DIR)",
-        "value": show(u.game_data_dir.as_ref()), "auto": show(Some(&settings::default_data_dir())), "folder": true,
-        "check": check(&check_dir(&p.data_dir))}));
-    let legacy_shared_cache = settings::default_cache_dir();
-    let uses_legacy_shared = p.cache_dir == legacy_shared_cache;
-    let cache_check = if uses_legacy_shared {
+    let data_check = if crate::core::is_legacy_shared_victoryx_data_in(&p.data_dir, local_appdata) {
+        Check::Warn(
+            "Shared legacy VictoryX data folder — other forks can overwrite settings.ini here. Clear to use ReVIve's isolated data folder."
+                .into(),
+        )
+    } else {
+        check_dir(&p.data_dir)
+    };
+    out.push(json!({"id": "game_data_dir", "label": "Data folder: saves and settings (REVIVE_DATA_DIR)",
+        "value": show(u.game_data_dir.as_ref()), "auto": show(Some(&crate::core::default_data_dir_in(local_appdata))), "folder": true,
+        "check": check(&data_check),
+        "note": "Isolated to %LOCALAPPDATA%\\ReVIve\\data by default so other forks cannot overwrite settings.ini or saves."}));
+    let cache_check = if crate::core::is_legacy_shared_victoryx_cache_in(&p.cache_dir, local_appdata) {
         Check::Warn("shared with other forks — click auto to isolate ReVIve's cache".into())
     } else {
         check_dir(&p.cache_dir)
     };
-    out.push(json!({"id": "game_cache_dir", "label": "Cache folder (VICTORYX_CACHE_DIR)",
-        "value": show(u.game_cache_dir.as_ref()), "auto": show(Some(&crate::core::default_cache_dir())), "folder": true,
+    out.push(json!({"id": "game_cache_dir", "label": "Cache folder (REVIVE_CACHE_DIR)",
+        "value": show(u.game_cache_dir.as_ref()), "auto": show(Some(&crate::core::default_cache_dir_in(local_appdata))), "folder": true,
         "check": check(&cache_check),
-        "note": "Isolated to %LOCALAPPDATA%\\VictoryX\\game\\revive-cache by default so other forks never contaminate ReVIve's pipeline or shader caches, while saves remain shared in VictoryX\\game\\data."}));
+        "note": "Isolated to %LOCALAPPDATA%\\ReVIve\\cache by default so other forks never contaminate ReVIve's pipeline or shader caches."}));
     out
 }
 
@@ -663,7 +674,7 @@ pub fn tools_pick_path(app: State<App>, h: AppHandle, id: String) -> Result<bool
             "fidelityfx_dir" => settings::discover_fidelityfx(c.d.facts.paths.workdir().as_deref()),
             "dlss_dir" => settings::discover_dlss(c.d.facts.paths.workdir().as_deref()),
             "xess_dir" => settings::discover_xess(c.d.facts.paths.workdir().as_deref()),
-            "game_data_dir" => Some(settings::default_data_dir()),
+            "game_data_dir" => Some(crate::core::default_data_dir()),
             "game_cache_dir" => Some(crate::core::default_cache_dir()),
             _ => return Err(format!("no path {id}")),
         };
@@ -760,7 +771,7 @@ pub fn tools_extra(
     })
 }
 
-/// Diagnostics: VICTORYX_LOG (empty: the runtime's default).
+/// Diagnostics: REVIVE_LOG (empty: the runtime's default).
 #[tauri::command(async)]
 pub fn tools_set_log_level(app: State<App>, h: AppHandle, value: String) {
     with(&app, &h, |c| {
@@ -834,5 +845,56 @@ mod tests {
             format_shader_pack_report_line(&invalid).as_deref(),
             Some("invalid header — shader-pack.bin ignored (dxc.exe available)")
         );
+    }
+
+    #[test]
+    fn advanced_paths_isolate_revive_defaults_and_warn_on_legacy_shared_victoryx_folders() {
+        let root = std::env::temp_dir().join(format!("revive-tools-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&appdata).unwrap();
+
+        let default_core = Core::for_test(crate::hw::tests::owner_pc(), settings::UserSettings::default(), &appdata);
+        let rows = paths_in(&default_core, &appdata);
+        let find = |rows: &[Value], id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        let data_row = find(&rows, "game_data_dir");
+        let cache_row = find(&rows, "game_cache_dir");
+        assert_eq!(
+            data_row["auto"].as_str(),
+            Some(appdata.join("ReVIve").join("data").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cache_row["auto"].as_str(),
+            Some(appdata.join("ReVIve").join("cache").to_string_lossy().as_ref())
+        );
+        assert_eq!(data_row["check"]["kind"], "ok");
+        assert_eq!(cache_row["check"]["kind"], "ok");
+
+        // Manually setting game_data_dir and game_cache_dir to shared legacy VictoryX folders surfaces warnings.
+        let shared_user = settings::UserSettings {
+            game_data_dir: Some(appdata.join("VictoryX").join("game").join("data")),
+            game_cache_dir: Some(appdata.join("VictoryX").join("game").join("cache")),
+            ..Default::default()
+        };
+        let shared_core = Core::for_test(crate::hw::tests::owner_pc(), shared_user, &appdata);
+        let shared_rows = paths_in(&shared_core, &appdata);
+        let shared_data = find(&shared_rows, "game_data_dir");
+        let shared_cache = find(&shared_rows, "game_cache_dir");
+        assert_eq!(shared_data["check"]["kind"], "warn");
+        assert_eq!(
+            shared_data["check"]["text"].as_str(),
+            Some(
+                "Shared legacy VictoryX data folder — other forks can overwrite settings.ini here. Clear to use ReVIve's isolated data folder."
+            )
+        );
+        assert_eq!(shared_cache["check"]["kind"], "warn");
+        assert!(
+            shared_cache["check"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("shared with other forks")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
