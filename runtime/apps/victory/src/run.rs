@@ -179,6 +179,9 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = vx_hle::runtime::Title::from_manifest(&manifest);
+    if execute {
+        crate::virage::prepare_session(&cfg, title.id);
+    }
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let keep = vx_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("REVIVE_KEEP_GRAPHICS_PIPELINES");
@@ -298,6 +301,7 @@ pub fn run(
     // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
     // the launcher's Controls tab and F10), and `auto` asks whether it is on.
     vx_hle::settings::load(vx_hle::runtime::title().settings_file());
+    let stream_budget = crate::virage::configure_run(&cfg, &settings, stream_budget);
     {
         let style = match prompts_asked(std::env::var_os("REVIVE_PROMPTS").as_deref()) {
             PromptsAsked::Auto => auto_prompt_style(),
@@ -418,6 +422,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::heat_mirage(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -515,6 +520,7 @@ pub fn run(
     vx_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    crate::virage::on_title_ready(&image);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, vx_hle::modules::placement::title_thread)? };
     let code = main
