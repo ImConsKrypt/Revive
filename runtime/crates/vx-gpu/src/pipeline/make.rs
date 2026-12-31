@@ -61,6 +61,8 @@ use super::split::{self, Step};
 #[path = "make/prepare.rs"]
 mod prepare;
 pub use prepare::prepare_known;
+#[path = "make/work.rs"]
+mod work;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -102,6 +104,10 @@ pub(crate) struct Pending {
     given_up: AtomicBool,
     /// Whether this pipeline's current queue membership is counted in [`HOLD_WAITING`].
     counts_for_hold: AtomicBool,
+    /// Its share of the work the title is held for ([`work`]), until it is
+    /// made, and whether that was counted: once.
+    work: AtomicU64,
+    planned: AtomicBool,
     /// Handed to the lane made in play ([`defer_to_play`]): once.
     play_listed: AtomicBool,
     /// A worker took it from that lane ([`Queue::pop_play`]) and has not
@@ -166,6 +172,8 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             given_up: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            work: AtomicU64::new(0),
+            planned: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             foreseen: AtomicBool::new(false),
@@ -194,6 +202,8 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             given_up: AtomicBool::new(false),
             counts_for_hold: AtomicBool::new(false),
+            work: AtomicU64::new(0),
+            planned: AtomicBool::new(false),
             play_listed: AtomicBool::new(false),
             play_taken: AtomicBool::new(false),
             foreseen: AtomicBool::new(false),
@@ -2468,10 +2478,13 @@ fn listed() {
         let pretranslate_began = Instant::now();
         let mut seen_shaders: FxHashSet<usize> = FxHashSet::default();
         let mut pretranslated = 0usize;
+        // All of it at once: the time left is not one of the chunks so far.
+        hold_compute.iter().for_each(work::plan);
         for chunk in hold_compute.chunks(PRETRANSLATE_CHUNK) {
             pretranslated += pretranslate_chunk_shaders(chunk, &mut seen_shaders, pretranslate_threads);
             for p in chunk {
                 queue(p);
+                work::unplan(p);
             }
         }
         if pretranslated > 0 {
@@ -2642,6 +2655,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// One left the queue made.
 fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    work::done(p);
     if p.counts_for_hold.swap(false, Ordering::AcqRel) {
         HOLD_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
@@ -2800,10 +2814,11 @@ fn progress() {
                 empty_since = None;
             }
             // The time left is the held build's alone: a batch in play is over before it is known.
-            let left = hold.then(|| time_left.update(Instant::now(), made, waiting));
+            let (work_done, work_left) = work::counts();
+            let left = hold.then(|| time_left.update(Instant::now(), work_done, work_left));
             if let Some(now) = left.filter(|&now| now != said) {
                 said = now;
-                tracing::info!(made, of, time_left = ?now, "pipelines: the time left shown");
+                tracing::info!(made, of, work_done, work_left, time_left = ?now, "pipelines: the time left shown");
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache, left)) {
                 shown = Some((made, of, loading_cache, left));
@@ -3166,6 +3181,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let background = is_background_tier(p, priority);
+    if !background {
+        work::plan(p);
+    }
     let mut queue = QUEUE.lock();
     if let Some(new) = queue.push_in_lane(p, priority, background) {
         if new {

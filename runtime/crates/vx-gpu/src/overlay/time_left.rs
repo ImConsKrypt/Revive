@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 /// The rate is the one of this last stretch: long enough that a few slow pipelines do not move the
 /// answer, short enough to follow when the cached ones end and the compiles begin.
-const WINDOW: Duration = Duration::from_secs(45);
+const WINDOW: Duration = Duration::from_secs(240);
 /// No answer from less than this.
-const LEAST: Duration = Duration::from_secs(8);
+const LEAST: Duration = Duration::from_secs(20);
 /// Samples closer than this are left out.
 const STEP: Duration = Duration::from_millis(900);
 /// From this many minutes on the time is told in steps of [`LONG_STEP`]: no rate is that exact.
@@ -42,7 +42,7 @@ impl Shown {
 
 /// The estimate of one hold.
 pub(crate) struct TimeLeft {
-    /// When, and how many were made by then, oldest first.
+    /// When, and the work done by then, oldest first.
     samples: VecDeque<(Instant, u64)>,
     shown: Shown,
 }
@@ -52,27 +52,27 @@ impl TimeLeft {
         Self { samples: VecDeque::new(), shown: Shown::Estimating }
     }
 
-    /// `made` pipelines are made and `waiting` are not, at `now`.
-    pub(crate) fn update(&mut self, now: Instant, made: u64, waiting: u64) -> Shown {
+    /// `done` of the work is done and `left` is not, at `now` (in any unit: `pipeline::make::work`).
+    pub(crate) fn update(&mut self, now: Instant, done: u64, left: u64) -> Shown {
         if self.samples.back().is_none_or(|&(at, _)| now.duration_since(at) >= STEP) {
-            self.samples.push_back((now, made));
+            self.samples.push_back((now, done));
         }
         // One sample as old as the window, or older, stays: the stretch is never shorter than it.
         while self.samples.get(1).is_some_and(|&(at, _)| now.duration_since(at) >= WINDOW) {
             self.samples.pop_front();
         }
-        if let Some(seconds) = self.seconds(now, made, waiting) {
+        if let Some(seconds) = self.seconds(now, done, left) {
             self.shown = rounded(self.shown, seconds / 60.0);
         }
         self.shown
     }
 
-    /// `None` until enough is known, and while none was made in the window (the answer shown stays).
-    fn seconds(&self, now: Instant, made: u64, waiting: u64) -> Option<f64> {
-        let &(from, made_then) = self.samples.front()?;
+    /// `None` until enough is known, and while none was done in the window (the answer shown stays).
+    fn seconds(&self, now: Instant, done: u64, left: u64) -> Option<f64> {
+        let &(from, done_then) = self.samples.front()?;
         let took = now.duration_since(from);
-        let done = made.saturating_sub(made_then);
-        (took >= LEAST && done > 0).then(|| waiting as f64 * took.as_secs_f64() / done as f64)
+        let done = done.saturating_sub(done_then);
+        (took >= LEAST && done > 0).then(|| left as f64 * took.as_secs_f64() / done as f64)
     }
 }
 
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn a_steady_build_counts_down_a_minute_at_a_time() {
         let seen = run(90_000, |_| 180.0);
-        assert!(seen.iter().take_while(|s| s.0 < 8.0).all(|s| s.2 == Shown::Estimating));
+        assert!(seen.iter().take_while(|s| s.0 < 20.0).all(|s| s.2 == Shown::Estimating));
         let mut said: Vec<Shown> = seen.iter().map(|s| s.2).collect();
         said.dedup();
         let want: Vec<Shown> = std::iter::once(Shown::Estimating)
@@ -140,7 +140,7 @@ mod tests {
         for (rate, minutes) in [(15.0, 100.0), (60.0, 25.0), (180.0, 8.3), (1000.0, 1.5)] {
             let seen = run(90_000, |_| rate);
             let first = seen.iter().find(|s| s.2 != Shown::Estimating).expect("an answer");
-            assert!(first.0 <= 9.0, "{rate} a second: first said after {} s", first.0);
+            assert!(first.0 <= 21.0, "{rate} a second: first said after {} s", first.0);
             for &(at, really, shown) in seen.iter().filter(|s| s.1 > 62.0) {
                 let n = match shown {
                     Shown::Estimating => continue,
@@ -167,10 +167,35 @@ mod tests {
     /// The cached ones first, then the compiles: the answer is right again within the window.
     #[test]
     fn it_follows_a_change_of_pace() {
-        let seen = run(60_000, |t| if t < 20.0 { 1500.0 } else { 100.0 });
-        for (at, really, shown) in seen.into_iter().filter(|s| s.0 > 67.0 && s.1 > 90.0) {
+        let seen = run(90_000, |t| if t < 20.0 { 1500.0 } else { 100.0 });
+        for (at, really, shown) in seen.into_iter().filter(|s| s.0 > 262.0 && s.1 > 90.0) {
             let Shown::Minutes(n) = shown else { panic!("{at} s: {shown:?}, really {really} s") };
             assert!((really / 60.0 - f64::from(n)).abs() < slack(n) + 0.1, "{at} s: {n}, really {really} s");
+        }
+    }
+
+    /// Two whole compiles as they went (second, thousandths of the work done, by the weights of
+    /// `pipeline::make::work`): a first start, and one with the world's materials. By the number of
+    /// pipelines the first was told as up to 655 minutes.
+    #[test]
+    fn real_compiles_are_told_about_right() {
+        const FIRST: &[(u32, u32)] = &[(0, 0), (30, 55), (45, 103), (61, 134), (76, 161), (91, 180), (106, 199), (121, 208), (137, 239), (152, 260), (167, 290), (182, 342), (197, 368), (212, 393), (227, 419), (243, 447), (258, 474), (273, 499), (288, 528), (303, 555), (318, 581), (334, 606), (349, 634), (364, 657), (379, 690), (394, 715), (409, 753), (424, 778), (439, 804), (455, 849), (470, 875), (485, 906), (500, 933), (515, 981), (527, 1000)];
+        const LONG: &[(u32, u32)] = &[(0, 0), (170, 165), (186, 168), (201, 173), (216, 283), (231, 301), (246, 316), (261, 333), (277, 350), (292, 372), (307, 389), (322, 393), (337, 399), (352, 403), (368, 419), (383, 424), (398, 432), (413, 441), (428, 460), (443, 460), (459, 483), (474, 519), (489, 544), (504, 561), (519, 569), (534, 573), (550, 579), (565, 591), (580, 608), (595, 622), (610, 636), (625, 642), (641, 654), (656, 666), (671, 682), (686, 692), (701, 703), (716, 717), (732, 732), (747, 744), (762, 756), (777, 768), (792, 781), (807, 796), (823, 809), (838, 819), (853, 831), (868, 844), (883, 857), (898, 872), (913, 886), (929, 899), (944, 913), (959, 924), (974, 938), (989, 947), (1004, 953), (1020, 961), (1023, 1000)];
+        for (name, curve, most) in [("first", FIRST, 2.0), ("long", LONG, 7.0)] {
+            let (start, end) = (Instant::now(), curve.last().unwrap().0);
+            let (mut left, mut off, mut told, mut last) = (TimeLeft::new(), 0.0, 0.0, Shown::Estimating);
+            for s in 0..end {
+                let i = curve.partition_point(|p| p.0 <= s);
+                let ((t0, w0), (t1, w1)) = (curve[i - 1], curve[i]);
+                let done = u64::from(w0) * 1000 + u64::from((w1 - w0) * 1000 * (s - t0) / (t1 - t0));
+                last = left.update(start + Duration::from_secs(s.into()), done, 1_000_000 - done);
+                let Shown::Minutes(n) = last else { continue };
+                let by = (f64::from(n) - f64::from(end - s) / 60.0).abs();
+                assert!(by <= most, "{name}, {s} s: {n} min, really {} s", end - s);
+                (off, told) = (off + by, told + 1.0);
+            }
+            assert!(off / told < most / 3.0, "{name}: {} min off", off / told);
+            assert_eq!(last, Shown::UnderMinute, "{name}");
         }
     }
 
@@ -187,10 +212,10 @@ mod tests {
         let was = left.update(at(21), 210, 1200);
         assert_eq!(was, Shown::Minutes(2));
         // Stuck: the window runs dry and the last answer stays; no division by nothing.
-        for s in 60..120 {
+        for s in 60..400 {
             left.update(at(s), 210, 1200);
         }
-        assert!(matches!(left.update(at(121), 210, 1200), Shown::Minutes(_)));
+        assert!(matches!(left.update(at(401), 210, 1200), Shown::Minutes(_)));
     }
 
     #[test]
