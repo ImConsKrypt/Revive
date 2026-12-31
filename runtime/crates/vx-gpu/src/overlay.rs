@@ -20,6 +20,7 @@ pub mod hud;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub(crate) mod time_left;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +49,8 @@ pub enum Band {
     Plain,
     /// The panel's title row.
     Title,
+    /// One span in the middle of the row ([`Panel::fit`] gives it its column).
+    Centred,
     /// The row the cursor is on.
     Selected,
     /// A thin row with a line across.
@@ -137,6 +140,11 @@ impl Panel {
                         row.spans[i].column += moved;
                     }
                 }
+            }
+        }
+        for row in self.rows.iter_mut().filter(|row| row.band == Band::Centred) {
+            for span in &mut row.spans {
+                span.column = wanted.saturating_sub(vx_core::i18n::display_width(&span.text) as u16) / 2;
             }
         }
         self.columns = wanted;
@@ -361,7 +369,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Centred => look.row,
     }
 }
 
@@ -474,7 +482,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain | Band::Head | Band::Centred => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -1204,6 +1212,18 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn a_centred_row_is_centred_in_the_widened_panel() {
+        let span = |column: u16, text: &str| Span { column, text: text.into(), tone: Tone::Text };
+        let rows = vec![
+            Row { band: Band::Plain, spans: vec![span(0, "a label far longer"), span(17, "end")] },
+            Row { band: Band::Centred, spans: vec![span(0, "12 min")] },
+        ];
+        let panel = Panel { columns: 20, rows }.fit(20);
+        assert_eq!(panel.columns, 23);
+        assert_eq!(panel.rows[1].spans[0].column, 8);
+    }
 
     #[test]
     fn pause_entry_is_centered_above_the_native_legend() {

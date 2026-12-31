@@ -52,6 +52,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::affinity;
+use crate::overlay::time_left::{Shown, TimeLeft};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -2677,7 +2678,9 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, Option<Shown>)> = None;
+        let mut time_left = TimeLeft::new();
+        let mut said = Shown::Estimating;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
@@ -2796,9 +2799,15 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                let panel = progress_panel(made, of, loading_cache);
+            // The time left is the held build's alone: a batch in play is over before it is known.
+            let left = hold.then(|| time_left.update(Instant::now(), made, waiting));
+            if let Some(now) = left.filter(|&now| now != said) {
+                said = now;
+                tracing::info!(made, of, time_left = ?now, "pipelines: the time left shown");
+            }
+            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache, left)) {
+                shown = Some((made, of, loading_cache, left));
+                let panel = progress_panel(made, of, loading_cache, left);
                 // In ReVIve's look where the skin paints it (this thread is not the present's).
                 match crate::overlay::corner_skin().and_then(|skin| skin(&panel, crate::overlay::corner_scale_now())) {
                     Some(picture) => crate::overlay::show_picture_at_top(std::sync::Arc::new(picture)),
@@ -2814,9 +2823,10 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// The progress panel: the count, a bar under it and, for the held build,
+/// the time left in the middle under the bar, the panel widened for a
+/// title longer than the English one ([`crate::overlay::Panel::fit`]).
+fn progress_panel(made: u64, of: u64, loading_cache: bool, left: Option<Shown>) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
@@ -2828,7 +2838,7 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
     let percent = if of == 0 { 100 } else { made * 100 / of };
     let title_upper = title.to_uppercase();
     let title_w = vx_core::i18n::display_width(&title_upper) as u16;
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -2847,8 +2857,11 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
             },
             Row { band: Band::Meter { parts: vec![(filled, crate::overlay::brand::RED)], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+    };
+    if let Some(left) = left {
+        panel.rows.push(Row { band: Band::Centred, spans: vec![Span { column: 0, text: left.text(), tone: Tone::Dim }] });
     }
-    .fit(COLUMNS)
+    panel.fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
