@@ -25,14 +25,29 @@ pub(super) const GLOBAL_TABLE_SLOT: u8 = 0;
 pub(super) const PASS_TABLE_UD: u32 = 5;
 pub(super) const PASS_TABLE_SLOT: u8 = 1;
 
-// Global descriptor table (`slot = 0`) dword offsets (`byte_offset = dw * 4`).
-pub(super) const GLOBAL_MOTION_VECTORS_DW: u32 = 528; // 0x840
-pub(super) const GLOBAL_HW_DEPTH_DW: u32 = 688; // 0xAC0
-pub(super) const GLOBAL_GI_FLAGS_DW: u32 = 752; // 0xBC0
+// Global descriptor table (`slot = 0`) dword offsets (`byte_offset = dw * 4`,
+// `dw = t252_byte_offset * 2`).
+// (`688` / `0xAC0` is the `1x1` exposure SRV, NOT hardware depth.)
+pub(super) const GLOBAL_GI_FLAGS_DW: u32 = 448; // 0x700 (`t209` stencil plane `.y`)
+pub(super) const GLOBAL_MOTION_VECTORS_DW: u32 = 528; // 0x840 (`t210` 2D motion vectors)
+pub(super) const GLOBAL_HW_DEPTH_DW: u32 = 752; // 0xBC0 (`t59` full-res hardware depth)
 
-// Spatial bilateral filter (`CS_SpatialFilter*`) pass table (`slot = 1`) dword offsets.
-pub(super) const SPATIAL_RAY_INFO_DW: u32 = 16; // 0x40
-pub(super) const SPATIAL_RAW_HIT_DW: u32 = 24; // 0x60
+// Wide spatial FSSM USED and s[4:5] loads. Temporal variants share this
+// global table but read t410 from s5 themselves (DW 88 R2 / 96 R1, DW 48
+// in standard spatial). That processed texture is oct24 RGB + roughness A,
+// not the raw gloss R + oct24 GBA consumed by the RR preparation passes.
+const GLOBAL_ALBEDO_DW: u32 = 568; // t204
+const GLOBAL_NORMAL_GLOSS_DW: u32 = 920; // t205
+const GLOBAL_SPECULAR_DW: u32 = 664; // t206
+
+// Spatial bilateral filter (`CS_SpatialFilter*`) pass table (`slot = 1`) dword offsets
+// (`FSSM` `USED` + unpromoted `t252` loads in `63381c3250b287fa` & `ff6fdf23ce0b9048`):
+// `16` (`t388`) = raw 1-spp hit distance (`float`), `32` (`t330`) = `ray_info` (`uint`),
+// `40` (`t242`) = stencil / `gi_flags` (`uint` `.y`), `64` (`t387`) = raw 1-spp radiance (`float4`),
+// `72` (`u31`) = spatial radiance out, `80` (`u32`) = spatial hit out.
+pub(super) const SPATIAL_RAW_HIT_DW: u32 = 16; // 0x40
+pub(super) const SPATIAL_RAY_INFO_DW: u32 = 32; // 0x80
+pub(super) const SPATIAL_GI_FLAGS_DW: u32 = 40; // 0xA0
 pub(super) const SPATIAL_RAW_RADIANCE_DW: u32 = 64; // 0x100
 pub(super) const SPATIAL_OUT_RADIANCE_DW: u32 = 72; // 0x120
 pub(super) const SPATIAL_OUT_HIT_DW: u32 = 80; // 0x140
@@ -50,6 +65,7 @@ pub(super) enum TemporalLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TemporalOffsets {
     pub ray_ids: u32,
+    pub gi_flags: u32,
     pub traced: u32,
     pub written: u32,
     pub history: u32,
@@ -62,6 +78,7 @@ impl TemporalLayout {
         match self {
             TemporalLayout::R2 => TemporalOffsets {
                 ray_ids: 48,        // 0xC0
+                gi_flags: 56,       // 0xE0 (`t242` stencil plane `.y`)
                 traced: 104,        // 0x1A0
                 written: 128,       // 0x200
                 history: 136,       // 0x220
@@ -69,6 +86,7 @@ impl TemporalLayout {
             },
             TemporalLayout::R1 => TemporalOffsets {
                 ray_ids: 48,        // 0xC0
+                gi_flags: 64,       // 0x100 (`t242` stencil plane `.y`)
                 traced: 112,        // 0x1C0
                 written: 136,       // 0x220
                 history: 144,       // 0x240
@@ -178,10 +196,14 @@ fn is_depth_only_format(fmt: u32) -> bool {
     crate::resource::DEPTH_FORMATS
         .iter()
         .any(|&(typed, _)| typed == fmt)
-        || matches!(
-            DXGI_FORMAT(fmt as i32),
-            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
-        )
+}
+
+#[inline]
+fn is_stencil_srv_format(fmt: DXGI_FORMAT) -> bool {
+    matches!(
+        fmt,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+    )
 }
 
 fn channel_class(fmt: DXGI_FORMAT) -> Option<ChannelClass> {
@@ -189,14 +211,44 @@ fn channel_class(fmt: DXGI_FORMAT) -> Option<ChannelClass> {
     if is_typeless_format(code) || is_depth_only_format(code) {
         return None;
     }
+    if is_stencil_srv_format(DXGI_FORMAT(code as i32)) {
+        return Some(ChannelClass::Uint);
+    }
     match code {
         // Unsigned integer formats.
         3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => Some(ChannelClass::Uint),
         // Signed integer formats (not compatible with float or uint handles).
         4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => None,
         // Typed float / unorm / snorm / sRGB / depth-color-plane / shared-exponent formats.
-        2 | 6 | 10 | 11 | 13 | 16 | 21 | 24 | 26 | 28 | 29 | 31 | 34 | 35 | 37 | 41 | 46 | 49
-        | 51 | 54 | 56 | 58 | 61 | 63 | 65 | 67 | 85..=88 | 91 | 93 => Some(ChannelClass::Float),
+        2
+        | 6
+        | 10
+        | 11
+        | 13
+        | 16
+        | 21
+        | 24
+        | 26
+        | 28
+        | 29
+        | 31
+        | 34
+        | 35
+        | 37
+        | 41
+        | 46
+        | 49
+        | 51
+        | 54
+        | 56
+        | 58
+        | 61
+        | 63
+        | 65
+        | 67
+        | 85..=88
+        | 91
+        | 93 => Some(ChannelClass::Float),
         _ => None,
     }
 }
@@ -210,9 +262,13 @@ fn default_srv_format_for_typeless(
         (DXGI_FORMAT_R32G8X24_TYPELESS, ChannelClass::Float) => {
             Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
         }
+        (DXGI_FORMAT_R32G8X24_TYPELESS, ChannelClass::Uint) => {
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        }
         (DXGI_FORMAT_R24G8_TYPELESS, ChannelClass::Float) => {
             Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
         }
+        (DXGI_FORMAT_R24G8_TYPELESS, ChannelClass::Uint) => Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
         (DXGI_FORMAT_R32_TYPELESS, ChannelClass::Float) => Some(DXGI_FORMAT_R32_FLOAT),
         (DXGI_FORMAT_R16_TYPELESS, ChannelClass::Float) => Some(if is_depth_tex {
             DXGI_FORMAT_R16_UNORM
@@ -254,13 +310,19 @@ fn default_srv_format_for_typeless(
     }
 }
 
-fn depth_to_color_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
-    match fmt {
-        DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-        DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
-        DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
-        other => other,
+fn depth_to_color_srv_format(fmt: DXGI_FORMAT, class: ChannelClass) -> DXGI_FORMAT {
+    match (fmt, class) {
+        (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ChannelClass::Float) => {
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        }
+        (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ChannelClass::Uint) => {
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        }
+        (DXGI_FORMAT_D32_FLOAT, ChannelClass::Float) => DXGI_FORMAT_R32_FLOAT,
+        (DXGI_FORMAT_D24_UNORM_S8_UINT, ChannelClass::Float) => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        (DXGI_FORMAT_D24_UNORM_S8_UINT, ChannelClass::Uint) => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        (DXGI_FORMAT_D16_UNORM, ChannelClass::Float) => DXGI_FORMAT_R16_UNORM,
+        (other, _) => other,
     }
 }
 
@@ -295,11 +357,11 @@ fn resolve_srv_format(
         return None;
     }
     let own = own_fmt.0 as u32;
-    if is_depth_only_format(own) {
-        return None;
-    }
     let is_depth_tex = (own_flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
-    let asked = depth_to_color_srv_format(DXGI_FORMAT(crate::resource::pc_format(asked_raw) as i32));
+    let asked = depth_to_color_srv_format(
+        DXGI_FORMAT(crate::resource::pc_format(asked_raw) as i32),
+        expected_class,
+    );
     let fmt = if is_typeless_format(own) {
         if asked.0 != 0 {
             if crate::resource::family(asked.0 as u32) != crate::resource::family(own) {
@@ -309,6 +371,19 @@ fn resolve_srv_format(
         } else {
             default_srv_format_for_typeless(own_fmt, expected_class, is_depth_tex)?
         }
+    } else if is_depth_only_format(own) {
+        let target = if asked.0 != 0 {
+            asked
+        } else {
+            depth_to_color_srv_format(own_fmt, expected_class)
+        };
+        if target == own_fmt
+            || (crate::resource::family(target.0 as u32) != crate::resource::family(own)
+                && !casts.contains(&(target.0 as u32)))
+        {
+            return None;
+        }
+        target
     } else if asked.0 != 0 && (asked.0 as u32) != own && casts.contains(&(asked.0 as u32)) {
         asked
     } else if asked.0 != 0
@@ -376,6 +451,9 @@ fn resolve_uav_format(
     } else {
         strip_srgb(own_fmt)
     };
+    if is_stencil_srv_format(fmt) {
+        return None;
+    }
     let class = channel_class(fmt)?;
     typed_uav_store_supported(device, fmt).then_some((fmt, class))
 }
@@ -384,6 +462,7 @@ struct ResolvedSrv {
     resource: usize,
     copy: Arc<crate::resource::HostTexture>,
     extent: (u32, u32),
+    read_channel_y: bool,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
 }
 
@@ -467,7 +546,12 @@ fn resolve_srv_at(
                 D3D12_SRV_DIMENSION_TEXTURE2D => {
                     // SAFETY: union variant matches ViewDimension == TEXTURE2D.
                     let t2d = unsafe { raw.Anonymous.Texture2D };
-                    (words[0], t2d.MostDetailedMip, t2d.PlaneSlice, raw.Shader4ComponentMapping)
+                    (
+                        words[0],
+                        t2d.MostDetailedMip,
+                        t2d.PlaneSlice,
+                        raw.Shader4ComponentMapping,
+                    )
                 }
                 D3D12_SRV_DIMENSION_TEXTURE2DARRAY if tex_desc.DepthOrArraySize == 1 => {
                     // SAFETY: union variant matches ViewDimension == TEXTURE2DARRAY.
@@ -475,13 +559,18 @@ fn resolve_srv_at(
                     if arr.FirstArraySlice != 0 || arr.ArraySize == 0 {
                         return None;
                     }
-                    (words[0], arr.MostDetailedMip, arr.PlaneSlice, raw.Shader4ComponentMapping)
+                    (
+                        words[0],
+                        arr.MostDetailedMip,
+                        arr.PlaneSlice,
+                        raw.Shader4ComponentMapping,
+                    )
                 }
                 _ => return None,
             }
         }
     };
-    if mip >= u32::from(tex_desc.MipLevels) || plane != 0 {
+    if mip >= u32::from(tex_desc.MipLevels) || plane > 1 {
         return None;
     }
     let w = u32::try_from(tex_desc.Width.checked_shr(mip)?.max(1)).ok()?;
@@ -493,15 +582,23 @@ fn resolve_srv_at(
         copy.casts(),
         expected_class,
     )?;
+    let is_stencil = is_stencil_srv_format(fmt);
+    if !is_stencil && plane != 0 {
+        return None;
+    }
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: fmt,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: mapping,
+        Shader4ComponentMapping: if is_stencil || expected_class == ChannelClass::Uint {
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        } else {
+            mapping
+        },
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV {
                 MostDetailedMip: mip,
                 MipLevels: 1,
-                PlaneSlice: 0,
+                PlaneSlice: u32::from(is_stencil),
                 ResourceMinLODClamp: 0.0,
             },
         },
@@ -510,7 +607,49 @@ fn resolve_srv_at(
         resource,
         copy,
         extent: (w, h),
+        read_channel_y: is_stencil,
         desc,
+    })
+}
+
+fn guide_srv(
+    heap: &crate::descriptor::Heap,
+    table: u64,
+    dw: u32,
+    format: DXGI_FORMAT,
+) -> Option<ResolvedSrv> {
+    let srv = resolve_srv_at(heap, table, dw, ChannelClass::Float)?;
+    // SAFETY: resolve_srv_at normalises the descriptor to a Texture2D.
+    let mip = unsafe { srv.desc.Anonymous.Texture2D }.MostDetailedMip;
+    (srv.desc.Format == format
+        && srv.desc.Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        && mip == 0
+        && srv.copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32 != 0
+        && srv.copy.shape() == [1, 1, 1])
+    .then_some(srv)
+}
+
+fn denoise_inputs(
+    heap: &crate::descriptor::Heap,
+    table: u64,
+) -> Option<crate::rr::gbuffer::DenoiseInputs> {
+    if !crate::rr::gbuffer::direct_enabled() {
+        return None;
+    }
+    let n = guide_srv(
+        heap,
+        table,
+        GLOBAL_NORMAL_GLOSS_DW,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    )?;
+    let s = guide_srv(heap, table, GLOBAL_SPECULAR_DW, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+    if n.extent != s.extent || n.resource == s.resource || Arc::ptr_eq(&n.copy, &s.copy) {
+        return None;
+    }
+    Some(crate::rr::gbuffer::DenoiseInputs {
+        size: [n.extent.0, n.extent.1],
+        normals: (n.resource, n.copy),
+        specular: (s.resource, s.copy),
     })
 }
 
@@ -564,8 +703,13 @@ fn resolve_uav_at(
     }
     let w = u32::try_from(tex_desc.Width.checked_shr(mip)?.max(1)).ok()?;
     let h = tex_desc.Height.checked_shr(mip)?.max(1);
-    let (format, class) =
-        resolve_uav_format(device, tex_desc.Format, tex_desc.Flags, asked_raw, copy.casts())?;
+    let (format, class) = resolve_uav_format(
+        device,
+        tex_desc.Format,
+        tex_desc.Flags,
+        asked_raw,
+        copy.casts(),
+    )?;
     let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -585,6 +729,69 @@ fn resolve_uav_at(
         format,
         desc,
     })
+}
+
+/// Lightweight 2D texture resource + extent + raw UAV view format check for FFX handoff.
+fn resolve_tex2d_uav_handle(
+    heap: &crate::descriptor::Heap,
+    table: u64,
+    offset_dwords: u32,
+) -> Option<(usize, (u32, u32), i32)> {
+    let view = safe_descriptor_view(heap, table, offset_dwords)?;
+    let (resource, mip, view_fmt) = match view {
+        View::Unordered(r, _, None) => (
+            r,
+            0u32,
+            crate::resource::view_format(r as This).unwrap_or(0) as i32,
+        ),
+        View::Unordered(r, _, Some(words)) => {
+            let raw = decode_uav_words(&words);
+            let fmt = crate::resource::pc_format(words[0]) as i32;
+            match raw.ViewDimension {
+                D3D12_UAV_DIMENSION_TEXTURE2D => {
+                    // SAFETY: union variant matches TEXTURE2D.
+                    (r, unsafe { raw.Anonymous.Texture2D }.MipSlice, fmt)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                    // SAFETY: union variant matches TEXTURE2DARRAY.
+                    (r, unsafe { raw.Anonymous.Texture2DArray }.MipSlice, fmt)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if resource == 0 {
+        return None;
+    }
+    let copy = crate::resource::host_copy(resource as This)?;
+    // SAFETY: live D3D12 texture owned by `HostTexture`.
+    let desc = unsafe { copy.texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || mip >= u32::from(desc.MipLevels)
+        || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+    {
+        return None;
+    }
+    let w = u32::try_from(desc.Width.checked_shr(mip)?.max(1)).ok()?;
+    let h = desc.Height.checked_shr(mip)?.max(1);
+    Some((resource, (w, h), view_fmt))
+}
+
+fn note_intercept_decline_once(hash: &str, why: &'static str) {
+    static SEEN: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 || guard.iter().any(|(w, h)| *w == why && h == hash) {
+        return;
+    }
+    guard.push((why, hash.to_owned()));
+    #[cfg(not(test))]
+    tracing::info!(
+        shader = hash,
+        reason = why,
+        "reflection denoiser hook: pass not intercepted, keeping title shader (said once per reason)"
+    );
 }
 
 /// Lightweight 2D texture resource + extent check for FFX native denoiser handoff.
@@ -662,10 +869,10 @@ cbuffer Constants : register(b0) {
     uint ray_w;
     uint ray_h;
     uint hit_mode;
-    uint is_half_res;
+    uint flags;
 };
 Texture2D<float>  hw_depth     : register(t0);
-Texture2D<uint>   gi_flags     : register(t1);
+Texture2D<uint4>  gi_flags     : register(t1);
 Texture2D<uint>   ray_info     : register(t2);
 Texture2D<float>  raw_hit      : register(t3);
 Texture2D<float4> raw_radiance : register(t4);
@@ -689,6 +896,15 @@ bool ray_valid(uint rinfo) {
     return (rinfo != 0xFFFFFFFFu) && ((rinfo & (1u << 29u)) == 0u);
 }
 
+bool is_reflective_gi(uint gi) {
+    return (gi != 0u) && ((gi & 4u) == 0u);
+}
+
+uint read_gi_flags(uint2 px) {
+    uint4 v = gi_flags[px];
+    return ((flags & 2u) != 0u) ? v.y : v.x;
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -706,7 +922,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         out_hit[px] = float4(h, 0.0f, 0.0f, 0.0f);
     }
 
-    if ((gi_flags[px] & 4u) == 0u) {
+    if (!is_reflective_gi(read_gi_flags(px))) {
         out_radiance[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (hit_mode == 2u) {
             out_hit[px] = float4(-1.0f, 0.0f, 0.0f, 0.0f);
@@ -714,7 +930,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    if (is_half_res == 0u) {
+    if ((flags & 1u) == 0u) {
         uint2 rcoord = min(px, uint2(ray_w - 1u, ray_h - 1u));
         uint rinfo = ray_info[rcoord];
         if (!ray_valid(rinfo)) {
@@ -797,6 +1013,8 @@ const FLAG_PACKED_FLOAT: u32 = 1 << 1;
 const FLAG_PACKED_RGB9E5: u32 = 1 << 2;
 const FLAG_PACKED_F16X4_U32X2: u32 = 1 << 3;
 const FLAG_PACKED_F16X4_U16X4: u32 = 1 << 4;
+const FLAG_GI_CHANNEL_Y: u32 = 1 << 5;
+const FLAG_SKIP_WRITTEN: u32 = 1 << 6;
 
 const TEMPORAL_PASSTHROUGH_HLSL: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=4))"
@@ -810,7 +1028,7 @@ cbuffer Constants : register(b0) {
     uint pad1;
     uint pad2;
 };
-Texture2D<uint>   gi_flags : register(t0);
+Texture2D<uint4>  gi_flags : register(t0);
 Texture2D<float4> traced   : register(t1);
 RWTexture2D<float4> out_written  : register(u0);
 RWTexture2D<float4> out_history  : register(u1);
@@ -833,10 +1051,10 @@ float4 sanitize_f32x4(float4 v) {
 uint pack_rgb9e5(float3 rgb_in) {
     float3 rgb = clamp(rgb_in, 0.0f, 65408.0f);
     float max_c = max(rgb.x, max(rgb.y, rgb.z));
-    if (max_c < 1.52587890625e-5f) {
+    if (max_c < 2.98023224e-8f) {
         return 0u;
     }
-    int exp_shared = max(-15, int(floor(log2(max_c)))) + 1 + 15;
+    int exp_shared = max(-16, int(floor(log2(max_c)))) + 1 + 15;
     float denom = exp2(float(exp_shared - 15 - 9));
     int max_m = int(floor(max_c / denom + 0.5f));
     if (max_m == 512) {
@@ -855,15 +1073,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    float4 rad = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if ((gi_flags[px] & 4u) != 0u) {
-        uint2 tcoord = (traced_w == out_w && traced_h == out_h)
-            ? px
-            : min((px * uint2(traced_w, traced_h)) / uint2(out_w, out_h), uint2(traced_w - 1u, traced_h - 1u));
-        rad = sanitize_f32x4(traced[tcoord]);
+    uint4 gi_vec = gi_flags[px];
+    uint gi = ((flags & 32u) != 0u) ? gi_vec.y : gi_vec.x;
+    if (gi == 0u || (gi & 4u) != 0u) {
+        return;
     }
+    uint2 tcoord = (traced_w == out_w && traced_h == out_h)
+        ? px
+        : min((px * uint2(traced_w, traced_h)) / uint2(out_w, out_h), uint2(traced_w - 1u, traced_h - 1u));
+    float4 rad = sanitize_f32x4(traced[tcoord]);
 
-    out_written[px] = rad;
+    if ((flags & 64u) == 0u) {
+        out_written[px] = rad;
+    }
 
     if ((flags & 1u) != 0u) {
         out_history[px] = rad;
@@ -899,9 +1121,12 @@ unsafe impl Sync for ComputePass {}
 
 impl ComputePass {
     fn compile(device: &ID3D12Device, source: &str, label: &str) -> Result<ComputePass, String> {
-        let code =
-            crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("{label} HLSL compile: {e}"))?;
+        let code = crate::host::compile(
+            source,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .map_err(|e| format!("{label} HLSL compile: {e}"))?;
         // SAFETY: valid DXBC blob with embedded `[RootSignature(RS)]`.
         unsafe {
             let root: ID3D12RootSignature = device
@@ -945,7 +1170,9 @@ fn host_passes(device: &ID3D12Device) -> Option<&'static Passes> {
     let res = PASSES.get_or_init(|| {
         let built = Passes::new(device);
         match &built {
-            Ok(_) => tracing::info!("reflection denoiser hook: 1-tap raw scatter & temporal passthrough ready"),
+            Ok(_) => tracing::info!(
+                "reflection denoiser hook: 1-tap raw scatter & temporal passthrough ready"
+            ),
             Err(why) => tracing::warn!("reflection denoiser hook: shader setup failed: {why}"),
         }
         built
@@ -1033,7 +1260,11 @@ fn acquire_views_slot(
         .map(|heap| (heap, 0))
 }
 
-fn write_null_tex2d_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, format: DXGI_FORMAT) {
+fn write_null_tex2d_uav(
+    device: &ID3D12Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    format: DXGI_FORMAT,
+) {
     let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -1065,6 +1296,7 @@ struct RawScatterBind<'a> {
     ray_extent: (u32, u32),
     hit_mode: u32,
     is_half_res: bool,
+    gi_channel_y: bool,
 }
 
 fn record_raw_scatter_cmd(
@@ -1077,8 +1309,8 @@ fn record_raw_scatter_cmd(
 ) {
     // SAFETY: `heap` has at least `(slot + 1) * VIEWS_PER_SLOT` descriptors and `cmd` is open.
     unsafe {
-        let step =
-            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let base_off = slot * VIEWS_PER_SLOT as usize * step;
         let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr + base_off;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1112,7 +1344,7 @@ fn record_raw_scatter_cmd(
             b.ray_extent.0,
             b.ray_extent.1,
             b.hit_mode,
-            u32::from(b.is_half_res),
+            u32::from(b.is_half_res) | (u32::from(b.gi_channel_y) << 1),
         ];
         cmd.SetDescriptorHeaps(&[Some(heap.clone())]);
         cmd.SetComputeRootSignature(&pass.root);
@@ -1130,7 +1362,7 @@ fn record_raw_scatter_cmd(
 struct TemporalPassthroughBind<'a> {
     gi_flags: (&'a ID3D12Resource, &'a D3D12_SHADER_RESOURCE_VIEW_DESC),
     traced: (&'a ID3D12Resource, &'a D3D12_SHADER_RESOURCE_VIEW_DESC),
-    out_written: (&'a ID3D12Resource, &'a D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    out_written: Option<(&'a ID3D12Resource, &'a D3D12_UNORDERED_ACCESS_VIEW_DESC)>,
     out_history: Option<(&'a ID3D12Resource, &'a D3D12_UNORDERED_ACCESS_VIEW_DESC)>,
     out_packed_f: Option<(&'a ID3D12Resource, &'a D3D12_UNORDERED_ACCESS_VIEW_DESC)>,
     out_packed_u: Option<(&'a ID3D12Resource, &'a D3D12_UNORDERED_ACCESS_VIEW_DESC)>,
@@ -1149,8 +1381,8 @@ fn record_temporal_passthrough_cmd(
 ) {
     // SAFETY: `heap` has at least `(slot + 1) * VIEWS_PER_SLOT` descriptors and `cmd` is open.
     unsafe {
-        let step =
-            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
         let base_off = slot * VIEWS_PER_SLOT as usize * step;
         let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr + base_off;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1158,12 +1390,12 @@ fn record_temporal_passthrough_cmd(
         };
         device.CreateShaderResourceView(b.gi_flags.0, Some(b.gi_flags.1), at(0));
         device.CreateShaderResourceView(b.traced.0, Some(b.traced.1), at(1));
-        device.CreateUnorderedAccessView(
-            b.out_written.0,
-            None::<&ID3D12Resource>,
-            Some(b.out_written.1),
-            at(2),
-        );
+        match b.out_written {
+            Some((res, desc)) => {
+                device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(desc), at(2));
+            }
+            None => write_null_tex2d_uav(device, at(2), DXGI_FORMAT_R32_FLOAT),
+        }
         match b.out_history {
             Some((res, desc)) => {
                 device.CreateUnorderedAccessView(res, None::<&ID3D12Resource>, Some(desc), at(3));
@@ -1229,15 +1461,20 @@ impl State {
     ) -> bool {
         let ffx = crate::native_denoiser::ffx_active();
         let rr = !ffx && crate::rr::bypass_title_denoiser();
-        if !ffx && !rr {
+        let track_dlss = !ffx && crate::rr::ready() && crate::dlss::upscaler() == crate::dlss::DLSS;
+        if !ffx && !rr && !track_dlss {
             return false;
         }
         let Some(stage) = p.stages.first() else {
             return false;
         };
         let t = stage.translated();
-        let global_slot =
-            resolve_table_slot_from(&t.host.user_data, &t.used, GLOBAL_TABLE_UD, GLOBAL_TABLE_SLOT);
+        let global_slot = resolve_table_slot_from(
+            &t.host.user_data,
+            &t.used,
+            GLOBAL_TABLE_UD,
+            GLOBAL_TABLE_SLOT,
+        );
         let pass_slot =
             resolve_table_slot_from(&t.host.user_data, &t.used, PASS_TABLE_UD, PASS_TABLE_SLOT);
         let roots = self.roots_ref(true);
@@ -1253,6 +1490,27 @@ impl State {
             return false;
         };
         if global_heap.samplers() || pass_heap.samplers() {
+            return false;
+        }
+        // The wide spatial variant actually reads the raw globals. Publish
+        // its complete set too, in case the subsequent temporal table omits
+        // unused globals. Never bypass a shader merely to track its guides.
+        if (stage.shader.hash.eq_ignore_ascii_case(SPATIAL_FILTER_WIDE)
+            || (track_dlss && matches!(pass, DenoisePass::TemporalResolve(_))))
+            && let Some(pair) = denoise_inputs(global_heap, global_table)
+            && let Some(a) = guide_srv(
+                global_heap,
+                global_table,
+                GLOBAL_ALBEDO_DW,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            )
+            && pair.size == [a.extent.0, a.extent.1]
+            && !Arc::ptr_eq(&a.copy, &pair.normals.1)
+            && !Arc::ptr_eq(&a.copy, &pair.specular.1)
+        {
+            pair.record_with_albedo((a.resource, a.copy));
+        }
+        if !ffx && !rr {
             return false;
         }
         match pass {
@@ -1298,6 +1556,23 @@ impl State {
         (global_heap, global_table): (&crate::descriptor::Heap, u64),
         (pass_heap, pass_table): (&crate::descriptor::Heap, u64),
     ) -> bool {
+        let list_key = std::ptr::from_ref(list) as usize;
+        let stage = p.stages.first().expect("checked by caller");
+        if ffx
+            && let Some((raw_radiance, _)) =
+                resolve_tex2d_handle(pass_heap, pass_table, SPATIAL_RAW_RADIANCE_DW, false)
+        {
+            let raw_hit = resolve_tex2d_handle(pass_heap, pass_table, SPATIAL_RAW_HIT_DW, false)
+                .map_or(0, |(r, _)| r);
+            crate::native_denoiser::stash_spatial_inputs(
+                list_key,
+                crate::native_denoiser::SpatialStash {
+                    raw_radiance,
+                    raw_hit,
+                },
+            );
+        }
+        let hash = stage.shader.hash.as_str();
         let Some(host) = crate::host::host() else {
             return false;
         };
@@ -1307,14 +1582,24 @@ impl State {
             GLOBAL_HW_DEPTH_DW,
             ChannelClass::Float,
         ) else {
+            note_intercept_decline_once(hash, "spatial hw_depth SRV missing");
             return false;
         };
         let Some(gi_flags) = resolve_srv_at(
-            global_heap,
-            global_table,
-            GLOBAL_GI_FLAGS_DW,
+            pass_heap,
+            pass_table,
+            SPATIAL_GI_FLAGS_DW,
             ChannelClass::Uint,
-        ) else {
+        )
+        .or_else(|| {
+            resolve_srv_at(
+                global_heap,
+                global_table,
+                GLOBAL_GI_FLAGS_DW,
+                ChannelClass::Uint,
+            )
+        }) else {
+            note_intercept_decline_once(hash, "spatial gi_flags SRV missing");
             return false;
         };
         let Some(ray_info) = resolve_srv_at(
@@ -1323,6 +1608,7 @@ impl State {
             SPATIAL_RAY_INFO_DW,
             ChannelClass::Uint,
         ) else {
+            note_intercept_decline_once(hash, "spatial ray_info SRV missing");
             return false;
         };
         let Some(raw_hit) = resolve_srv_at(
@@ -1331,6 +1617,7 @@ impl State {
             SPATIAL_RAW_HIT_DW,
             ChannelClass::Float,
         ) else {
+            note_intercept_decline_once(hash, "spatial raw_hit SRV missing");
             return false;
         };
         let Some(raw_radiance) = resolve_srv_at(
@@ -1339,14 +1626,17 @@ impl State {
             SPATIAL_RAW_RADIANCE_DW,
             ChannelClass::Float,
         ) else {
+            note_intercept_decline_once(hash, "spatial raw_radiance SRV missing");
             return false;
         };
         let Some(out_radiance) =
             resolve_uav_at(&host.device, pass_heap, pass_table, SPATIAL_OUT_RADIANCE_DW)
         else {
+            note_intercept_decline_once(hash, "spatial out_radiance UAV missing");
             return false;
         };
         if out_radiance.class != ChannelClass::Float {
+            note_intercept_decline_once(hash, "spatial out_radiance UAV non-float");
             return false;
         }
 
@@ -1360,6 +1650,7 @@ impl State {
             || gi_flags.extent.1 < out_ext.1
             || raw_hit.extent != raw_ext
         {
+            note_intercept_decline_once(hash, "spatial guide/output extent mismatch");
             return false;
         }
         let is_half_res = if raw_ext == out_ext {
@@ -1385,7 +1676,6 @@ impl State {
             Some(_) => 1u32,
         };
 
-        let list_key = std::ptr::from_ref(list) as usize;
         let current_key = SpatialScatterKey {
             list_id: list.id(),
             indirect_epoch: list.indirect_epoch(),
@@ -1399,15 +1689,6 @@ impl State {
             out_hit: opt_hit.as_ref().map_or(0, |u| u.resource),
         };
         if self.last_spatial_scatter == Some(current_key) {
-            if ffx {
-                crate::native_denoiser::stash_spatial_inputs(
-                    list_key,
-                    crate::native_denoiser::SpatialStash {
-                        raw_radiance: raw_radiance.resource,
-                        raw_hit: raw_hit.resource,
-                    },
-                );
-            }
             self.finish_intercepted_dispatch(list, p, false);
             return true;
         }
@@ -1418,16 +1699,6 @@ impl State {
         let Some((heap, slot)) = acquire_views_slot(list, &host.device) else {
             return false;
         };
-
-        if ffx {
-            crate::native_denoiser::stash_spatial_inputs(
-                list_key,
-                crate::native_denoiser::SpatialStash {
-                    raw_radiance: raw_radiance.resource,
-                    raw_hit: raw_hit.resource,
-                },
-            );
-        }
 
         for tex in [
             &hw_depth.copy.texture,
@@ -1458,8 +1729,16 @@ impl State {
             ray_extent: ray_info.extent,
             hit_mode,
             is_half_res,
+            gi_channel_y: gi_flags.read_channel_y,
         };
-        record_raw_scatter_cmd(&host.device, &list.list, &passes.raw_scatter, &heap, slot, &bind);
+        record_raw_scatter_cmd(
+            &host.device,
+            &list.list,
+            &passes.raw_scatter,
+            &heap,
+            slot,
+            &bind,
+        );
 
         self.finish_intercepted_dispatch(list, p, true);
         self.last_spatial_scatter = Some(SpatialScatterKey {
@@ -1479,36 +1758,45 @@ impl State {
         (global_heap, global_table): (&crate::descriptor::Heap, u64),
         (pass_heap, pass_table): (&crate::descriptor::Heap, u64),
     ) -> bool {
+        let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
         let off = layout.offsets();
         if ffx {
             let Some((hw_depth, depth_ext)) =
                 resolve_tex2d_handle(global_heap, global_table, GLOBAL_HW_DEPTH_DW, false)
             else {
+                note_intercept_decline_once(hash, "temporal hw_depth SRV missing");
                 return false;
             };
             let Some((motion_vectors, mv_ext)) =
                 resolve_tex2d_handle(global_heap, global_table, GLOBAL_MOTION_VECTORS_DW, false)
             else {
+                note_intercept_decline_once(hash, "temporal motion_vectors SRV missing");
                 return false;
             };
             let Some((gi_flags, flags_ext)) =
-                resolve_tex2d_handle(global_heap, global_table, GLOBAL_GI_FLAGS_DW, false)
+                resolve_tex2d_handle(pass_heap, pass_table, off.gi_flags, false).or_else(|| {
+                    resolve_tex2d_handle(global_heap, global_table, GLOBAL_GI_FLAGS_DW, false)
+                })
             else {
-                return false;
-            };
-            let Some((ray_ids, ray_ext)) =
-                resolve_tex2d_handle(pass_heap, pass_table, off.ray_ids, false)
-            else {
+                note_intercept_decline_once(hash, "temporal gi_flags SRV missing");
                 return false;
             };
             let Some((fallback_traced, traced_ext)) =
                 resolve_tex2d_handle(pass_heap, pass_table, off.traced, false)
             else {
+                note_intercept_decline_once(hash, "temporal traced SRV missing");
                 return false;
             };
-            let Some((out_written, out_ext)) =
-                resolve_tex2d_handle(pass_heap, pass_table, off.written, true)
+            let opt_written = resolve_tex2d_uav_handle(pass_heap, pass_table, off.written);
+            let opt_packed = resolve_tex2d_uav_handle(pass_heap, pass_table, off.packed_output);
+            let Some(out_ext) = opt_written
+                .map(|(_, ext, _)| ext)
+                .or_else(|| opt_packed.map(|(_, ext, _)| ext))
             else {
+                note_intercept_decline_once(
+                    hash,
+                    "temporal output UAV missing at both written and packed_output",
+                );
                 return false;
             };
             if out_ext.0 == 0
@@ -1520,16 +1808,22 @@ impl State {
                 || flags_ext.0 < out_ext.0
                 || flags_ext.1 < out_ext.1
                 || (traced_ext != out_ext && !is_half_res_pair(traced_ext, out_ext))
-                || (ray_ext != out_ext && !is_half_res_pair(ray_ext, out_ext))
             {
+                note_intercept_decline_once(hash, "temporal guide/output extent mismatch");
                 return false;
             }
-            let out_history = resolve_tex2d_handle(pass_heap, pass_table, off.history, true)
-                .filter(|&(_, ext)| ext == out_ext)
+            let ray_ids = resolve_tex2d_handle(pass_heap, pass_table, off.ray_ids, false)
+                .filter(|&(_, ray_ext)| ray_ext == out_ext || is_half_res_pair(ray_ext, out_ext))
                 .map_or(0, |(r, _)| r);
-            let out_packed = resolve_tex2d_handle(pass_heap, pass_table, off.packed_output, true)
-                .filter(|&(_, ext)| ext == out_ext)
-                .map_or(0, |(r, _)| r);
+            let out_written = opt_written
+                .filter(|&(_, ext, _)| ext == out_ext)
+                .map_or(0, |(r, _, _)| r);
+            let out_history = resolve_tex2d_uav_handle(pass_heap, pass_table, off.history)
+                .filter(|&(_, ext, _)| ext == out_ext)
+                .map_or(0, |(r, _, _)| r);
+            let (out_packed, out_packed_uav_fmt) = opt_packed
+                .filter(|&(_, ext, _)| ext == out_ext)
+                .map_or((0, 0), |(r, _, fmt)| (r, fmt));
 
             let inputs = crate::native_denoiser::TemporalInputs {
                 list_key: std::ptr::from_ref(list) as usize,
@@ -1541,65 +1835,89 @@ impl State {
                 out_written,
                 out_history,
                 out_packed,
+                out_packed_uav_fmt,
             };
-            if crate::native_denoiser::record_ffx_reflections(list, &inputs).is_ok() {
+            let direct = denoise_inputs(global_heap, global_table).filter(|pair| {
+                pair.size == [out_ext.0, out_ext.1]
+                    && [out_written, out_history, out_packed]
+                        .into_iter()
+                        .all(|uav| uav != pair.normals.0 && uav != pair.specular.0)
+            });
+            let result = match direct {
+                Some(pair) => inputs.record_with_guides(list, pair),
+                None => crate::native_denoiser::record_ffx_reflections(list, &inputs),
+            };
+            if result.is_ok() {
                 self.finish_intercepted_dispatch(list, p, true);
                 return true;
             }
             return false;
         }
 
-        // `rr` active: 1-tap un-blurred temporal passthrough into `written` + `history` (+ compatible `packed_output`).
+        // `rr` active: 1-tap un-blurred temporal passthrough into `written` and/or `packed_output` (+ float `history`).
         let Some(host) = crate::host::host() else {
             return false;
         };
-        let Some(gi_flags) = resolve_srv_at(
-            global_heap,
-            global_table,
-            GLOBAL_GI_FLAGS_DW,
-            ChannelClass::Uint,
-        ) else {
+        let Some(gi_flags) =
+            resolve_srv_at(pass_heap, pass_table, off.gi_flags, ChannelClass::Uint).or_else(|| {
+                resolve_srv_at(
+                    global_heap,
+                    global_table,
+                    GLOBAL_GI_FLAGS_DW,
+                    ChannelClass::Uint,
+                )
+            })
+        else {
+            note_intercept_decline_once(hash, "rr temporal gi_flags SRV missing");
             return false;
         };
         let Some(traced) = resolve_srv_at(pass_heap, pass_table, off.traced, ChannelClass::Float)
         else {
+            note_intercept_decline_once(hash, "rr temporal traced SRV missing");
             return false;
         };
-        let Some(out_written) = resolve_uav_at(&host.device, pass_heap, pass_table, off.written)
+        let opt_written = resolve_uav_at(&host.device, pass_heap, pass_table, off.written)
+            .filter(|u| u.class == ChannelClass::Float);
+        let opt_packed_raw = resolve_uav_at(&host.device, pass_heap, pass_table, off.packed_output);
+        let Some(out_ext) = opt_written
+            .as_ref()
+            .map(|u| u.extent)
+            .or_else(|| opt_packed_raw.as_ref().map(|u| u.extent))
         else {
+            note_intercept_decline_once(hash, "rr temporal output UAV missing");
             return false;
         };
-        if out_written.class != ChannelClass::Float {
-            return false;
-        }
-        let out_ext = out_written.extent;
         if out_ext.0 == 0
             || out_ext.1 == 0
             || gi_flags.extent.0 < out_ext.0
             || gi_flags.extent.1 < out_ext.1
             || (traced.extent != out_ext && !is_half_res_pair(traced.extent, out_ext))
         {
+            note_intercept_decline_once(hash, "rr temporal extent mismatch");
             return false;
         }
 
-        let distinct_from = |a: &ResolvedUav, b: &ResolvedUav| {
-            a.resource != b.resource || a.mip != b.mip
-        };
-        let opt_history = resolve_uav_at(&host.device, pass_heap, pass_table, off.history).filter(
-            |u| {
+        let distinct_from =
+            |a: &ResolvedUav, b: &ResolvedUav| a.resource != b.resource || a.mip != b.mip;
+        let opt_history =
+            resolve_uav_at(&host.device, pass_heap, pass_table, off.history).filter(|u| {
                 u.class == ChannelClass::Float
                     && u.extent == out_ext
-                    && distinct_from(u, &out_written)
-            },
-        );
-        let opt_packed = resolve_uav_at(&host.device, pass_heap, pass_table, off.packed_output)
-            .filter(|u| {
-                u.extent == out_ext
-                    && distinct_from(u, &out_written)
-                    && opt_history.as_ref().is_none_or(|h| distinct_from(u, h))
+                    && opt_written.as_ref().is_none_or(|w| distinct_from(u, w))
             });
+        let opt_packed = opt_packed_raw.filter(|u| {
+            u.extent == out_ext
+                && opt_written.as_ref().is_none_or(|w| distinct_from(u, w))
+                && opt_history.as_ref().is_none_or(|h| distinct_from(u, h))
+        });
 
         let mut flags = 0u32;
+        if opt_written.is_none() {
+            flags |= FLAG_SKIP_WRITTEN;
+        }
+        if gi_flags.read_channel_y {
+            flags |= FLAG_GI_CHANNEL_Y;
+        }
         if opt_history.is_some() {
             flags |= FLAG_WRITE_HISTORY;
         }
@@ -1626,6 +1944,10 @@ impl State {
                 _ => {}
             }
         }
+        if opt_written.is_none() && packed_float.is_none() && packed_uint.is_none() {
+            note_intercept_decline_once(hash, "rr temporal packed UAV format unsupported");
+            return false;
+        }
 
         let Some(passes) = host_passes(&host.device) else {
             return false;
@@ -1634,19 +1956,49 @@ impl State {
             return false;
         };
 
-        for tex in [
-            &gi_flags.copy.texture,
-            &traced.copy.texture,
-            &out_written.copy.texture,
+        for (res_id, copy) in [
+            (gi_flags.resource, &gi_flags.copy),
+            (traced.resource, &traced.copy),
         ] {
-            list.keep(tex);
+            if crate::resource::is_resource(res_id as This) {
+                list.uses(
+                    res_id as This,
+                    copy,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+                );
+            }
+            list.keep(&copy.texture);
+        }
+        if let Some(w) = &opt_written {
+            if crate::resource::is_resource(w.resource as This) {
+                list.uses(
+                    w.resource as This,
+                    &w.copy,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                );
+            }
+            list.keep(&w.copy.texture);
         }
         if let Some(h) = &opt_history {
+            if crate::resource::is_resource(h.resource as This) {
+                list.uses(
+                    h.resource as This,
+                    &h.copy,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                );
+            }
             list.keep(&h.copy.texture);
         }
         if (packed_float.is_some() || packed_uint.is_some())
             && let Some(pu) = &opt_packed
         {
+            if crate::resource::is_resource(pu.resource as This) {
+                list.uses(
+                    pu.resource as This,
+                    &pu.copy,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                );
+            }
             list.keep(&pu.copy.texture);
         }
         list.keep(&heap);
@@ -1655,7 +2007,7 @@ impl State {
         let bind = TemporalPassthroughBind {
             gi_flags: (&gi_flags.copy.texture, &gi_flags.desc),
             traced: (&traced.copy.texture, &traced.desc),
-            out_written: (&out_written.copy.texture, &out_written.desc),
+            out_written: opt_written.as_ref().map(|u| (&u.copy.texture, &u.desc)),
             out_history: opt_history.as_ref().map(|u| (&u.copy.texture, &u.desc)),
             out_packed_f: packed_float,
             out_packed_u: packed_uint,
@@ -1683,9 +2035,18 @@ mod tests {
 
     #[test]
     fn hash_classification_covers_spatial_and_opaque_temporal_and_excludes_water_and_alpha() {
-        assert_eq!(classify("63381c3250b287fa"), Some(DenoisePass::SpatialFilter));
-        assert_eq!(classify("ff6fdf23ce0b9048"), Some(DenoisePass::SpatialFilter));
-        assert_eq!(classify("63381C3250B287FA"), Some(DenoisePass::SpatialFilter));
+        assert_eq!(
+            classify("63381c3250b287fa"),
+            Some(DenoisePass::SpatialFilter)
+        );
+        assert_eq!(
+            classify("ff6fdf23ce0b9048"),
+            Some(DenoisePass::SpatialFilter)
+        );
+        assert_eq!(
+            classify("63381C3250B287FA"),
+            Some(DenoisePass::SpatialFilter)
+        );
         assert_eq!(
             classify("71883e40620a567a"),
             Some(DenoisePass::TemporalResolve(TemporalLayout::R2))
@@ -1705,32 +2066,50 @@ mod tests {
 
         // Water reflection temporal resolves must remain on title shaders.
         for water in ["9a33a94e28209a2f", "cdaa46da629ca631", "441c0b3940ddfa2d"] {
-            assert_eq!(classify(water), None, "water resolve {water} must not be hooked");
+            assert_eq!(
+                classify(water),
+                None,
+                "water resolve {water} must not be hooked"
+            );
         }
         // Translucent alpha reflection temporal resolves must remain on title shaders.
         for alpha in ["34992f2b65a789a5", "1069ceb574bc92ca"] {
-            assert_eq!(classify(alpha), None, "alpha resolve {alpha} must not be hooked");
+            assert_eq!(
+                classify(alpha),
+                None,
+                "alpha resolve {alpha} must not be hooked"
+            );
         }
         // Raytrace VBuffer trace and unrelated hashes must not be hooked.
-        for other in ["", "63381c3250b287f", "63381c3250b287faa", "41d9434155880e8a"] {
+        for other in [
+            "",
+            "63381c3250b287f",
+            "63381c3250b287faa",
+            "41d9434155880e8a",
+        ] {
             assert_eq!(classify(other), None, "{other:?}");
         }
     }
 
     #[test]
     fn temporal_r1_and_r2_and_spatial_offsets_match_verified_bytecode() {
+        assert_eq!(GLOBAL_GI_FLAGS_DW * 4, 0x700);
         assert_eq!(GLOBAL_MOTION_VECTORS_DW * 4, 0x840);
-        assert_eq!(GLOBAL_HW_DEPTH_DW * 4, 0xAC0);
-        assert_eq!(GLOBAL_GI_FLAGS_DW * 4, 0xBC0);
+        assert_eq!(GLOBAL_HW_DEPTH_DW * 4, 0xBC0);
+        assert_eq!(GLOBAL_ALBEDO_DW * 4, 0x8E0);
+        assert_eq!(GLOBAL_NORMAL_GLOSS_DW * 4, 0xE60);
+        assert_eq!(GLOBAL_SPECULAR_DW * 4, 0xA60);
 
-        assert_eq!(SPATIAL_RAY_INFO_DW * 4, 0x40);
-        assert_eq!(SPATIAL_RAW_HIT_DW * 4, 0x60);
+        assert_eq!(SPATIAL_RAW_HIT_DW * 4, 0x40);
+        assert_eq!(SPATIAL_RAY_INFO_DW * 4, 0x80);
+        assert_eq!(SPATIAL_GI_FLAGS_DW * 4, 0xA0);
         assert_eq!(SPATIAL_RAW_RADIANCE_DW * 4, 0x100);
         assert_eq!(SPATIAL_OUT_RADIANCE_DW * 4, 0x120);
         assert_eq!(SPATIAL_OUT_HIT_DW * 4, 0x140);
 
         let r2 = TemporalLayout::R2.offsets();
         assert_eq!(r2.ray_ids * 4, 0xC0);
+        assert_eq!(r2.gi_flags * 4, 0xE0);
         assert_eq!(r2.traced * 4, 0x1A0);
         assert_eq!(r2.written * 4, 0x200);
         assert_eq!(r2.history * 4, 0x220);
@@ -1738,6 +2117,7 @@ mod tests {
 
         let r1 = TemporalLayout::R1.offsets();
         assert_eq!(r1.ray_ids * 4, 0xC0);
+        assert_eq!(r1.gi_flags * 4, 0x100);
         assert_eq!(r1.traced * 4, 0x1C0);
         assert_eq!(r1.written * 4, 0x220);
         assert_eq!(r1.history * 4, 0x240);
@@ -1796,10 +2176,7 @@ mod tests {
                 slot: 1,
             },
         ];
-        assert_eq!(
-            resolve_table_slot_from(&[], &used, GLOBAL_TABLE_UD, 9),
-            0
-        );
+        assert_eq!(resolve_table_slot_from(&[], &used, GLOBAL_TABLE_UD, 9), 0);
         assert_eq!(resolve_table_slot_from(&[], &used, PASS_TABLE_UD, 9), 1);
 
         // 3) Synthetic empty stage falls back to default slot.
@@ -1822,7 +2199,7 @@ mod tests {
         assert!(!is_half_res_pair((0, 540), (1920, 1080)));
         assert!(!is_half_res_pair((480, 270), (1920, 1080)));
 
-        // Typeless depth -> color SRV plane resolution.
+        // Typeless depth -> color/stencil SRV plane resolution.
         assert_eq!(
             resolve_srv_format(
                 DXGI_FORMAT_R32G8X24_TYPELESS,
@@ -1832,6 +2209,76 @@ mod tests {
                 ChannelClass::Float,
             ),
             Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R24G8_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                0,
+                &[],
+                ChannelClass::Uint,
+            ),
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT)
+        );
+        assert_eq!(
+            resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Float,
+            ),
+            None
         );
         assert_eq!(
             resolve_srv_format(
@@ -1913,6 +2360,24 @@ mod tests {
             channel_class(DXGI_FORMAT_R16G16B16A16_UINT),
             Some(ChannelClass::Uint)
         );
+        assert_eq!(
+            channel_class(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+            Some(ChannelClass::Uint)
+        );
+        assert_eq!(
+            channel_class(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+            Some(ChannelClass::Uint)
+        );
+        assert!(!is_depth_only_format(
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32
+        ));
+        assert!(!is_depth_only_format(
+            DXGI_FORMAT_X24_TYPELESS_G8_UINT.0 as u32
+        ));
+        assert!(is_depth_only_format(
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32
+        ));
+        assert!(is_depth_only_format(DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32));
         // Typeless, depth-only, and signed-int formats are never classified as float or uint UAVs.
         assert_eq!(channel_class(DXGI_FORMAT_R32_TYPELESS), None);
         assert_eq!(channel_class(DXGI_FORMAT_D32_FLOAT), None);
@@ -1982,13 +2447,11 @@ mod tests {
             let cmd: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                 .expect("command list");
-            let fence: ID3D12Fence = device
-                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                .expect("fence");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
             let event = CreateEventW(None, false, false, None).expect("fence event");
             let mut fence_val = 0u64;
 
-            let view_heap = create_view_heap(&device, VIEWS_PER_SLOT * 4).expect("view heap");
+            let view_heap = create_view_heap(&device, VIEWS_PER_SLOT * 6).expect("view heap");
 
             fn make_buffer(
                 device: &ID3D12Device,
@@ -2081,12 +2544,14 @@ mod tests {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: unsafe { std::mem::transmute_copy(res) },
-                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: before,
-                            StateAfter: after,
-                        }),
+                        Transition: std::mem::ManuallyDrop::new(
+                            D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: unsafe { std::mem::transmute_copy(res) },
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: before,
+                                StateAfter: after,
+                            },
+                        ),
                     },
                 };
                 unsafe { cmd.ResourceBarrier(&[barrier]) };
@@ -2102,7 +2567,8 @@ mod tests {
                 rows: &[u8],
             ) -> (ID3D12Resource, ID3D12Resource) {
                 let tex = make_tex2d(device, w, h, format, false, D3D12_RESOURCE_STATE_COPY_DEST);
-                let pitch = (w as usize * bpp).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+                let pitch = (w as usize * bpp)
+                    .next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
                 let total = pitch * h as usize;
                 let upload = make_buffer(
                     device,
@@ -2125,7 +2591,9 @@ mod tests {
                     let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&tex),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
                     };
                     let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&upload),
@@ -2154,7 +2622,10 @@ mod tests {
                 (tex, upload)
             }
 
-            fn srv_2d(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+            fn srv_2d_plane(
+                format: DXGI_FORMAT,
+                plane_slice: u32,
+            ) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                 D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -2162,10 +2633,15 @@ mod tests {
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_SRV {
                             MipLevels: 1,
+                            PlaneSlice: plane_slice,
                             ..Default::default()
                         },
                     },
                 }
+            }
+
+            fn srv_2d(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+                srv_2d_plane(format, 0)
             }
 
             fn uav_2d(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -2193,7 +2669,8 @@ mod tests {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 );
-                let pitch = (w as usize * bpp).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+                let pitch = (w as usize * bpp)
+                    .next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
                 let rb = make_buffer(
                     device,
                     D3D12_HEAP_TYPE_READBACK,
@@ -2220,7 +2697,9 @@ mod tests {
                     let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(tex),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
                     };
                     cmd.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
                 }
@@ -2229,16 +2708,18 @@ mod tests {
 
             // =========================================================================
             // CASE 1: Full-Res (4x4) 1-Tap Raw Scatter CS:
-            //   - (0,0): valid ray, finite radiance (1.5, 2.5, 3.5, 1.0), hit 7.25 -> copied 1:1
-            //   - (1,0): (giFlags & 4) == 0 -> masked to (0, 0, 0, 0) & hit -1
+            //   - (0,0): reflective stencil (`1 != 0 && (1 & 4) == 0`), valid ray, radiance (1.5, 2.5, 3.5, 1.0), hit 7.25 -> copied 1:1
+            //   - (1,0): bit 2 set (`(6 & 4) != 0`) -> masked to (0, 0, 0, 0) & hit -1
             //   - (2,0): NOT_TRACED bit 29 set -> masked to (0, 0, 0, 0) & hit -1
             //   - (3,0): ray_info == 0xFFFF_FFFF -> masked to (0, 0, 0, 0) & hit -1
             //   - (0,1): valid ray with [NaN, +Inf, -Inf, 4.0] & NaN hit -> sanitized to [0, 0, 0, 4.0] & hit 0
+            //   - (1,1): sky stencil (`0`) -> masked to (0, 0, 0, 0) & hit -1
             // =========================================================================
             let mut depth_1 = vec![0.5f32; 16];
             depth_1[0] = 0.8;
-            let mut flags_1 = vec![4u32; 16];
-            flags_1[1] = 3u32; // bit 2 clear!
+            let mut flags_1 = vec![2u32; 16]; // active reflective opaque stencil (`!= 0 && (& 4) == 0`)
+            flags_1[1] = 6u32; // bit 2 set -> excluded!
+            flags_1[5] = 0u32; // sky (`0`) -> excluded!
             let mut ray_1 = vec![0x8000_0123u32; 16];
             ray_1[2] = 1u32 << 29; // NOT_TRACED!
             ray_1[3] = 0xFFFF_FFFFu32; // no ray!
@@ -2262,13 +2743,67 @@ mod tests {
                 std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s))
             };
 
-            let (t_depth_1, _u0) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_FLOAT, 4, as_bytes_f32(&depth_1));
-            let (t_flags_1, _u1) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_UINT, 4, as_bytes_u32(&flags_1));
-            let (t_ray_1, _u2) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_UINT, 4, as_bytes_u32(&ray_1));
-            let (t_hit_1, _u3) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_FLOAT, 4, as_bytes_f32(&hit_1));
-            let (t_rad_1, _u4) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, as_bytes_f32x4(&rad_1));
-            let t_out_rad_1 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            let t_out_hit_1 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let (t_depth_1, _u0) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                as_bytes_f32(&depth_1),
+            );
+            let (t_flags_1, _u1) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                as_bytes_u32(&flags_1),
+            );
+            let (t_ray_1, _u2) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                as_bytes_u32(&ray_1),
+            );
+            let (t_hit_1, _u3) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                as_bytes_f32(&hit_1),
+            );
+            let (t_rad_1, _u4) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+                as_bytes_f32x4(&rad_1),
+            );
+            let t_out_rad_1 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_out_hit_1 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
 
             record_raw_scatter_cmd(
                 &device,
@@ -2289,10 +2824,20 @@ mod tests {
                     ray_extent: (4, 4),
                     hit_mode: 2,
                     is_half_res: false,
+                    gi_channel_y: false,
                 },
             );
-            let (rb_rad_1, pitch_rad_1) = readback_tex2d(&device, &cmd, &t_out_rad_1, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
-            let (rb_hit_1, pitch_hit_1) = readback_tex2d(&device, &cmd, &t_out_hit_1, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
+            let (rb_rad_1, pitch_rad_1) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_out_rad_1,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_hit_1, pitch_hit_1) =
+                readback_tex2d(&device, &cmd, &t_out_hit_1, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
 
             // =========================================================================
             // CASE 2: Half-Res (4x4 raw -> 8x8 out) 2x2 Nearest-Depth Pick (ZERO BLUR):
@@ -2320,8 +2865,9 @@ mod tests {
                 }
             }
 
-            let mut flags_2 = vec![4u32; 64];
-            flags_2[7] = 0u32; // `(7, 0)` has `(giFlags & 4) == 0` -> must output 0!
+            let mut flags_2 = vec![1u32; 64];
+            flags_2[7] = 0u32; // `(7, 0)` has `giFlags == 0` -> must output 0!
+            flags_2[6] = 4u32; // `(6, 0)` has `(giFlags & 4) != 0` -> must output 0!
 
             let mut ray_2 = vec![0x8000_0001u32; 16];
             ray_2[2 * 4 + 0] = 1u32 << 29; // `q = (0, 2)` is NOT_TRACED!
@@ -2333,14 +2879,68 @@ mod tests {
             rad_2[2 * 4 + 0] = [999.0, 999.0, 999.0, 1.0]; // q = (0, 2) NOT_TRACED
             rad_2[2 * 4 + 1] = [0.0, 0.0, 30.0, 1.0]; // q = (1, 2) valid neighbor
 
-            let (t_depth_2, _u5) = upload_tex2d(&device, &cmd, 8, 8, DXGI_FORMAT_R32_FLOAT, 4, as_bytes_f32(&depth_2));
-            let (t_flags_2, _u6) = upload_tex2d(&device, &cmd, 8, 8, DXGI_FORMAT_R32_UINT, 4, as_bytes_u32(&flags_2));
-            let (t_ray_2, _u7) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_UINT, 4, as_bytes_u32(&ray_2));
-            let (t_hit_2, _u8) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32_FLOAT, 4, as_bytes_f32(&hit_2));
-            let (t_rad_2, _u9) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, as_bytes_f32x4(&rad_2));
-            let t_out_rad_2 = make_tex2d(&device, 8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let (t_depth_2, _u5) = upload_tex2d(
+                &device,
+                &cmd,
+                8,
+                8,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                as_bytes_f32(&depth_2),
+            );
+            let (t_flags_2, _u6) = upload_tex2d(
+                &device,
+                &cmd,
+                8,
+                8,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                as_bytes_u32(&flags_2),
+            );
+            let (t_ray_2, _u7) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                as_bytes_u32(&ray_2),
+            );
+            let (t_hit_2, _u8) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                as_bytes_f32(&hit_2),
+            );
+            let (t_rad_2, _u9) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+                as_bytes_f32x4(&rad_2),
+            );
+            let t_out_rad_2 = make_tex2d(
+                &device,
+                8,
+                8,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
             // Half-res texel-rate `dw=80` hit UAV (`4x4` float UAV while `out_radiance` is `8x8`!):
-            let t_out_hit_2 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let t_out_hit_2 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
 
             record_raw_scatter_cmd(
                 &device,
@@ -2361,28 +2961,70 @@ mod tests {
                     ray_extent: (4, 4),
                     hit_mode: 1,
                     is_half_res: true,
+                    gi_channel_y: false,
                 },
             );
-            let (rb_rad_2, pitch_rad_2) = readback_tex2d(&device, &cmd, &t_out_rad_2, 8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
-            let (rb_hit_2, pitch_hit_2) = readback_tex2d(&device, &cmd, &t_out_hit_2, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
+            let (rb_rad_2, pitch_rad_2) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_out_rad_2,
+                8,
+                8,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_hit_2, pitch_hit_2) =
+                readback_tex2d(&device, &cmd, &t_out_hit_2, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
 
             // =========================================================================
             // CASE 3: 1-Tap Temporal Passthrough CS (4x4):
-            //   Writes un-blurred `traced` into `written` + `history` + uint RGB9E5 `packed_output`,
-            //   zeroing `(giFlags & 4) == 0` and sanitizing NaN/Inf.
+            //   Writes un-blurred `traced` into `written` + `history` + uint RGB9E5 `packed_output`
+            //   where `gi != 0 && (gi & 4) == 0`, leaving `gi == 0 || (gi & 4) != 0` untouched,
+            //   and sanitizing NaN/Inf.
             // =========================================================================
-            let mut flags_3 = vec![4u8; 16];
-            flags_3[1] = 2u8; // bit 2 clear on R8_UINT giFlags!
+            let mut flags_3 = vec![2u8; 16];
+            flags_3[1] = 4u8; // bit 2 set -> excluded!
+            flags_3[3] = 0u8; // sky (`0`) -> excluded!
             let mut traced_3 = vec![[0.5f32, 1.0, 2.0, 1.0]; 16];
             traced_3[0] = [4.0, 2.0, 1.0, 1.0];
             traced_3[1] = [50.0, 50.0, 50.0, 1.0];
             traced_3[2] = [f32::NAN, 3.0, f32::INFINITY, 1.0];
 
-            let (t_flags_3, _u10) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R8_UINT, 1, &flags_3);
-            let (t_traced_3, _u11) = upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, as_bytes_f32x4(&traced_3));
-            let t_written_3 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            let t_history_3 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            let t_packed_u_3 = make_tex2d(&device, 4, 4, DXGI_FORMAT_R32_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let (t_flags_3, _u10) =
+                upload_tex2d(&device, &cmd, 4, 4, DXGI_FORMAT_R8_UINT, 1, &flags_3);
+            let (t_traced_3, _u11) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+                as_bytes_f32x4(&traced_3),
+            );
+            let t_written_3 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_history_3 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_packed_u_3 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
 
             record_temporal_passthrough_cmd(
                 &device,
@@ -2393,7 +3035,7 @@ mod tests {
                 &TemporalPassthroughBind {
                     gi_flags: (&t_flags_3, &srv_2d(DXGI_FORMAT_R8_UINT)),
                     traced: (&t_traced_3, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
-                    out_written: (&t_written_3, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_written: Some((&t_written_3, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT))),
                     out_history: Some((&t_history_3, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT))),
                     out_packed_f: None,
                     out_packed_u: Some((&t_packed_u_3, &uav_2d(DXGI_FORMAT_R32_UINT))),
@@ -2402,9 +3044,357 @@ mod tests {
                     flags: FLAG_WRITE_HISTORY | FLAG_PACKED_RGB9E5,
                 },
             );
-            let (rb_written_3, pitch_written_3) = readback_tex2d(&device, &cmd, &t_written_3, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
-            let (rb_history_3, pitch_history_3) = readback_tex2d(&device, &cmd, &t_history_3, 4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
-            let (rb_packed_3, pitch_packed_3) = readback_tex2d(&device, &cmd, &t_packed_u_3, 4, 4, DXGI_FORMAT_R32_UINT, 4);
+            let (rb_written_3, pitch_written_3) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_written_3,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_history_3, pitch_history_3) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_history_3,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_packed_3, pitch_packed_3) =
+                readback_tex2d(&device, &cmd, &t_packed_u_3, 4, 4, DXGI_FORMAT_R32_UINT, 4);
+
+            // =========================================================================
+            // CASE 4 & CASE 5: Planar `DXGI_FORMAT_R32G8X24_TYPELESS` Depth-Stencil
+            // Stencil-Plane `gi_flags` (`DXGI_FORMAT_X32_TYPELESS_G8X24_UINT`,
+            // `PlaneSlice = 1`, `.y` channel) on BOTH `RAW_SCATTER_HLSL` and
+            // `TEMPORAL_PASSTHROUGH_HLSL`!
+            //   - Stencil plane Formats MUST be rejected for UAVs by `resolve_uav_format`.
+            //   - Left half (`x = 0..2`) cleared to `stencil = 2` (`!= 0 && (& 4) == 0` -> active).
+            //   - Right half (`x = 2..4`) cleared to `stencil = 4` (bit 2 set -> masked).
+            // =========================================================================
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT.0 as u32,
+                    &[],
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    0,
+                    &[],
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_uav_format(
+                    &device,
+                    DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    0,
+                    &[],
+                ),
+                None
+            );
+
+            let ds_depth_fmt = resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Float,
+            )
+            .expect("depth plane 0 SRV format");
+            let ds_stencil_fmt = resolve_srv_format(
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+                &[],
+                ChannelClass::Uint,
+            )
+            .expect("stencil plane 1 SRV format");
+            assert_eq!(ds_stencil_fmt, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
+            assert!(is_stencil_srv_format(ds_stencil_fmt));
+
+            let dsv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    ..Default::default()
+                })
+                .expect("DSV heap");
+            let clear_val = D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                Anonymous: D3D12_CLEAR_VALUE_0 {
+                    DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
+                        Depth: 0.75,
+                        Stencil: 4,
+                    },
+                },
+            };
+            let mut ds_tex_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4,
+                        Height: 4,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    Some(&clear_val),
+                    &mut ds_tex_opt,
+                )
+                .expect("planar R32G8X24_TYPELESS depth-stencil");
+            let ds_tex = ds_tex_opt.unwrap();
+            let dsv_handle = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateDepthStencilView(
+                &ds_tex,
+                Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                    },
+                }),
+                dsv_handle,
+            );
+            let left_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 4,
+            };
+            let right_rect = windows::Win32::Foundation::RECT {
+                left: 2,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            };
+            cmd.ClearDepthStencilView(
+                dsv_handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.75,
+                2,
+                Some(&[left_rect]),
+            );
+            cmd.ClearDepthStencilView(
+                dsv_handle,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.75,
+                4,
+                Some(&[right_rect]),
+            );
+            transition(
+                &cmd,
+                &ds_tex,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+
+            let ray_all_valid = vec![0x8000_0001u32; 16];
+            let hit_stencil = vec![9.5f32; 16];
+            let rad_stencil = vec![[3.0f32, 6.0, 9.0, 1.0]; 16];
+            let (t_ray_4, _u12) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                as_bytes_u32(&ray_all_valid),
+            );
+            let (t_hit_4, _u13) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                as_bytes_f32(&hit_stencil),
+            );
+            let (t_rad_4, _u14) = upload_tex2d(
+                &device,
+                &cmd,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+                as_bytes_f32x4(&rad_stencil),
+            );
+            let t_out_rad_4 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_out_hit_4 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+
+            record_raw_scatter_cmd(
+                &device,
+                &cmd,
+                &passes.raw_scatter,
+                &view_heap,
+                3,
+                &RawScatterBind {
+                    hw_depth: (&ds_tex, &srv_2d_plane(ds_depth_fmt, 0)),
+                    gi_flags: (&ds_tex, &srv_2d_plane(ds_stencil_fmt, 1)),
+                    ray_info: (&t_ray_4, &srv_2d(DXGI_FORMAT_R32_UINT)),
+                    raw_hit: (&t_hit_4, &srv_2d(DXGI_FORMAT_R32_FLOAT)),
+                    raw_radiance: (&t_rad_4, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_radiance: (&t_out_rad_4, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_hit: Some((&t_out_hit_4, &uav_2d(DXGI_FORMAT_R32_FLOAT))),
+                    out_extent: (4, 4),
+                    raw_extent: (4, 4),
+                    ray_extent: (4, 4),
+                    hit_mode: 2,
+                    is_half_res: false,
+                    gi_channel_y: true,
+                },
+            );
+            let (rb_rad_4, pitch_rad_4) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_out_rad_4,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_hit_4, pitch_hit_4) =
+                readback_tex2d(&device, &cmd, &t_out_hit_4, 4, 4, DXGI_FORMAT_R32_FLOAT, 4);
+
+            let t_written_5 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_history_5 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let t_packed_u_5 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+
+            let t_packed_only_6 = make_tex2d(
+                &device,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                true,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+
+            record_temporal_passthrough_cmd(
+                &device,
+                &cmd,
+                &passes.temporal_passthrough,
+                &view_heap,
+                4,
+                &TemporalPassthroughBind {
+                    gi_flags: (&ds_tex, &srv_2d_plane(ds_stencil_fmt, 1)),
+                    traced: (&t_rad_4, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_written: Some((&t_written_5, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT))),
+                    out_history: Some((&t_history_5, &uav_2d(DXGI_FORMAT_R32G32B32A32_FLOAT))),
+                    out_packed_f: None,
+                    out_packed_u: Some((&t_packed_u_5, &uav_2d(DXGI_FORMAT_R32_UINT))),
+                    out_extent: (4, 4),
+                    traced_extent: (4, 4),
+                    flags: FLAG_WRITE_HISTORY | FLAG_PACKED_RGB9E5 | FLAG_GI_CHANNEL_Y,
+                },
+            );
+            record_temporal_passthrough_cmd(
+                &device,
+                &cmd,
+                &passes.temporal_passthrough,
+                &view_heap,
+                5,
+                &TemporalPassthroughBind {
+                    gi_flags: (&ds_tex, &srv_2d_plane(ds_stencil_fmt, 1)),
+                    traced: (&t_rad_4, &srv_2d(DXGI_FORMAT_R32G32B32A32_FLOAT)),
+                    out_written: None,
+                    out_history: None,
+                    out_packed_f: None,
+                    out_packed_u: Some((&t_packed_only_6, &uav_2d(DXGI_FORMAT_R32_UINT))),
+                    out_extent: (4, 4),
+                    traced_extent: (4, 4),
+                    flags: FLAG_SKIP_WRITTEN | FLAG_PACKED_RGB9E5 | FLAG_GI_CHANNEL_Y,
+                },
+            );
+            let (rb_written_5, pitch_written_5) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_written_5,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_history_5, pitch_history_5) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_history_5,
+                4,
+                4,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+            );
+            let (rb_packed_5, pitch_packed_5) =
+                readback_tex2d(&device, &cmd, &t_packed_u_5, 4, 4, DXGI_FORMAT_R32_UINT, 4);
+            let (rb_packed_6, pitch_packed_6) = readback_tex2d(
+                &device,
+                &cmd,
+                &t_packed_only_6,
+                4,
+                4,
+                DXGI_FORMAT_R32_UINT,
+                4,
+            );
 
             cmd.Close().expect("close command list");
             let submitted: ID3D12CommandList = cmd.cast().unwrap();
@@ -2412,62 +3402,199 @@ mod tests {
             fence_val += 1;
             queue.Signal(&fence, fence_val).expect("signal fence");
             if fence.GetCompletedValue() < fence_val {
-                fence.SetEventOnCompletion(fence_val, event).expect("fence wait setup");
+                fence
+                    .SetEventOnCompletion(fence_val, event)
+                    .expect("fence wait setup");
                 WaitForSingleObject(event, INFINITE);
             }
 
             let read_f32x4 = |rb: &ID3D12Resource, pitch: usize, x: usize, y: usize| -> [f32; 4] {
                 let mut ptr = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut ptr)).expect("map readback");
-                let val = ptr.cast::<u8>().add(y * pitch + x * 16).cast::<[f32; 4]>().read_unaligned();
+                let val = ptr
+                    .cast::<u8>()
+                    .add(y * pitch + x * 16)
+                    .cast::<[f32; 4]>()
+                    .read_unaligned();
                 rb.Unmap(0, None);
                 val
             };
             let read_f32 = |rb: &ID3D12Resource, pitch: usize, x: usize, y: usize| -> f32 {
                 let mut ptr = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut ptr)).expect("map readback");
-                let val = ptr.cast::<u8>().add(y * pitch + x * 4).cast::<f32>().read_unaligned();
+                let val = ptr
+                    .cast::<u8>()
+                    .add(y * pitch + x * 4)
+                    .cast::<f32>()
+                    .read_unaligned();
                 rb.Unmap(0, None);
                 val
             };
             let read_u32 = |rb: &ID3D12Resource, pitch: usize, x: usize, y: usize| -> u32 {
                 let mut ptr = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut ptr)).expect("map readback");
-                let val = ptr.cast::<u8>().add(y * pitch + x * 4).cast::<u32>().read_unaligned();
+                let val = ptr
+                    .cast::<u8>()
+                    .add(y * pitch + x * 4)
+                    .cast::<u32>()
+                    .read_unaligned();
                 rb.Unmap(0, None);
                 val
             };
 
             // Verify Case 1 (Full-Res 1:1 + masking + NaN/Inf sanitization).
-            assert_eq!(read_f32x4(&rb_rad_1, pitch_rad_1, 0, 0), [1.5, 2.5, 3.5, 1.0]);
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 0, 0),
+                [1.5, 2.5, 3.5, 1.0]
+            );
             assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 0, 0), 7.25);
-            assert_eq!(read_f32x4(&rb_rad_1, pitch_rad_1, 1, 0), [0.0; 4], "giFlags bit 2 clear");
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 1, 0),
+                [0.0; 4],
+                "giFlags bit 2 set excluded"
+            );
             assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 1, 0), -1.0);
-            assert_eq!(read_f32x4(&rb_rad_1, pitch_rad_1, 2, 0), [0.0; 4], "NOT_TRACED bit 29");
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 1, 1),
+                [0.0; 4],
+                "giFlags == 0 sky excluded"
+            );
+            assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 1, 1), -1.0);
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 2, 0),
+                [0.0; 4],
+                "NOT_TRACED bit 29"
+            );
             assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 2, 0), -1.0);
-            assert_eq!(read_f32x4(&rb_rad_1, pitch_rad_1, 3, 0), [0.0; 4], "0xFFFFFFFF no ray");
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 3, 0),
+                [0.0; 4],
+                "0xFFFFFFFF no ray"
+            );
             assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 3, 0), -1.0);
-            assert_eq!(read_f32x4(&rb_rad_1, pitch_rad_1, 0, 1), [0.0, 0.0, 0.0, 4.0], "NaN/Inf sanitized");
-            assert_eq!(read_f32(&rb_hit_1, pitch_hit_1, 0, 1), 0.0, "NaN hit sanitized");
+            assert_eq!(
+                read_f32x4(&rb_rad_1, pitch_rad_1, 0, 1),
+                [0.0, 0.0, 0.0, 4.0],
+                "NaN/Inf sanitized"
+            );
+            assert_eq!(
+                read_f32(&rb_hit_1, pitch_hit_1, 0, 1),
+                0.0,
+                "NaN hit sanitized"
+            );
 
             // Verify Case 2 (Half-Res 2x2 nearest-depth pick with ZERO spatial blur).
-            assert_eq!(read_f32x4(&rb_rad_2, pitch_rad_2, 0, 0), [10.0, 0.0, 0.0, 1.0], "background pixel keeps q=(0,0)");
-            assert_eq!(read_f32x4(&rb_rad_2, pitch_rad_2, 1, 0), [0.0, 20.0, 0.0, 1.0], "edge pixel picks foreground q=(1,0) with zero blur");
-            assert_eq!(read_f32x4(&rb_rad_2, pitch_rad_2, 2, 0), [0.0, 20.0, 0.0, 1.0], "foreground pixel keeps q=(1,0)");
-            assert_eq!(read_f32x4(&rb_rad_2, pitch_rad_2, 1, 4), [0.0, 0.0, 30.0, 1.0], "skips NOT_TRACED q=(0,2) and picks valid q=(1,2)");
-            assert_eq!(read_f32x4(&rb_rad_2, pitch_rad_2, 7, 0), [0.0; 4], "giFlags bit 2 clear at half-res");
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 0, 0),
+                [10.0, 0.0, 0.0, 1.0],
+                "background pixel keeps q=(0,0)"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 1, 0),
+                [0.0, 20.0, 0.0, 1.0],
+                "edge pixel picks foreground q=(1,0) with zero blur"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 2, 0),
+                [0.0, 20.0, 0.0, 1.0],
+                "foreground pixel keeps q=(1,0)"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 1, 4),
+                [0.0, 0.0, 30.0, 1.0],
+                "skips NOT_TRACED q=(0,2) and picks valid q=(1,2)"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 6, 0),
+                [0.0; 4],
+                "giFlags bit 2 set excluded at half-res"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_2, pitch_rad_2, 7, 0),
+                [0.0; 4],
+                "giFlags == 0 excluded at half-res"
+            );
             assert_eq!(read_f32(&rb_hit_2, pitch_hit_2, 0, 0), 3.5);
-            assert_eq!(read_f32(&rb_hit_2, pitch_hit_2, 0, 2), -1.0, "NOT_TRACED half-res hit output");
+            assert_eq!(
+                read_f32(&rb_hit_2, pitch_hit_2, 0, 2),
+                -1.0,
+                "NOT_TRACED half-res hit output"
+            );
 
             // Verify Case 3 (1-Tap Temporal Passthrough CS into written + history + RGB9E5 uint packed).
-            assert_eq!(read_f32x4(&rb_written_3, pitch_written_3, 0, 0), [4.0, 2.0, 1.0, 1.0]);
-            assert_eq!(read_f32x4(&rb_history_3, pitch_history_3, 0, 0), [4.0, 2.0, 1.0, 1.0]);
+            assert_eq!(
+                read_f32x4(&rb_written_3, pitch_written_3, 0, 0),
+                [4.0, 2.0, 1.0, 1.0]
+            );
+            assert_eq!(
+                read_f32x4(&rb_history_3, pitch_history_3, 0, 0),
+                [4.0, 2.0, 1.0, 1.0]
+            );
             assert_ne!(read_u32(&rb_packed_3, pitch_packed_3, 0, 0), 0);
             assert_eq!(read_f32x4(&rb_written_3, pitch_written_3, 1, 0), [0.0; 4]);
             assert_eq!(read_f32x4(&rb_history_3, pitch_history_3, 1, 0), [0.0; 4]);
             assert_eq!(read_u32(&rb_packed_3, pitch_packed_3, 1, 0), 0);
-            assert_eq!(read_f32x4(&rb_written_3, pitch_written_3, 2, 0), [0.0, 3.0, 0.0, 1.0]);
-            assert_eq!(read_f32x4(&rb_history_3, pitch_history_3, 2, 0), [0.0, 3.0, 0.0, 1.0]);
+            assert_eq!(read_f32x4(&rb_written_3, pitch_written_3, 3, 0), [0.0; 4]);
+            assert_eq!(read_u32(&rb_packed_3, pitch_packed_3, 3, 0), 0);
+            assert_eq!(
+                read_f32x4(&rb_written_3, pitch_written_3, 2, 0),
+                [0.0, 3.0, 0.0, 1.0]
+            );
+            assert_eq!(
+                read_f32x4(&rb_history_3, pitch_history_3, 2, 0),
+                [0.0, 3.0, 0.0, 1.0]
+            );
+
+            // Verify Case 4 (`RAW_SCATTER_HLSL` reading `X32_TYPELESS_G8X24_UINT` PlaneSlice=1 `.y`).
+            assert_eq!(
+                read_f32x4(&rb_rad_4, pitch_rad_4, 0, 0),
+                [3.0, 6.0, 9.0, 1.0]
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_4, pitch_rad_4, 1, 3),
+                [3.0, 6.0, 9.0, 1.0]
+            );
+            assert_eq!(read_f32(&rb_hit_4, pitch_hit_4, 0, 0), 9.5);
+            assert_eq!(
+                read_f32x4(&rb_rad_4, pitch_rad_4, 2, 0),
+                [0.0; 4],
+                "stencil=2 bit 2 clear"
+            );
+            assert_eq!(
+                read_f32x4(&rb_rad_4, pitch_rad_4, 3, 2),
+                [0.0; 4],
+                "stencil=2 bit 2 clear"
+            );
+            assert_eq!(read_f32(&rb_hit_4, pitch_hit_4, 2, 0), -1.0);
+
+            // Verify Case 5 (`TEMPORAL_PASSTHROUGH_HLSL` reading `X32_TYPELESS_G8X24_UINT` PlaneSlice=1 `.y`).
+            assert_eq!(
+                read_f32x4(&rb_written_5, pitch_written_5, 0, 0),
+                [3.0, 6.0, 9.0, 1.0]
+            );
+            assert_eq!(
+                read_f32x4(&rb_history_5, pitch_history_5, 1, 2),
+                [3.0, 6.0, 9.0, 1.0]
+            );
+            assert_ne!(read_u32(&rb_packed_5, pitch_packed_5, 0, 0), 0);
+            assert_eq!(read_f32x4(&rb_written_5, pitch_written_5, 2, 0), [0.0; 4]);
+            assert_eq!(read_f32x4(&rb_history_5, pitch_history_5, 3, 1), [0.0; 4]);
+            assert_eq!(read_u32(&rb_packed_5, pitch_packed_5, 2, 0), 0);
+
+            // Verify Case 6 (Packed-only `out_written == None` `R32_UINT` RGB9E5 output).
+            let e5_only_left = read_u32(&rb_packed_6, pitch_packed_6, 0, 0);
+            let e5_only_right = read_u32(&rb_packed_6, pitch_packed_6, 2, 0);
+            assert_eq!(e5_only_right, 0);
+            let e5_exp = ((e5_only_left >> 27) & 0x1f) as i32;
+            let e5_scale = 2.0f32.powi(e5_exp - 15 - 9);
+            assert_eq!(
+                [
+                    (e5_only_left & 0x1ff) as f32 * e5_scale,
+                    ((e5_only_left >> 9) & 0x1ff) as f32 * e5_scale,
+                    ((e5_only_left >> 18) & 0x1ff) as f32 * e5_scale,
+                ],
+                [3.0, 6.0, 9.0]
+            );
 
             // Assert zero D3D12 debug layer errors or warnings if Graphics Tools are installed.
             if let Some(iq) = &info_queue {
