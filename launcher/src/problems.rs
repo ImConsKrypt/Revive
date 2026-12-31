@@ -235,11 +235,12 @@ pub static FIXES: &[Fix] = &[
         key: "clamp_indirect",
         symptom: "Sanitize GPU indirect draw & dispatch counts (NVIDIA crash guard)",
         help: "Copies and sanitizes GPU ExecuteIndirect draw, mesh and counted dispatch arguments in device \
-               scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). \"All \
-               dispatches\" also clamps single uncounted compute dispatches.",
+               scratch memory so unfilled sentinel records cannot halt NVIDIA GPUs (0x887A0006). Can cost a lot \
+               of frame rate, so it is off unless you turn it on. \"All dispatches\" also clamps single \
+               uncounted compute dispatches.",
         env: "REVIVE_CLAMP_INDIRECT",
         choices: &[("on", "1"), ("all dispatches", "all"), ("off", "0")],
-        default: "auto (NVIDIA on)",
+        default: "off",
         expert: true,
         rebuild: false,
     },
