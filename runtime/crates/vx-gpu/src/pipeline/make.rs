@@ -104,8 +104,7 @@ pub(crate) struct Pending {
     given_up: AtomicBool,
     /// Whether this pipeline's current queue membership is counted in [`HOLD_WAITING`].
     counts_for_hold: AtomicBool,
-    /// Its share of the work the title is held for ([`work`]), until it is
-    /// made, and whether that was counted: once.
+    /// Its share of the work before play ([`work`]), until it is made, and whether that was counted: once.
     work: AtomicU64,
     planned: AtomicBool,
     /// Handed to the lane made in play ([`defer_to_play`]): once.
@@ -2601,6 +2600,12 @@ pub(crate) fn world_built() -> bool {
     PHASES_DONE.load(Ordering::Relaxed) || !PHASES_HOOKED.load(Ordering::Relaxed)
 }
 
+/// Whether the title is held at its menu or loads its world, not in play: a
+/// first start makes the world's pipelines only then ([`listed`]).
+fn before_play() -> bool {
+    HOLD.load(Ordering::Relaxed) || !world_built()
+}
+
 /// With pipelines waiting and none made for this long, the title is held for
 /// them no more ([`progress`], [`wait_until_all_made`]): prevents an infinite
 /// hang at the menu if a worker stalls.
@@ -2805,6 +2810,8 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    // The next batch has a pace of its own.
+                    (time_left, said) = (TimeLeft::new(), Shown::Estimating);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2813,9 +2820,9 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            // The time left is the held build's alone: a batch in play is over before it is known.
+            // Not told in play, once the title's world is built.
             let (work_done, work_left) = work::counts();
-            let left = hold.then(|| time_left.update(Instant::now(), work_done, work_left));
+            let left = before_play().then(|| time_left.update(Instant::now(), work_done, work_left));
             if let Some(now) = left.filter(|&now| now != said) {
                 said = now;
                 tracing::info!(made, of, work_done, work_left, time_left = ?now, "pipelines: the time left shown");
@@ -2838,7 +2845,7 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, a bar under it and, for the held build,
+/// The progress panel: the count, a bar under it and, before play,
 /// the time left in the middle under the bar, the panel widened for a
 /// title longer than the English one ([`crate::overlay::Panel::fit`]).
 fn progress_panel(made: u64, of: u64, loading_cache: bool, left: Option<Shown>) -> crate::overlay::Panel {

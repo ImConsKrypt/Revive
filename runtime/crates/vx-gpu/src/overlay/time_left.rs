@@ -1,5 +1,5 @@
-//! How long the pipelines made while the title is held at the start still take, for their progress
-//! panel: rounded to minutes, and steady rather than exact.
+//! How long the pipelines made before play (at the menu, and while the world loads) still take, for
+//! their progress panel: rounded to minutes, and steady rather than exact.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -174,14 +174,15 @@ mod tests {
         }
     }
 
-    /// Two whole compiles as they went (second, thousandths of the work done, by the weights of
-    /// `pipeline::make::work`): a first start, and one with the world's materials. By the number of
-    /// pipelines the first was told as up to 655 minutes.
+    /// Whole compiles as they went (second, thousandths of the work done, by the weights of
+    /// `pipeline::make::work`): a first start, its world's load, and one of
+    /// both at once. By the number of pipelines the first was told as up to 655 minutes.
     #[test]
     fn real_compiles_are_told_about_right() {
         const FIRST: &[(u32, u32)] = &[(0, 0), (30, 55), (45, 103), (61, 134), (76, 161), (91, 180), (106, 199), (121, 208), (137, 239), (152, 260), (167, 290), (182, 342), (197, 368), (212, 393), (227, 419), (243, 447), (258, 474), (273, 499), (288, 528), (303, 555), (318, 581), (334, 606), (349, 634), (364, 657), (379, 690), (394, 715), (409, 753), (424, 778), (439, 804), (455, 849), (470, 875), (485, 906), (500, 933), (515, 981), (527, 1000)];
         const LONG: &[(u32, u32)] = &[(0, 0), (170, 165), (186, 168), (201, 173), (216, 283), (231, 301), (246, 316), (261, 333), (277, 350), (292, 372), (307, 389), (322, 393), (337, 399), (352, 403), (368, 419), (383, 424), (398, 432), (413, 441), (428, 460), (443, 460), (459, 483), (474, 519), (489, 544), (504, 561), (519, 569), (534, 573), (550, 579), (565, 591), (580, 608), (595, 622), (610, 636), (625, 642), (641, 654), (656, 666), (671, 682), (686, 692), (701, 703), (716, 717), (732, 732), (747, 744), (762, 756), (777, 768), (792, 781), (807, 796), (823, 809), (838, 819), (853, 831), (868, 844), (883, 857), (898, 872), (913, 886), (929, 899), (944, 913), (959, 924), (974, 938), (989, 947), (1004, 953), (1020, 961), (1023, 1000)];
-        for (name, curve, most) in [("first", FIRST, 2.0), ("long", LONG, 7.0)] {
+        const WORLD: &[(u32, u32)] = &[(0, 0), (10, 7), (25, 45), (40, 62), (55, 89), (70, 119), (85, 147), (100, 178), (115, 213), (131, 240), (146, 268), (161, 309), (176, 334), (191, 364), (206, 397), (221, 432), (236, 464), (252, 496), (267, 527), (282, 558), (297, 592), (312, 623), (327, 653), (342, 683), (357, 710), (372, 741), (387, 771), (402, 810), (418, 839), (433, 872), (448, 903), (463, 938), (478, 958), (493, 976), (508, 990), (516, 1000)];
+        for (name, curve, most) in [("first", FIRST, 2.0), ("world", WORLD, 3.0), ("long", LONG, 7.0)] {
             let (start, end) = (Instant::now(), curve.last().unwrap().0);
             let (mut left, mut off, mut told, mut last) = (TimeLeft::new(), 0.0, 0.0, Shown::Estimating);
             for s in 0..end {

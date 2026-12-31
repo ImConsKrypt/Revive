@@ -1,4 +1,4 @@
-//! How much work the held pipelines are, for the time left on their progress panel
+//! How much work the pipelines made before play are, for the time left on their progress panel
 //! (`crate::overlay::time_left`).
 //!
 //! Their number says nothing of it: at a first start the 2,682 compute pipelines, made first, took
@@ -6,7 +6,7 @@
 //! build, by its size and stage; a pipeline of programs already compiled is nearly free. The weights
 //! below are fitted to three whole compiles on one PC (NVIDIA, 8 workers; 8.6, 8.8 and 17 minutes).
 //! Only their ratios matter: the pace is measured where the build runs.
-use super::{Arc, AtomicU64, FxHashSet, HOLD, Mutex, NOT_QUEUED, Ordering, Pending, stage_keys};
+use super::{Arc, AtomicU64, FxHashSet, Mutex, NOT_QUEUED, Ordering, Pending, before_play, stage_keys};
 
 /// A pipeline of programs already compiled, or whose blob is on disk.
 const PIPELINE: u64 = 150;
@@ -43,9 +43,9 @@ fn weigh(p: &Pending, seen: &mut FxHashSet<usize>, on_disk: bool) -> u64 {
     PIPELINE + programs + if mesh { MESH_PIPELINE } else { 0 }
 }
 
-/// Counts `p`'s work, once, while the title is held: before it is queued.
+/// Counts `p`'s work, once, before play ([`before_play`]): before it is queued.
 pub(super) fn plan(p: &Arc<Pending>) {
-    if !HOLD.load(Ordering::Relaxed) || p.planned.swap(true, Ordering::Relaxed) {
+    if !before_play() || p.planned.swap(true, Ordering::Relaxed) {
         return;
     }
     let on_disk = crate::pipeline::manifest::expected_bytes(p.key())
