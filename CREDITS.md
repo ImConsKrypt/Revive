@@ -610,8 +610,9 @@ retains its attribution comment):
   native SSE2 thunk patching and decoded instruction cache on Intel CPUs
   (`REVIVE_PATCH_INSERTQ`, `REVIVE_INSN_CACHE`), parallel EcoQoS-exempt descriptor heap pass
   (`9837a4c`, `REVIVE_PARALLEL_HEAP_PASS`, adapted with normal thread priority and
-  golden-ratio chunk striding), and 256-byte padded D3D12 phone-photo readback row-pitch
-  correction (`5caa26f`).
+  golden-ratio chunk striding), 256-byte padded D3D12 phone-photo readback row-pitch
+  correction (`5caa26f`), and the idea of depth and motion vector copies that take turns for
+  Streamline's frame generation (`35e9f0df`; written anew).
 - **larp-more-better** (`https://github.com/larp-more-better/larp-more-better`,
   GPL-3.0-or-later): full-resolution RT water reflection temporal resolve indirect record
   recovery (`draw/water.rs`) and `256×` `DepthBias` scaling for `D16_UNORM_S8_UINT` hosted as

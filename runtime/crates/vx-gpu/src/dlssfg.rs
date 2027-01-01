@@ -1027,7 +1027,12 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The copies kept in turn while Streamline generates: it may still read a
+/// frame's depth and motion vectors after that frame's present returned, so the
+/// next frame must not write over them. Every other generator keeps one pair.
+const STREAMLINE_COPIES: usize = 3;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted (`None` records a missed upscaler dispatch on that list);
@@ -1100,9 +1105,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let keep = if crate::slfg::live() { STREAMLINE_COPIES } else { 1 };
+    let mut pool = held(&COPIES);
+    if let Some(copies) = next_in_turn(&mut pool, keep, |c| c.made_for == [depth_key, vectors_key]) {
+        return Some(copies);
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -1122,8 +1128,47 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    pool.push(made.clone());
     Some(made)
+}
+
+/// The member of `pool` used longest ago, moved to the end as the newest, once
+/// `keep` of them are there; `None`: one more is to be made and pushed. Members
+/// that do not `fit`, and any past `keep`, are let go of.
+fn next_in_turn<T>(pool: &mut Vec<Arc<T>>, keep: usize, fit: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    pool.retain(|c| fit(c));
+    let over = pool.len().saturating_sub(keep);
+    pool.drain(..over);
+    if pool.len() < keep {
+        return None;
+    }
+    pool.rotate_left(1);
+    pool.last().cloned()
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_copies_take_turns_and_others_keep_one() {
+    let run = |keep: usize, frames: usize| {
+        let mut pool: Vec<Arc<usize>> = Vec::new();
+        let mut made = 0;
+        let used: Vec<usize> = (0..frames)
+            .map(|_| {
+                *next_in_turn(&mut pool, keep, |_| true).unwrap_or_else(|| {
+                    pool.push(Arc::new(made));
+                    made += 1;
+                    pool[pool.len() - 1].clone()
+                })
+            })
+            .collect();
+        (used, made)
+    };
+    assert_eq!(run(1, 4), (vec![0, 0, 0, 0], 1));
+    assert_eq!(run(3, 7), (vec![0, 1, 2, 0, 1, 2, 0], 3));
+    // Another size lets the old ones go; fewer to keep drops the oldest.
+    let mut pool: Vec<Arc<usize>> = (0..3).map(Arc::new).collect();
+    assert_eq!(next_in_turn(&mut pool, 1, |_| true).as_deref(), Some(&2));
+    assert!(next_in_turn(&mut pool, 3, |_| false).is_none() && pool.is_empty());
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -2854,7 +2899,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -4520,7 +4565,9 @@ impl ForStreamline {
             camera_far: self.view.far,
             camera_fov: self.view.fov,
             camera_aspect_ratio: self.view.aspect,
-            motion_vectors_invalid_value: 0.0,
+            // Unset, as Streamline has it: 0 is the real motion of whatever the
+            // camera follows (the player, the car being driven).
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
