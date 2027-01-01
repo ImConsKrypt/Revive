@@ -498,6 +498,35 @@ const tests = {
     await until(() => sets().some(([k, val]) => k === 'sdk:install' && val === 'dlss'), 'clicking row link triggers DLSS 4 install');
     editView = null;
   },
+  async 'the frame generation unlock asks before it downloads'() {
+    calls.length = 0;
+    await openCat('Display');
+    await openCat('Upscaling & frames');
+    ok(!$('[data-key="sdk-item-fg-unlock"]'), 'not offered unless the backend lists it');
+    editView = (v) => {
+      v.sdk_downloads.bundles.push({
+        kind: 'fg-unlock', name: 'MFG Unlocker', version: 'v1.8.2', features: 'Unofficial mod',
+        install_label: 'Install MFG Unlocker', upscaler: true, relevant: true, installed: false, can_install: true,
+        confirm: { title: 'Install the unlock?', text: 'An unofficial mod.', yes: 'Download and install' },
+      });
+      return v;
+    };
+    const install = async (answer) => {
+      await openCat('Display');
+      await openCat('Upscaling & frames');
+      (await until(() => $('[data-key="sdk-item-fg-unlock"] [data-act="sdk-install"]'), 'Install')).click();
+      const box = await until(() => document.querySelector('[role="alertdialog"]'), 'the question');
+      ok(box.textContent.includes('An unofficial mod.'), 'says what it is');
+      box.querySelector(`[data-act="${answer}"]`).click();
+      await until(() => !document.querySelector('[role="alertdialog"]'), 'the question goes');
+    };
+    await install('no');
+    await sleep(100);
+    ok(!sets().some(([k]) => k === 'sdk:install'), 'nothing is downloaded without a yes');
+    await install('yes');
+    await until(() => sets().some(([k, val]) => k === 'sdk:install' && val === 'fg-unlock'), 'downloads after a yes');
+    editView = null;
+  },
   async 'mesh draws and native TAA change only their own startup setting'() {
     calls.length = 0;
     for (const [category, key, values, choice] of [

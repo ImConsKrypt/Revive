@@ -396,6 +396,10 @@ export function mount(el, api, opts = {}) {
       case 'w-add': return set('h:hud_widgets', [...hudList(), d.w].join(','));
       case 'w-preset': return set('h:hud_widgets', d.list);
       case 'sdk-install':
+        {
+          const ask = v.sdk_downloads?.bundles?.find((b) => b.kind === d.kind)?.confirm;
+          if (ask && !await api.confirm({ title: t(ask.title), text: t(ask.text), yes: t(ask.yes) })) return;
+        }
         await set('sdk:install', d.kind);
         if (lostFocus()) (el.querySelector('[data-act="sdk-cancel"]') || el.querySelector(`[data-key="cat-${cat}"]`))?.focus();
         return;

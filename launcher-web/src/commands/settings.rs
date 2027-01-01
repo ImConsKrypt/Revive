@@ -266,6 +266,17 @@ fn item_key(item: Item) -> String {
     }
 }
 
+/// A category's rows, as this card has them: the frame generation unlock comes first on the cards
+/// that need its download, which is just above it, and stays among the others elsewhere.
+fn card_items(c: &Core, i: usize) -> (Vec<Item>, Vec<Item>) {
+    let (mut main, mut more) = category_items(i);
+    if crate::sdk_install::needs_fg_unlock(c.hw.gpu()) {
+        let unlock = more.extract_if(.., |it| matches!(it, S("mfg_unlocker")));
+        main.splice(0..0, unlock);
+    }
+    (main, more)
+}
+
 fn item_shown(c: &Core, item: Item) -> bool {
     let fixed = crate::gamepage::Fixed {
         env: &c.d.plan.env,
@@ -316,7 +327,7 @@ fn item_help(item: Item) -> String {
 }
 
 fn category_changes(c: &Core, i: usize) -> usize {
-    let (main, more) = category_items(i);
+    let (main, more) = card_items(c, i);
     let n = main
         .iter()
         .chain(&more)
@@ -868,7 +879,7 @@ pub fn view(c: &mut Core) -> Value {
         .iter()
         .enumerate()
         .map(|(i, cat)| {
-            let (main, more) = category_items(i);
+            let (main, more) = card_items(c, i);
             let main: Vec<Value> = main.into_iter().filter_map(|it| row(c, it, &rec)).collect();
             let shown_more: Vec<Item> = more.into_iter().filter(|it| item_shown(c, *it)).collect();
             let more_changed = shown_more.iter().filter(|it| item_changed(c, **it)).count();
@@ -913,7 +924,7 @@ pub fn index(c: &mut Core) -> Value {
     c.game_page.refresh(&data);
     let mut out = Vec::new();
     for (i, cat) in CATEGORIES.iter().enumerate() {
-        let (main, more) = category_items(i);
+        let (main, more) = card_items(c, i);
         let n_main = main.len();
         for (j, it) in main.into_iter().chain(more).enumerate() {
             if !item_shown(c, it) {
@@ -1399,6 +1410,25 @@ mod tests {
             "g:ray_regeneration hidden on NVIDIA by default"
         );
 
+        // The frame generation unlock: first on a card that needs its download, else where it was.
+        let place = |c: &mut Core, list: &str| {
+            let rows = view(c)["categories"][1][list].clone();
+            rows.as_array().unwrap().iter().position(|r| r["key"] == "s:mfg_unlocker")
+        };
+        let offered = |c: &mut Core| {
+            let bundles = view(c)["sdk_downloads"]["bundles"].clone();
+            bundles.as_array().unwrap().iter().any(|b| b["kind"] == crate::sdk_install::FG_ID)
+        };
+        assert_eq!(place(&mut nv_c, "main"), None);
+        assert!(place(&mut nv_c, "more").is_some());
+        assert!(!offered(&mut nv_c));
+        nv_c.hw.gpus[0].name = "NVIDIA GeForce RTX 3080 Ti".into();
+        nv_c.hw.gpus[0].family = crate::hw::gpu_family(crate::hw::VENDOR_NVIDIA, 0x2208, "NVIDIA GeForce RTX 3080 Ti");
+        assert_eq!(place(&mut nv_c, "main"), Some(0));
+        assert_eq!(place(&mut nv_c, "more"), None);
+        assert!(offered(&mut nv_c));
+        assert_eq!((place(&mut c, "main"), place(&mut c, "more"), offered(&mut c)), (None, None, false), "AMD");
+
         // Enabling `o:all_cards` makes DLSS relevant in `settings_view`.
         set(&mut c, "o:all_cards", "true").unwrap();
         let v2 = view(&mut c);
@@ -1415,6 +1445,7 @@ mod tests {
         // `sdk:cancel` is a valid no-op when idle; unknown sdk keys/bundles return errors.
         set(&mut c, "sdk:cancel", "").unwrap();
         assert!(set(&mut c, "sdk:install", "unknown-sdk").is_err());
+        assert!(set(&mut c, "sdk:install", crate::sdk_install::FG_ID).is_err(), "not on AMD");
         assert!(set(&mut c, "sdk:bogus", "").is_err());
 
         let _ = std::fs::remove_dir_all(&root);

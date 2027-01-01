@@ -589,4 +589,9 @@ export default {
   "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for DLSS 4 Transformer Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.": 'Az NVIDIA nvngx_dlss.dll fájlja (valamint az nvngx_dlssg.dll a képkocka-generáláshoz és az nvngx_dlssd.dll a DLSS 4 Transformer Ray Reconstructionhöz) a revive-runtime.exe melletti dlss mappában. A ReVIve nem tartalmaz NVIDIA fájlokat.',
   'loader, upscaler and frame generation found': 'betöltő, felskálázó és képkocka-generálás megtalálva',
   'loader, upscaler, frame generation and Ray Regeneration denoiser found': 'betöltő, felskálázó, képkocka-generálás és Ray Regeneration zajszűrő megtalálva',
+  'Install MFG Unlocker': 'MFG Unlocker telepítése',
+  'RTX 20 / 30 frame generation, unofficial': 'RTX 20 / 30 képkocka-generálás, nem hivatalos',
+  'Install MFG Unlocker?': 'Telepíted az MFG Unlockert?',
+  'Download and install': 'Letöltés és telepítés',
+  "This downloads about 283 MB from GitHub: MFG Unlocker v1.8.2 and NVIDIA Streamline v2.14.16. MFG Unlocker is an unofficial mod, made neither by NVIDIA nor by ReVIve: it changes NVIDIA's frame generation while the game runs, and can cause crashes or a wrong picture. It goes into the mfg and streamline folders beside revive-runtime.exe. Do not copy it into games with anti-cheat.": 'Ez körülbelül 283 MB-ot tölt le a GitHubról: MFG Unlocker v1.8.2 és NVIDIA Streamline v2.14.16. Az MFG Unlocker nem hivatalos mod, sem az NVIDIA, sem a ReVIve nem készítette: játék közben módosítja az NVIDIA képkocka-generálását, és összeomlást vagy hibás képet okozhat. A revive-runtime.exe melletti mfg és streamline mappába kerül. Ne másold csalásvédelemmel ellátott játékokba.',
 };

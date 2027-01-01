@@ -589,4 +589,9 @@ export default {
   "NVIDIA's nvngx_dlss.dll (plus nvngx_dlssg.dll for frame generation and nvngx_dlssd.dll for DLSS 4 Transformer Ray Reconstruction) in a dlss folder beside revive-runtime.exe. ReVIve ships nothing of NVIDIA's.": 'NVIDIAs nvngx_dlss.dll (sowie nvngx_dlssg.dll für Frame-Generierung und nvngx_dlssd.dll für DLSS 4 Transformer Ray Reconstruction) im Ordner dlss neben revive-runtime.exe. ReVIve liefert keine NVIDIA-Dateien mit.',
   'loader, upscaler and frame generation found': 'Loader, Upscaler und Frame-Generierung gefunden',
   'loader, upscaler, frame generation and Ray Regeneration denoiser found': 'Loader, Upscaler, Frame-Generierung und Ray-Regeneration-Denoiser gefunden',
+  'Install MFG Unlocker': 'MFG Unlocker installieren',
+  'RTX 20 / 30 frame generation, unofficial': 'Frame-Generierung für RTX 20 / 30, inoffiziell',
+  'Install MFG Unlocker?': 'MFG Unlocker installieren?',
+  'Download and install': 'Herunterladen und installieren',
+  "This downloads about 283 MB from GitHub: MFG Unlocker v1.8.2 and NVIDIA Streamline v2.14.16. MFG Unlocker is an unofficial mod, made neither by NVIDIA nor by ReVIve: it changes NVIDIA's frame generation while the game runs, and can cause crashes or a wrong picture. It goes into the mfg and streamline folders beside revive-runtime.exe. Do not copy it into games with anti-cheat.": 'Dies lädt etwa 283 MB von GitHub herunter: MFG Unlocker v1.8.2 und NVIDIA Streamline v2.14.16. MFG Unlocker ist ein inoffizieller Mod, weder von NVIDIA noch von ReVIve: Er verändert NVIDIAs Frame-Generierung, während das Spiel läuft, und kann Abstürze oder Bildfehler verursachen. Er kommt in die Ordner mfg und streamline neben revive-runtime.exe. Kopiere ihn nicht in Spiele mit Anti-Cheat.',
 };
