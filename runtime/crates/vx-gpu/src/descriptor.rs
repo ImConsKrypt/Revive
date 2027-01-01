@@ -319,16 +319,6 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
     slots
 }
 
-/// How many view slots show a resource placed in one of `heaps`.
-pub(crate) fn slots_showing(heaps: &[usize]) -> usize {
-    SHADER_HEAPS
-        .read()
-        .iter()
-        // SAFETY: as in `slots_placed_in`.
-        .filter_map(|&(_, _, at)| unsafe { &*(at as *const Heap) }.host.get()?.as_ref().map(|host| host.showing(heaps)))
-        .sum()
-}
-
 /// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
 /// submission's drain does a buffer view, left null for the draw that reads
 /// it; null too if the record names no view, one that has ended, or a

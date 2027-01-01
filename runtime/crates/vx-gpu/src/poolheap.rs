@@ -67,8 +67,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device, ID3D12Heap,
-    ID3D12Pageable, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
+    ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -114,8 +114,6 @@ struct Replaced {
     /// The bytes of them all, as made; and since when it is replaced.
     bytes: u64,
     since: std::time::Instant,
-    /// They are off the card ([`take_off_card`]).
-    away: bool,
     slots: usize,
     looks: u64,
     due: u64,
@@ -129,7 +127,7 @@ struct Ended {
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
 
-/// On NVIDIA ([`presses`]): the time between the first [`LOOKS`] looks; the
+/// Where [`presses`]: the time between the first [`LOOKS`] looks; the
 /// look at which what still holds a replaced layout is said; and the last
 /// that looks for view slots, past which only its references are counted.
 const PRESS_MS: u64 = 100;
@@ -138,10 +136,12 @@ const PRESS_LAST: u64 = 40;
 
 /// Whether a replaced layout is looked at in quick succession and until it
 /// is freed, and the textures the title released are let go of ahead of
-/// their thread (`crate::descriptor::let_go_released_now`): on NVIDIA only.
-/// Elsewhere the looks come further and further apart and end at [`LOOKS`].
+/// their thread (`crate::descriptor::let_go_released_now`): on NVIDIA cards
+/// of up to 12 GB (`crate::cardmem::tight_budget`) only, where the old layout
+/// and the next do not fit together. Elsewhere the looks come further and
+/// further apart and end at [`LOOKS`].
 pub(crate) fn presses() -> bool {
-    vx_shader::emit::host_nvidia()
+    vx_shader::emit::host_nvidia() && crate::cardmem::tight_budget()
 }
 
 #[derive(Default)]
@@ -164,7 +164,7 @@ impl State {
             // SAFETY: plain queries of live heaps.
             let bytes = l.heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
             let since = std::time::Instant::now();
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, bytes, since, away: false, slots: 0, looks: 0, due: 0 });
+            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, bytes, since, slots: 0, looks: 0, due: 0 });
         }
     }
 
@@ -223,18 +223,12 @@ impl State {
     fn publish(&self) {
         OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
         DUE.store(self.replaced.iter().map(|r| r.due).min().unwrap_or(u64::MAX), Relaxed);
-        AWAY.store(self.replaced.iter().any(|r| r.away && !r.heaps.is_empty()), Relaxed);
     }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Whether a replaced layout is off the card ([`take_off_card`]).
-static AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// A view slot shows something of it since ([`shown`]).
-static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock()
 }
@@ -458,129 +452,6 @@ pub(crate) fn placed(copy: &std::sync::Arc<crate::resource::HostTexture>) {
         all.retain(|(copy, _)| copy.strong_count() != 0);
     }
     all.push((std::sync::Arc::downgrade(copy), heap));
-}
-
-/// `REVIVE_POOL_OFF_CARD` (default on, NVIDIA only).
-fn off_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = presses() && vx_core::switch::on_unless_off("REVIVE_POOL_OFF_CARD");
-        tracing::info!(on, "alias pool: a replaced one still held is taken off the card (REVIVE_POOL_OFF_CARD)");
-        on
-    })
-}
-
-/// Takes the replaced layouts that are still held off the card, before the
-/// title's next pool is made. The title's own objects hold them for some
-/// frames more, and where the two do not fit together Windows moves what the
-/// frame draws to out to system RAM, and may leave it there for good.
-///
-/// Called under the submission lock with everything sent to the card run.
-/// The card must not touch what is away: a slot of the title's view heaps
-/// that shows some of it (`shown`) keeps it all on the card, and from here on
-/// whatever is sent is looked through first ([`back_if_named`]). That is as
-/// good as what keeps a resource alive: a list names, and holds, all it uses.
-/// Whether none is left on the card.
-pub(crate) fn take_off_card(device: &ID3D12Device, shown: impl Fn(&[usize]) -> usize) -> bool {
-    if !off_card() {
-        return false;
-    }
-    let mut all = true;
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return true };
-    for r in s.replaced.iter_mut().filter(|r| !r.away && !r.heaps.is_empty()) {
-        let shown = shown(&r.heaps.iter().map(raw).collect::<Vec<_>>());
-        if shown == 0 {
-            let heaps: Vec<Option<ID3D12Pageable>> = r.heaps.iter().map(|h| windows::core::Interface::cast(h).ok()).collect();
-            // SAFETY: live heaps that nothing the card runs names.
-            r.away = unsafe { device.Evict(&heaps) }.is_ok();
-        }
-        all &= r.away;
-        // SAFETY: plain queries of live heaps.
-        let mb = r.heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum::<u64>() >> 20;
-        tracing::info!(
-            placement = r.placement,
-            mb,
-            placed = left(r),
-            shown,
-            away = r.away,
-            "alias pool: the replaced one, still held by the title's objects, is taken off the card"
-        );
-    }
-    s.publish();
-    all
-}
-
-/// Whether a replaced layout is off the card: one atomic load.
-#[inline]
-pub(crate) fn away() -> bool {
-    AWAY.load(Relaxed)
-}
-
-/// A view slot now shows `resource`: if it is placed in a layout that is off
-/// the card, the next [`back_if_named`] brings that back.
-#[inline]
-pub(crate) fn shown(resource: &ID3D12Resource) {
-    if away() {
-        note_shown(resource);
-    }
-}
-
-#[cold]
-fn note_shown(resource: &ID3D12Resource) {
-    if let Some(heap) = heap_of(resource)
-        && state().as_ref().is_some_and(|s| s.replaced.iter().any(|r| r.away && r.heaps.iter().any(|h| raw(h) == heap)))
-    {
-        SHOWN.store(true, Relaxed);
-    }
-}
-
-/// Before something is sent to the card: brings the replaced layouts back on
-/// it if they are off ([`take_off_card`]) and what is sent names a resource
-/// placed there. `each` calls what it is given with each resource named. One
-/// atomic load where none is away.
-#[inline]
-pub(crate) fn back_if_named(device: &ID3D12Device, what: &'static str, each: impl FnOnce(&mut dyn FnMut(&ID3D12Resource))) {
-    if away() {
-        look_for_away(device, what, each);
-    }
-}
-
-#[cold]
-fn look_for_away(device: &ID3D12Device, what: &'static str, each: impl FnOnce(&mut dyn FnMut(&ID3D12Resource))) {
-    let heaps: Vec<usize> = match state().as_ref() {
-        Some(s) => s.replaced.iter().filter(|r| r.away).flat_map(|r| r.heaps.iter().map(raw)).collect(),
-        None => return,
-    };
-    // (No lock is held: `each` takes the lists' own.)
-    let (mut named, mut first) = (0, None);
-    each(&mut |resource| {
-        if heap_of(resource).is_some_and(|heap| heaps.contains(&heap)) {
-            named += 1;
-            // SAFETY: a plain query on a live resource.
-            first.get_or_insert_with(|| unsafe { resource.GetDesc() });
-        }
-    });
-    if named == 0 && !SHOWN.swap(false, Relaxed) {
-        return;
-    }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    for r in s.replaced.iter_mut().filter(|r| r.away && !r.heaps.is_empty()) {
-        let heaps: Vec<Option<ID3D12Pageable>> = r.heaps.iter().map(|h| windows::core::Interface::cast(h).ok()).collect();
-        // SAFETY: live heaps; the call returns once they are resident.
-        let back = unsafe { device.MakeResident(&heaps) };
-        r.away = false;
-        tracing::info!(
-            placement = r.placement,
-            what,
-            named,
-            first = %first.map_or_else(|| "a view slot's".to_owned(), |d| format!("{}x{} f{}", d.Width, d.Height, d.Format.0)),
-            ok = back.is_ok(),
-            "alias pool: the replaced one is used again and back on the card"
-        );
-    }
-    s.publish();
 }
 
 /// Has Windows move `heaps`, of replaced layouts, off the card before others.
@@ -1000,13 +871,13 @@ fn allowed_overlap(
 /// splitting.
 const DEFAULT_PLACED_HEAP_MAX_BYTES: u64 = 512 << 20;
 
-/// The same on NVIDIA: Windows moves whole heaps between the card and system
-/// RAM, so on a full card each move is a quarter as large, and less of what
-/// the frame draws to waits in RAM.
-const NVIDIA_PLACED_HEAP_MAX_BYTES: u64 = 128 << 20;
+/// The same on NVIDIA cards of up to 12 GB ([`presses`]): Windows moves whole
+/// heaps between the card and system RAM, so on a full card each move is a
+/// quarter as large, and less of what the frame draws to waits in RAM.
+const SMALL_NVIDIA_PLACED_HEAP_MAX_BYTES: u64 = 128 << 20;
 
-fn default_heap_max_bytes(nvidia: bool) -> u64 {
-    if nvidia { NVIDIA_PLACED_HEAP_MAX_BYTES } else { DEFAULT_PLACED_HEAP_MAX_BYTES }
+fn default_heap_max_bytes(small_nvidia: bool) -> u64 {
+    if small_nvidia { SMALL_NVIDIA_PLACED_HEAP_MAX_BYTES } else { DEFAULT_PLACED_HEAP_MAX_BYTES }
 }
 
 fn parse_heap_max_bytes(raw: Option<&str>, default: u64) -> u64 {
@@ -1025,7 +896,7 @@ fn parse_heap_max_bytes(raw: Option<&str>, default: u64) -> u64 {
 fn alias_heap_max_bytes() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
-        let default = default_heap_max_bytes(vx_shader::emit::host_nvidia());
+        let default = default_heap_max_bytes(presses());
         let max = parse_heap_max_bytes(std::env::var("REVIVE_ALIAS_HEAP_MAX_MB").ok().as_deref(), default);
         tracing::info!(
             max_mb = max >> 20,
@@ -1679,134 +1550,6 @@ mod shoreline_alias_tests {
             unshared_mb - amd_mb,
             nested_ms / flat_ms
         );
-    }
-
-    /// What `take_off_card` rests on: an evicted heap is off the process's use
-    /// at once, and back in it once it is made resident again.
-    #[test]
-    #[ignore = "requires a D3D12 device"]
-    fn a_heap_taken_off_the_card_leaves_its_use_at_once_and_comes_back() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory6,
-        };
-        use windows::core::Interface;
-        const MIB: u64 = 1 << 20;
-        // SAFETY: plain creation and queries on objects of the test's own; nothing is sent to the card.
-        unsafe {
-            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
-            let adapter: IDXGIAdapter3 =
-                factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).expect("an adapter");
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
-            let device = device.expect("a device");
-            let used = || {
-                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).expect("the use");
-                info.CurrentUsage / MIB
-            };
-            let before = used();
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: 128 * MIB,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-            };
-            let heaps: Vec<Option<ID3D12Pageable>> = (0..4)
-                .map(|_| {
-                    let mut heap: Option<ID3D12Heap> = None;
-                    device.CreateHeap(&desc, &mut heap).expect("a heap");
-                    heap.and_then(|heap| heap.cast().ok())
-                })
-                .collect();
-            let made = used();
-            assert!(made >= before + 512, "{before} MB before, {made} MB with the heaps");
-            device.Evict(&heaps).expect("evicted");
-            let away = used();
-            assert!(away + 512 <= made, "{made} MB with the heaps, {away} MB with them away");
-            device.MakeResident(&heaps).expect("resident");
-            assert!(used() >= away + 512, "{away} MB with them away, {} MB with them back", used());
-        }
-    }
-
-    /// A layout taken off the card stays off while what is sent names nothing
-    /// placed there, and is back before anything that does runs: a list's
-    /// texture, a list's buffer, a view slot's.
-    #[test]
-    #[ignore = "requires an NVIDIA D3D12 device"]
-    fn a_layout_off_the_card_is_back_before_what_names_it_is_sent() {
-        use super::{AWAY, Relaxed, Replaced, STATE, State, away, hold, shown, take_off_card};
-        use windows::Win32::Graphics::Direct3D12::*;
-        const MIB: u64 = 1 << 20;
-        let host = crate::host::host().expect("a D3D12 device");
-        vx_shader::emit::set_host_nvidia(true);
-        let heap = || {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: 64 * MIB,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES,
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain heap of the test's own.
-            unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("a heap");
-            heap.expect("a heap")
-        };
-        let (old, other) = (heap(), heap());
-        let placed = |heap: &ID3D12Heap| {
-            let buffer = host.owned_title_buffer(1 << 16, Some((heap, 0)), false).expect("a buffer");
-            assert!(hold(&buffer, heap));
-            buffer
-        };
-        let (theirs, apart) = (placed(&old), placed(&other));
-        let replaced = Replaced {
-            placement: 1,
-            heaps: vec![old.clone()],
-            bytes: 64 * MIB,
-            since: std::time::Instant::now(),
-            away: false,
-            slots: 0,
-            looks: 0,
-            due: u64::MAX,
-        };
-        *STATE.lock() = Some(State { replaced: vec![replaced], ..Default::default() });
-
-        assert!(!take_off_card(&host.device, |_| 1), "a view slot shows some of it");
-        assert!(!away());
-
-        let run = |buffer: &ID3D12Resource| {
-            let list = host.new_list().expect("a list");
-            list.keep(buffer);
-            list.close();
-            host.execute(&[&list]);
-        };
-        assert!(take_off_card(&host.device, |heaps| {
-            assert_eq!(heaps, [super::raw(&old)]);
-            0
-        }));
-        assert!(away());
-        run(&apart);
-        assert!(away(), "nothing sent names it");
-        run(&theirs);
-        assert!(!away(), "a list names it");
-
-        assert!(take_off_card(&host.device, |_| 0));
-        shown(&apart);
-        run(&apart);
-        assert!(away(), "the slot shows another's");
-        shown(&theirs);
-        run(&apart);
-        assert!(!away(), "a slot shows it");
-
-        // Freed while it is away: nothing is brought back.
-        assert!(take_off_card(&host.device, |_| 0));
-        drop(theirs);
-        *STATE.lock() = None;
-        AWAY.store(false, Relaxed);
-        // SAFETY: a plain query of a live device.
-        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is there");
     }
 
     #[test]

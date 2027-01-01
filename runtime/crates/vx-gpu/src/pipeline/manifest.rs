@@ -479,7 +479,6 @@ const RUNTIME_ONLY: &[&str] = &[
     // read on present and frame-reset paths only; no pipeline description sees them.
     "REVIVE_MOVED_OUT",
     "REVIVE_POOL_GO_FIRST",
-    "REVIVE_POOL_OFF_CARD",
     // Community rollup verified runtime-only switches: sharded placed-texture
     // tables, unmap/drop eviction, depth-plane slot leasing, RT slab sizing and
     // segregation, split alias-pool heap caps and retired-heap low residency,

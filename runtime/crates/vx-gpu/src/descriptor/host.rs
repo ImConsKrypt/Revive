@@ -1807,19 +1807,6 @@ impl HostHeap {
         slots
     }
 
-    /// How many title slots show a resource placed in one of `heaps`, whether
-    /// or not they have to let go of it ([`HostHeap::slots_placed_in`]).
-    pub(crate) fn showing(&self, heaps: &[usize]) -> usize {
-        if self.sampler {
-            return 0;
-        }
-        let shows = |index: &usize| {
-            self.kept_raw[*index].load(std::sync::atomic::Ordering::Acquire) != 0
-                && self.kept[*index].lock().as_ref().and_then(crate::poolheap::heap_of).is_some_and(|h| heaps.contains(&h))
-        };
-        (0..(self.count as usize).min(self.kept.len())).filter(shows).count()
-    }
-
     /// Makes title slot `index` again from its record at `handle`, if it
     /// still has to let go of a resource placed in one of `heaps`
     /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
@@ -2331,9 +2318,6 @@ impl HostHeap {
                 (None, None) => return,
                 _ => {}
             }
-            if let Some(resource) = &resource {
-                crate::poolheap::shown(resource);
-            }
             let old = std::mem::replace(&mut *kept, resource);
             self.kept_raw[idx].store(want, Release);
             drop(kept);
@@ -2367,7 +2351,6 @@ impl HostHeap {
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
-            crate::poolheap::shown(resource);
             let old = kept.replace(resource.clone());
             self.kept_raw[idx].store(want, Release);
             drop(kept);
