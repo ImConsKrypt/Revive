@@ -102,6 +102,7 @@ static CATEGORIES: [Category; 8] = [
         ],
         more: &[
             G("taa"),
+            S("native_taa"),
             G("motion_blur"),
             G("motion_blur_limit"),
             G("motion_blur_scale"),
@@ -122,9 +123,9 @@ static CATEGORIES: [Category; 8] = [
     Category {
         name: "Performance",
         icon: "gauge",
-        about: "Memory budgets and the checks at the start.",
+        about: "Memory budgets, mesh draws and checks at startup.",
         main: &[L(Own::StreamBudget), S("stream_budget"), S("card_budget"), S("advisor")],
-        more: &[],
+        more: &[S("mesh_count")],
     },
     Category {
         name: "Performance overlay",
@@ -1208,6 +1209,9 @@ mod tests {
         }
         for o in OWNS {
             assert!(keys.contains(&item_key(L(o))), "{o:?} in no category");
+        }
+        for o in gamesettings::START_OPTIONS {
+            assert!(keys.contains(&item_key(S(o.key))), "{} in no category", o.key);
         }
     }
 
