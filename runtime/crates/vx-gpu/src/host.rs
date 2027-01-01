@@ -20736,7 +20736,13 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        // Until the world is built the text stays the same from second to second: a program that
+        // knows a game by its window's title (a clip recorder) can then find it while it loads.
+        let text = if crate::pipeline::world_built() {
+            format!(" | ReVIve {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name())
+        } else {
+            format!(" | ReVIve {}", build_name())
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
