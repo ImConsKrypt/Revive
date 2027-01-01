@@ -412,11 +412,13 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| vx_core::i18n::text(k).to_owned())
 }
 
-/// Whether the menu shows an option: a DLSS model only while what it is for is in use.
+/// Whether the menu shows an option: Ray Reconstruction, where the card has it, only while DLSS
+/// upscales, and a DLSS model only while what it is for is in use.
 fn shown(def: &Setting) -> bool {
     match def.target {
         Target::DlssModel => vx_gpu::dlss::in_use(),
         Target::RrModel => vx_gpu::rr::model_choosable(),
+        Target::RayReconstruction => vx_gpu::rr::choosable(),
         _ => true,
     }
 }

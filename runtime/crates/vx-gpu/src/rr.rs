@@ -128,7 +128,13 @@ pub fn asked() -> bool {
 pub(crate) fn ready() -> bool {
     // Returning false here goes directly to SR without recording a failed RR
     // attempt or changing settings.
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed) && !crate::rt::explicitly_off()
+    // It upscales in DLSS's place, so with another upscaler taken it counts as off, whatever
+    // the settings keep: nothing is captured or held for it.
+    asked()
+        && crate::dlss::rr_available()
+        && !GIVEN_UP.load(Relaxed)
+        && crate::dlss::upscaler() == crate::dlss::DLSS
+        && !crate::rt::explicitly_off()
 }
 
 #[inline]
@@ -187,6 +193,9 @@ pub fn status() -> String {
     }
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
+    }
+    if crate::dlss::upscaler() != crate::dlss::DLSS {
+        return "Off while DLSS is not the upscaler.".to_owned();
     }
     if crate::rt::explicitly_off() {
         return "Ray tracing is off. Using DLSS Super Resolution.".to_owned();
@@ -249,6 +258,12 @@ pub fn ask_preset(preset: Option<u32>) {
         FAILED_IN_A_ROW.store(0, Relaxed);
         GIVEN_UP.store(false, Relaxed);
     }
+}
+
+/// Whether the menu shows Ray Reconstruction's row: while DLSS upscales. Where the card or the
+/// library has none the row stays, with its status saying so.
+pub fn choosable() -> bool {
+    !crate::dlss::rr_available() || crate::dlss::in_use()
 }
 
 /// Whether the menu has a use for the model's row: Ray Reconstruction is asked for and there.

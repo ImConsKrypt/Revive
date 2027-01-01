@@ -521,19 +521,25 @@ impl GamePage {
                 }))
     }
 
-    /// Whether a DLSS model's row has a use as the options stand (unsaved changes counted):
+    /// Whether a DLSS option's row has a use as the options stand (unsaved changes counted):
     /// DLSS upscales (chosen, or Auto's first pick) and, for `rr_model`, Ray Reconstruction is
-    /// on. `rtx` is the card's; `dll` whether the DLSS folder has a file. Any other key: shown.
+    /// on. `ray_reconstruction` stays with DLSS chosen and its file missing, to offer the
+    /// download, and is left as it was on a card that is no RTX. `rtx` is the card's; `dll`
+    /// whether the DLSS folder has a file. Any other key: shown.
     pub fn model_visible(&self, key: &str, rtx: bool, fixed: &Fixed, dll: impl Fn(&str) -> bool) -> bool {
-        if !matches!(key, "dlss_model" | "rr_model") {
+        if !matches!(key, "dlss_model" | "ray_reconstruction" | "rr_model") {
             return true;
         }
         let now = |key: &str, variable: &str| {
             let set = fixed.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(variable));
             set.map_or_else(|| self.value(key), |(_, v)| v.trim().to_ascii_lowercase())
         };
+        let upscaler = now("upscaler", "REVIVE_UPSCALER");
+        if key == "ray_reconstruction" {
+            return !rtx || matches!(upscaler.as_str(), "dlss" | "1") || upscaler == "default" && dll(crate::settings::DLSS_DLL);
+        }
         rtx && dll(crate::settings::DLSS_DLL)
-            && matches!(now("upscaler", "REVIVE_UPSCALER").as_str(), "default" | "dlss" | "1")
+            && matches!(upscaler.as_str(), "default" | "dlss" | "1")
             && (key == "dlss_model"
                 || dll(crate::settings::DLSS_RR_DLL)
                     && matches!(now("ray_reconstruction", "REVIVE_RR").as_str(), "on" | "1" | "true" | "yes"))
@@ -974,7 +980,20 @@ mod save_provenance_tests {
         assert_eq!(shown(&gp, true, &env, ""), [false, false]);
         let env = BTreeMap::from([("REVIVE_RR".to_owned(), "0".to_owned())]);
         assert_eq!(shown(&gp, true, &env, ""), [true, false]);
-        assert!(gp.model_visible("upscaler", false, &Fixed { env: &none, args: &[] }, |_| false));
+        let none = Fixed { env: &none, args: &[] };
+        assert!(gp.model_visible("upscaler", false, &none, |_| false));
+        // Ray Reconstruction's own row follows DLSS; a card that is no RTX is left as it was.
+        let rr = |gp: &GamePage, rtx: bool, files: bool| gp.model_visible("ray_reconstruction", rtx, &none, |_| files);
+        assert!(rr(&gp, true, true));
+        assert!(rr(&gp, true, false), "DLSS chosen: its download is offered");
+        for other in ["fsr", "xess", "off"] {
+            gp.set_pending("upscaler", other);
+            assert!(!rr(&gp, true, true), "{other}");
+            assert!(rr(&gp, false, true), "{other}");
+        }
+        gp.set_pending("upscaler", "default");
+        assert!(rr(&gp, true, true));
+        assert!(!rr(&gp, true, false), "Auto is another upscaler without the file");
     }
 
     #[test]

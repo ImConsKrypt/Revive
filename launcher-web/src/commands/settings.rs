@@ -1335,7 +1335,12 @@ mod tests {
             ..Default::default()
         };
         let mut nv_c = Core::for_test(nv_hw, nv_user, &appdata);
+        // (The first view reads the settings file, and drops what was chosen before it.)
+        let _ = view(&mut nv_c);
+        assert!(!item_shown(&nv_c, G("ray_reconstruction")), "FSR was written while there was no DLSS");
+        nv_c.game_page.set_pending("upscaler", "dlss");
         let nv_v = view(&mut nv_c);
+        nv_c.game_page.revert();
         let nv_rows = nv_v["categories"][1]["main"].as_array().unwrap();
         let dlss_rr_row = nv_rows
             .iter()

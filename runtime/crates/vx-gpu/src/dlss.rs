@@ -446,6 +446,10 @@ pub fn resetting() {
     crate::rr::reset_guides(None);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if was != NOT_TAKEN && upscaler_of(was) == DLSS && upscaler_of(asked) != DLSS {
+        // Ray Reconstruction goes with DLSS: no dispatch comes that would let these go.
+        crate::rr::release_guides();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1677,7 +1681,7 @@ struct Feature {
     /// packed (`true`) or separate (`false`) roughness.
     packed: Option<bool>,
     /// The model it was made with ([`FeatureRequest::preset`]).
-    preset: Option<u32>,
+    preset: u32,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1736,9 +1740,10 @@ struct FeatureRequest {
 }
 
 impl FeatureRequest {
-    /// The model that the feature this asks for is made with.
-    fn preset(&self) -> Option<u32> {
-        if self.packed.is_some() { Some(self.rr_preset) } else { self.sr_preset }
+    /// The model that the feature this asks for is made with on a card of `arch`: the one by card
+    /// and mode where none is asked, so that asking for that very one makes no feature anew.
+    fn preset(&self, arch: crate::mfg::Arch) -> u32 {
+        if self.packed.is_some() { self.rr_preset } else { preset_for_quality(arch, self.sr_preset, self.quality) }
     }
 }
 
@@ -2168,7 +2173,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
-        preset: request.preset(),
+        preset: request.preset(ngx.arch),
     })
 }
 
@@ -2188,7 +2193,7 @@ fn ensure_feature(
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
             && f.packed == request.packed
-            && f.preset == request.preset()
+            && f.preset == request.preset(ngx.arch)
     }) {
         return (slot.feature.clone(), false);
     }
@@ -3201,10 +3206,15 @@ mod tests {
         let sr = super::FeatureRequest { packed: None, ..rr };
         // Each feature goes by its own model: another one for Ray Reconstruction leaves
         // Super Resolution's feature as it is, and the other way round.
-        assert_eq!((rr.preset(), sr.preset()), (Some(4), None));
+        let arch = crate::mfg::Arch::AmpereTuring;
+        assert_eq!((rr.preset(arch), sr.preset(arch)), (4, super::PRESET_K));
+        // Auto's own model asked by name is the same model; another is not.
+        let named = |preset| super::FeatureRequest { sr_preset: Some(preset), ..sr }.preset(arch);
+        assert_eq!(named(super::PRESET_K), sr.preset(arch));
+        assert_ne!(named(super::PRESET_M), sr.preset(arch));
         let other = super::FeatureRequest { sr_preset: Some(super::PRESET_K), ..rr };
-        assert_eq!(other.preset(), rr.preset());
-        assert_eq!(super::FeatureRequest { rr_preset: 5, ..sr }.preset(), sr.preset());
+        assert_eq!(other.preset(arch), rr.preset(arch));
+        assert_eq!(super::FeatureRequest { rr_preset: 5, ..sr }.preset(arch), sr.preset(arch));
         assert_eq!(super::standby_request(rr, false, None), Some(sr));
         assert_eq!(super::standby_request(rr, true, None), None);
         assert_eq!(super::standby_request(rr, false, Some(sr)), None);
