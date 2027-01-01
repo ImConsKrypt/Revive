@@ -13622,6 +13622,10 @@ impl Host {
     pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
         self.pool_taken_queue_twin_sync();
+        if crate::poolheap::presses() && crate::descriptor::released_waits() {
+            self.settle(submitted, WHY_POOL);
+            crate::descriptor::let_go_released_now();
+        }
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
@@ -13636,12 +13640,34 @@ impl Host {
     /// pointing into replaced alias pools, drains landed host lists, sweeps ended
     /// staged views, drops retired objects inline, waits (bounded) for `vx-reaper`,
     /// and frees any replaced pool heaps whose reference count has reached zero.
+    /// On NVIDIA (`crate::poolheap::presses`) Ray Reconstruction's guides go too,
+    /// and it is all done again within the same time while a pool is still held:
+    /// the title's other threads may still be releasing what was in it.
     fn let_replaced_pools_go_first(&self) -> (bool, usize) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        if !crate::poolheap::presses() {
+            return self.let_replaced_pools_go_until(until);
+        }
+        crate::rr::reset_guides(None);
+        loop {
+            let (all, held) = self.let_replaced_pools_go_until(until);
+            if held == 0 || std::time::Instant::now() >= until {
+                return (all, held);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// One pass of [`Host::let_replaced_pools_go_first`], waiting no longer than `until`.
+    fn let_replaced_pools_go_until(&self, until: std::time::Instant) -> (bool, usize) {
         let rest = || until.saturating_duration_since(std::time::Instant::now());
         {
             let mut submitted = sendprep::lock(&self.submitted);
             self.settle(&mut submitted, WHY_POOL);
+            if crate::poolheap::presses() {
+                // (Also between two looks, which the next line keeps apart.)
+                crate::descriptor::let_go_released_now();
+            }
             self.let_replaced_pools_go(&mut submitted, now_ms());
         }
         // Landed lists not yet recycled by `lander` still hold references to

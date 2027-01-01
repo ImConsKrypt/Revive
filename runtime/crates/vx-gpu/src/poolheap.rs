@@ -123,6 +123,21 @@ struct Ended {
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
 
+/// On NVIDIA ([`presses`]): the time between the first [`LOOKS`] looks; the
+/// look at which what still holds a replaced layout is said; and the last
+/// that looks for view slots, past which only its references are counted.
+const PRESS_MS: u64 = 100;
+const PRESS_SAYS: u64 = 20;
+const PRESS_LAST: u64 = 40;
+
+/// Whether a replaced layout is looked at in quick succession and until it
+/// is freed, and the textures the title released are let go of ahead of
+/// their thread (`crate::descriptor::let_go_released_now`): on NVIDIA only.
+/// Elsewhere the looks come further and further apart and end at [`LOOKS`].
+pub(crate) fn presses() -> bool {
+    vx_shader::emit::host_nvidia()
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
@@ -153,17 +168,41 @@ impl State {
         now: u64,
         slots: impl Fn(&Replaced) -> Option<usize>,
         left: impl Fn(&Replaced) -> usize,
+        presses: bool,
     ) -> Vec<Ended> {
         for r in &mut self.replaced {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
                 r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.due = now
+                    + match presses {
+                        true if r.looks < LOOKS => PRESS_MS,
+                        true => LOOK_AGAIN_MS,
+                        false => LOOK_AGAIN_MS * r.looks,
+                    };
             }
         }
         let mut ended = self.ended(&left);
+        if presses {
+            return ended;
+        }
         ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| Ended { left: left(&layout), layout }));
         ended
+    }
+
+    /// The heaps, by address, whose view slots are to be looked for at
+    /// `now`. A layout looked for [`PRESS_LAST`] times is not any more: it is
+    /// only asked again later whether it has ended.
+    fn due(&mut self, now: u64) -> Vec<usize> {
+        let mut heaps = Vec::new();
+        for r in self.replaced.iter_mut().filter(|r| r.due <= now) {
+            if r.looks >= PRESS_LAST {
+                r.due = now + LOOK_AGAIN_MS;
+            } else {
+                heaps.extend(r.heaps.iter().map(raw));
+            }
+        }
+        heaps
     }
 
     fn publish(&self) {
@@ -283,8 +322,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         let s = g.as_mut()?;
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
+        let heaps = s.due(now);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (ended, heaps)
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -346,14 +386,82 @@ pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
         let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
-    let ended = {
+    let presses = presses();
+    let (ended, held) = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let ended = s.looked(now, of, left);
+        let ended = s.looked(now, of, left, presses);
         s.publish();
-        ended
+        let held: Vec<_> = s
+            .replaced
+            .iter()
+            .filter(|r| presses && r.looks == PRESS_SAYS && of(r).is_some())
+            .map(|r| (r.placement, left(r), r.heaps.clone()))
+            .collect();
+        (ended, held)
     };
     ended.into_iter().for_each(Ended::say);
+    for (placement, left, heaps) in held {
+        say_held(placement, left, &heaps);
+    }
+}
+
+/// The textures placed in a pool's heap, each with the heap's address, for
+/// [`say_held`]: noted where [`presses`].
+static PLACED: Mutex<Vec<(std::sync::Weak<crate::resource::HostTexture>, usize)>> = Mutex::new(Vec::new());
+
+/// `copy`, a title texture's host copy, was placed in a pool's heap.
+pub(crate) fn placed(copy: &std::sync::Arc<crate::resource::HostTexture>) {
+    if !presses() {
+        return;
+    }
+    let Some(heap) = heap_of(&copy.texture) else { return };
+    let mut all = PLACED.lock();
+    if all.len() == all.capacity() {
+        all.retain(|(copy, _)| copy.strong_count() != 0);
+    }
+    all.push((std::sync::Arc::downgrade(copy), heap));
+}
+
+/// Says what still holds the replaced layout of `placement`, and has the
+/// driver move its heaps off the card before others. It is still freed once
+/// nothing is placed in it.
+fn say_held(placement: u64, left: usize, heaps: &[ID3D12Heap]) {
+    let theirs: Vec<usize> = heaps.iter().map(raw).collect();
+    let live: Vec<_> = PLACED
+        .lock()
+        .iter()
+        .filter(|(_, heap)| theirs.contains(heap))
+        .filter_map(|(copy, _)| copy.upgrade())
+        .collect();
+    let held: Vec<String> = live
+        .iter()
+        .take(32)
+        .map(|copy| {
+            // SAFETY: a plain query on a live resource.
+            let d = unsafe { copy.texture.GetDesc() };
+            // (Less the one `live` has.)
+            let owners = std::sync::Arc::strong_count(copy).saturating_sub(1);
+            let references = crate::host::references(&copy.texture);
+            format!("{}x{} f{} ({owners} owners, {references} references)", d.Width, d.Height, d.Format.0)
+        })
+        .collect();
+    if old_heaps_low() && !crate::host::on_wine()
+        && let Some(host) = crate::host::host()
+    {
+        for heap in heaps {
+            crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low);
+        }
+    }
+    tracing::info!(
+        placement,
+        left,
+        textures_owned = live.len(),
+        "alias pool: a replaced placement is still held, and is asked about until it is freed: {}",
+        held.join(", ")
+    );
+    // (Theirs may have been the last but for these, and a submission may still read one.)
+    crate::host::retire_release(0, live);
 }
 
 fn raw(heap: &ID3D12Heap) -> usize {
@@ -459,9 +567,9 @@ mod replaced_tests {
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.left)).collect::<Vec<_>>(), [(2, 0)]);
         assert_eq!(placements(&s).1, [1]);
 
-        assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
+        assert!(s.looked(500, |_| Some(2), |_| 1, false).is_empty());
         assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        let ended = s.looked(1500, |_| Some(1), |_| 0, false);
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -473,15 +581,33 @@ mod replaced_tests {
         let of_first = |r: &Replaced| (r.placement == 1).then_some(0);
         let mut now = 0;
         for look in 1..LOOKS {
-            assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
+            assert!(s.looked(now, of_first, |_| 1, false).is_empty(), "look {look}");
             assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
-        let ended = s.looked(now, of_first, |_| 1);
+        let ended = s.looked(now, of_first, |_| 1, false);
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
+    }
+
+    #[test]
+    fn pressed_looks_come_quickly_and_the_layout_is_asked_about_until_it_ends() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.replace(2, &[POOL]);
+        let mut now = 0;
+        for look in 1..=PRESS_LAST {
+            assert!(s.looked(now, |_| Some(0), |_| 1, true).is_empty(), "look {look}");
+            let wait = if look < LOOKS { PRESS_MS } else { LOOK_AGAIN_MS };
+            assert_eq!(s.replaced[0].due, now + wait, "look {look}");
+            now = s.replaced[0].due;
+        }
+        // Past the last look only whether it ended is asked, a second apart.
+        assert!(s.due(now).is_empty());
+        assert_eq!((s.replaced[0].looks, s.replaced[0].due), (PRESS_LAST, now + LOOK_AGAIN_MS));
+        assert!(s.ended(|_| 1).is_empty());
+        assert_eq!(s.ended(|_| 0).len(), 1);
     }
 
     #[test]
