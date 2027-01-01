@@ -272,8 +272,8 @@ pub static FIXES: &[Fix] = &[
         help: "Caps each placed alias-pool D3D12 heap so fragmented WDDM video memory does not spill a single \
                multi-gigabyte heap into system RAM and collapse frame rate.",
         env: "REVIVE_ALIAS_HEAP_MAX_MB",
-        choices: &[("256 MB", "256"), ("off (single heap)", "0")],
-        default: "512 MB",
+        choices: &[("128 MB", "128"), ("256 MB", "256"), ("512 MB", "512"), ("off (single heap)", "0")],
+        default: "128 MB on NVIDIA, 512 MB elsewhere",
         expert: true,
         rebuild: false,
     },

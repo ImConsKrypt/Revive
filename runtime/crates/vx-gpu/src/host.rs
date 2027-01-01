@@ -10168,6 +10168,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        crate::poolheap::back_if_named(&self.device, "readback objects' bytes", |see| {
+            owned.iter().for_each(|send| see(&send.copy.buffer));
+        });
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -10248,6 +10251,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        crate::poolheap::back_if_named(&self.device, "readback objects' bytes", |see| {
+            owned.iter().for_each(|send| see(&send.copy.buffer));
+        });
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
@@ -10355,6 +10361,12 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        crate::poolheap::back_if_named(&self.device, "copies up", |see| {
+            for copy in copies {
+                see(copy.to);
+                see(copy.from);
+            }
+        });
         // Behind the host queues' writes (D3D12 debug error 1047): every class
         // except batches that only contain the fed heap, which no host queue
         // writes ([`Host::copies_behind_queues`]). Ported from MrEikka/jaxe
@@ -11110,6 +11122,9 @@ impl Host {
             return;
         }
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        crate::poolheap::back_if_named(&self.device, "uploads into textures", |see| {
+            uploads.iter().for_each(|u| see(&u.host.texture));
+        });
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = FastSet::default();
         let mut to_copy = Vec::new();
@@ -11838,6 +11853,7 @@ impl Host {
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
         let _zone = vx_tracy::zone!("mips: a level read back");
+        crate::poolheap::back_if_named(&self.device, "a level read back", |see| see(texture));
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
             let list = self.own_pair()?;
@@ -13641,8 +13657,9 @@ impl Host {
     /// staged views, drops retired objects inline, waits (bounded) for `vx-reaper`,
     /// and frees any replaced pool heaps whose reference count has reached zero.
     /// On NVIDIA (`crate::poolheap::presses`) Ray Reconstruction's guides go too,
-    /// and it is all done again within the same time while a pool is still held:
-    /// the title's other threads may still be releasing what was in it.
+    /// and a pool that is still held is taken off the card; until that can be, it
+    /// is all done again within the same time: the title's other threads may
+    /// still be releasing what was in it.
     fn let_replaced_pools_go_first(&self) -> (bool, usize) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
         if !crate::poolheap::presses() {
@@ -13651,11 +13668,32 @@ impl Host {
         crate::rr::reset_guides(None);
         loop {
             let (all, held) = self.let_replaced_pools_go_until(until);
-            if held == 0 || std::time::Instant::now() >= until {
+            if held == 0 || self.take_replaced_pools_off_card() || std::time::Instant::now() >= until {
                 return (all, held);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// `crate::poolheap::take_off_card`, with nothing running on the card and
+    /// no present on its way there.
+    fn take_replaced_pools_off_card(&self) -> bool {
+        let presenter = match self.presenter.try_lock() {
+            Ok(presenter) => presenter,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        let mut submitted = sendprep::lock(&self.submitted);
+        self.settle(&mut submitted, WHY_POOL);
+        let copied = self.present_queue.as_ref().is_none_or(|p| {
+            // SAFETY: a plain query of a live fence.
+            let done = unsafe { p.copied.GetCompletedValue() };
+            done >= p.copied_sent.load(Ordering::SeqCst)
+        });
+        let gone = copied && crate::poolheap::take_off_card(&self.device, crate::descriptor::slots_showing);
+        drop(submitted);
+        drop(presenter);
+        gone
     }
 
     /// One pass of [`Host::let_replaced_pools_go_first`], waiting no longer than `until`.
@@ -13812,6 +13850,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = submitted.unwrap_or_else(|| sendprep::lock(&self.submitted));
+        crate::poolheap::back_if_named(&self.device, "lists", |see| runs.iter().for_each(|list| list.each_resource(see)));
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -18258,6 +18297,24 @@ impl HostList {
         }
     }
 
+    /// Calls `see` with each resource the list names or holds: for
+    /// `crate::poolheap::back_if_named`.
+    fn each_resource(&self, see: &mut dyn FnMut(&ID3D12Resource)) {
+        for named in self.named.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            see(&named._copy.texture);
+        }
+        for (copy, ..) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            see(&copy.texture);
+        }
+        let deferred = self.deferred();
+        for copy in deferred.copies_held.values() {
+            see(&copy.buffer);
+        }
+        for resource in deferred.kept.iter().filter_map(|kept| kept.cast::<ID3D12Resource>().ok()) {
+            see(&resource);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
@@ -21581,6 +21638,10 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        crate::poolheap::back_if_named(&self.device, "a present", |see| {
+            see(texture);
+            over.iter().for_each(|plane| see(&plane.0.texture));
+        });
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible

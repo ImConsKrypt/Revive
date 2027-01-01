@@ -1776,6 +1776,8 @@ struct Context {
     camera_cut: Mutex<crate::dlssfg::CameraCutTracker>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
+    /// Dispatches in a row that Ray Reconstruction drew ([`spare_sr_goes`]).
+    rr_run: AtomicU64,
     /// Made for FSR or DittoSR: the runtime's side ([`crate::fsr`]); none otherwise.
     fsr: Option<crate::fsr::Context>,
     /// Made for Intel XeSS: the runtime's side ([`crate::xess`]); none otherwise.
@@ -1919,6 +1921,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::new(FeatureSlot::default()),
         camera_cut: Mutex::new(crate::dlssfg::CameraCutTracker::default()),
         dispatches: AtomicU64::new(0),
+        rr_run: AtomicU64::new(0),
         fsr,
         xess,
     };
@@ -2223,10 +2226,27 @@ fn enabled_by_default(name: &str) -> bool {
 }
 
 /// Keep the DLSS Super Resolution feature resident while DLSS Ray Reconstruction
-/// is active (`REVIVE_DLSS_KEEP_SR`: default on; `0`/`off` frees SR when RR runs).
-fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| enabled_by_default("REVIVE_DLSS_KEEP_SR"))
+/// is active (`REVIVE_DLSS_KEEP_SR`: `1` always, `0`/`off` never; unset, until
+/// [`spare_sr_goes`]).
+fn keep_sr_with_rr() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var_os("REVIVE_DLSS_KEEP_SR").map(|_| enabled_by_default("REVIVE_DLSS_KEEP_SR"))
+    })
+}
+
+/// Dispatches in a row Ray Reconstruction draws before the spare goes, so that
+/// a mode still settling does not make and free it in turn.
+const SPARE_SR_RUN: u64 = 30;
+
+/// Whether the Super Resolution feature beside Ray Reconstruction is let go
+/// of. One frame without the G-buffer makes it, and at 3440x1440 it then holds
+/// some 250 MB that a full card needs for what the frame draws to.
+fn spare_sr_goes(keep: Option<bool>, rr_run: u64, tight: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => rr_run >= SPARE_SR_RUN && tight(),
+    }
 }
 
 fn prewarm_sr_enabled() -> bool {
@@ -2743,8 +2763,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list.hold(Box::new(feature));
                 if succeeded(result) {
                     evaluated_reset = Some(effective_reset);
-                    if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
+                    let rr_run = ctx.rr_run.fetch_add(1, Relaxed) + 1;
+                    if spare_sr_goes(keep_sr_with_rr(), rr_run, crate::cardmem::tight) {
+                        if release_idle(&ctx.feature) {
+                            tracing::info!(
+                                rr_run,
+                                "DLSS: the Super Resolution model is let go of, Ray Reconstruction draws and the card \
+                                 is nearly full or REVIVE_DLSS_KEEP_SR=0"
+                            );
+                        }
                     } else if made && prewarm_sr_enabled() {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(rr_request, slot.feature.is_some(), slot.refused)
@@ -2776,6 +2803,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if evaluated_reset.is_none() {
+            ctx.rr_run.store(0, Relaxed);
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
             }
@@ -3221,6 +3249,16 @@ mod tests {
         assert!(!super::prewarm_room(8 << 30, 1 << 30));
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn the_spare_sr_model_goes_only_from_a_full_card_once_rr_has_settled() {
+        use super::{SPARE_SR_RUN, spare_sr_goes};
+        assert!(!spare_sr_goes(None, SPARE_SR_RUN - 1, || true));
+        assert!(!spare_sr_goes(None, SPARE_SR_RUN, || false));
+        assert!(spare_sr_goes(None, SPARE_SR_RUN, || true));
+        assert!(!spare_sr_goes(Some(true), SPARE_SR_RUN, || true));
+        assert!(spare_sr_goes(Some(false), 1, || false));
     }
 
     #[test]
