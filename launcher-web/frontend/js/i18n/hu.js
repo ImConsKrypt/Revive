@@ -554,6 +554,10 @@ export default {
   'Optional · native Radeon DX12 device & shader intrinsics': 'Opcionális · natív Radeon DX12 eszköz és shader-intrinsicek',
   // FSR Ray Regeneration & DLSS 4 Transformer Ray Reconstruction + SDK readiness
   'DLSS Ray Reconstruction': 'DLSS Ray Reconstruction',
+  'DLSS model': 'DLSS modell',
+  'The model DLSS upscales with. Auto picks the one suited to your card.': 'A modell, amellyel a DLSS felskáláz. Az Auto a kártyához illőt választja.',
+  'Ray Reconstruction model': 'Ray Reconstruction modell',
+  'The model Ray Reconstruction uses. D avoids ghosting behind moving cars.': 'A Ray Reconstruction modellje. A D elkerüli a szellemképet a mozgó autók mögött.',
   'FSR Ray Regeneration': 'FSR Ray Regeneration',
   'Uses DLSS 4 Transformer Ray Reconstruction on ray-traced reflections instead of DLSS SR (needs dlss\\nvngx_dlssd.dll). NVIDIA RTX only.': 'DLSS 4 Transformer Ray Reconstructiont használ a sugárkövetett tükröződésekhez a DLSS SR helyett (kell hozzá: dlss\\nvngx_dlssd.dll). Csak NVIDIA RTX.',
   'Uses AMD FidelityFX Ray Regeneration on ray-traced reflections before FSR upscaling (needs fidelityfx\\amd_fidelityfx_denoiser_dx12.dll). AMD Radeon RX 9000 (RDNA 4) only.': 'AMD FidelityFX Ray Regenerationt használ a sugárkövetett tükröződésekhez az FSR felskálázás előtt (kell hozzá: fidelityfx\\amd_fidelityfx_denoiser_dx12.dll). Csak AMD Radeon RX 9000 (RDNA 4).',

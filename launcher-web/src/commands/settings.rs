@@ -89,8 +89,10 @@ static CATEGORIES: [Category; 8] = [
         main: &[
             G("upscaler"),
             G("upscaler_mode"),
+            G("dlss_model"),
             G("upscaler_sharpening"),
             G("ray_reconstruction"),
+            G("rr_model"),
             G("ray_regeneration"),
             S("mip_bias"),
             G("frame_generation"),
@@ -269,7 +271,13 @@ fn item_shown(c: &Core, item: Item) -> bool {
         args: &c.d.plan.args,
     };
     match item {
-        G(k) => c.game_page.game_visible(k) && !GamePage::game_overridden(k, &fixed),
+        G(k) => {
+            c.game_page.game_visible(k)
+                && !GamePage::game_overridden(k, &fixed)
+                && c.game_page.model_visible(k, c.hw.gpu().is_some_and(crate::hw::GpuInfo::is_rtx), &fixed, |dll| {
+                    c.d.facts.paths.has_dlss_file(fixed.env, dll)
+                })
+        }
         S(k) => c.game_page.start_visible(k) && !GamePage::start_overridden(k, &fixed),
         L(_) => true,
     }
@@ -1334,6 +1342,24 @@ mod tests {
             .find(|r| r["key"] == "g:ray_reconstruction")
             .expect("g:ray_reconstruction shown on NVIDIA");
         assert_eq!(dlss_rr_row["title"], "DLSS Ray Reconstruction");
+
+        // A DLSS model's row comes and goes with what it is for, unsaved changes counted.
+        let dlss_dir = root.join("nv-dlss");
+        std::fs::create_dir_all(&dlss_dir).unwrap();
+        for dll in [crate::settings::DLSS_DLL, crate::settings::DLSS_RR_DLL] {
+            std::fs::write(dlss_dir.join(dll), b"dll").unwrap();
+        }
+        let models = |c: &Core| ["dlss_model", "rr_model"].map(|k| item_shown(c, G(k)));
+        assert_eq!(models(&nv_c), [false, false], "no DLSS folder");
+        nv_c.d.facts.paths.dlss_dir = Some(dlss_dir);
+        assert_eq!(models(&nv_c), [false, false], "FSR was written while there was no DLSS");
+        nv_c.game_page.set_pending("upscaler", "default");
+        assert_eq!(models(&nv_c), [true, false], "Auto is DLSS");
+        nv_c.game_page.set_pending("ray_reconstruction", "on");
+        assert_eq!(models(&nv_c), [true, true]);
+        nv_c.game_page.set_pending("upscaler", "fsr");
+        assert_eq!(models(&nv_c), [false, false]);
+        nv_c.game_page.revert();
 
         // The bounced light fix is a plain On/Off: it starts where the card's default is, and
         // turning it off warns only on a card known to need it.

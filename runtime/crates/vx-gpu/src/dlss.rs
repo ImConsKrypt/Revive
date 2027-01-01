@@ -1412,6 +1412,30 @@ fn preset_hints(
     ]
 }
 
+/// The settings' Super Resolution model (0: by card and mode).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a Super Resolution model (`None`: by card and mode), taken at the next dispatch,
+/// which makes the feature anew if it was made with another.
+pub fn ask_preset(preset: Option<u32>) {
+    ASKED_PRESET.store(preset.unwrap_or(0), Relaxed);
+}
+
+/// What `REVIVE_DLSS_PRESET` names as a preset number; `None` for nothing, or nothing known.
+pub fn named_preset(raw: &str) -> Option<u32> {
+    (!raw.trim().is_empty()).then(|| parse_preset(Some(raw), 0).ok()).flatten()
+}
+
+/// The preset every mode is asked with: the variable's, else the settings' (`dlss_model`).
+fn chosen_preset(named: Option<u32>, asked: u32) -> Option<u32> {
+    named.or((asked != 0).then_some(asked))
+}
+
+/// Whether DLSS is what upscales as the settings stand: chosen, or the default's pick.
+pub fn in_use() -> bool {
+    resolve_upscaler(effective_asked_upscaler(), ready).0 == DLSS
+}
+
 fn preset_for_quality(arch: crate::mfg::Arch, preset_override: Option<u32>, quality: i32) -> u32 {
     if let Some(p) = preset_override {
         return p;
@@ -1652,6 +1676,8 @@ struct Feature {
     /// `None`: Super Resolution; `Some(packed)`: Ray Reconstruction with
     /// packed (`true`) or separate (`false`) roughness.
     packed: Option<bool>,
+    /// The model it was made with ([`FeatureRequest::preset`]).
+    preset: Option<u32>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1704,6 +1730,16 @@ struct FeatureRequest {
     quality: i32,
     auto_exposure: bool,
     packed: Option<bool>,
+    /// The models asked: Super Resolution's (`None`: by card and mode) and Ray Reconstruction's.
+    sr_preset: Option<u32>,
+    rr_preset: u32,
+}
+
+impl FeatureRequest {
+    /// The model that the feature this asks for is made with.
+    fn preset(&self) -> Option<u32> {
+        if self.packed.is_some() { Some(self.rr_preset) } else { self.sr_preset }
+    }
 }
 
 struct FeatureSlot<T = Feature> {
@@ -2055,7 +2091,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let FeatureRequest { render, output, quality, auto_exposure, packed, sr_preset, rr_preset } = request;
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -2083,8 +2119,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
 
-    let rr_preset = packed.map(|_| crate::rr::preset());
-    for (hint, preset) in preset_hints(ngx.arch, ngx.preset_override, rr_preset) {
+    let rr_preset = packed.map(|_| rr_preset);
+    for (hint, preset) in preset_hints(ngx.arch, sr_preset, rr_preset) {
         map.set_u32(hint, preset);
     }
     let (feature_id, kind_label, chosen_preset) = if let (Some(roughness_packed), Some(rr_preset)) = (packed, rr_preset) {
@@ -2093,7 +2129,7 @@ fn make_feature(
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
         (NGX_FEATURE_SUPER_SAMPLING_DENOISING, "Ray Reconstruction", rr_preset)
     } else {
-        (NGX_FEATURE_SUPER_SAMPLING, "DLSS", preset_for_quality(ngx.arch, ngx.preset_override, quality))
+        (NGX_FEATURE_SUPER_SAMPLING, "DLSS", preset_for_quality(ngx.arch, sr_preset, quality))
     };
 
     let mut handle = std::ptr::null_mut();
@@ -2132,6 +2168,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: request.preset(),
     })
 }
 
@@ -2151,6 +2188,7 @@ fn ensure_feature(
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
             && f.packed == request.packed
+            && f.preset == request.preset()
     }) {
         return (slot.feature.clone(), false);
     }
@@ -2646,6 +2684,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             quality,
             auto_exposure,
             packed: None,
+            sr_preset: chosen_preset(ngx.preset_override, ASKED_PRESET.load(Relaxed)),
+            rr_preset: crate::rr::preset(),
         };
 
         let rr_reset = reset || crate::rr::switching(true);
@@ -2921,6 +2961,17 @@ mod tests {
     }
 
     #[test]
+    fn the_variable_wins_over_the_settings_dlss_model() {
+        assert_eq!(super::chosen_preset(None, 0), None);
+        assert_eq!(super::chosen_preset(None, super::PRESET_L), Some(super::PRESET_L));
+        assert_eq!(super::chosen_preset(Some(super::PRESET_K), super::PRESET_L), Some(super::PRESET_K));
+        assert_eq!(super::chosen_preset(Some(0), super::PRESET_L), Some(0));
+        assert_eq!(super::named_preset(" "), None);
+        assert_eq!(super::named_preset("l"), Some(super::PRESET_L));
+        assert_eq!(super::named_preset("z"), None);
+    }
+
+    #[test]
     fn an_asked_preset_wins_over_the_architecture_default() {
         let k = default_preset(Arch::AmpereTuring);
         assert_eq!(parse_preset(Some("M"), k), Ok(13));
@@ -3144,8 +3195,16 @@ mod tests {
             quality: 2,
             auto_exposure: true,
             packed: Some(true),
+            sr_preset: None,
+            rr_preset: 4,
         };
         let sr = super::FeatureRequest { packed: None, ..rr };
+        // Each feature goes by its own model: another one for Ray Reconstruction leaves
+        // Super Resolution's feature as it is, and the other way round.
+        assert_eq!((rr.preset(), sr.preset()), (Some(4), None));
+        let other = super::FeatureRequest { sr_preset: Some(super::PRESET_K), ..rr };
+        assert_eq!(other.preset(), rr.preset());
+        assert_eq!(super::FeatureRequest { rr_preset: 5, ..sr }.preset(), sr.preset());
         assert_eq!(super::standby_request(rr, false, None), Some(sr));
         assert_eq!(super::standby_request(rr, true, None), None);
         assert_eq!(super::standby_request(rr, false, Some(sr)), None);

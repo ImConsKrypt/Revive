@@ -117,7 +117,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction", "ray_regeneration", "+mip_bias", "+fsr_version"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "dlss_model", "upscaler_sharpening", "ray_reconstruction", "rr_model", "ray_regeneration", "+mip_bias", "+fsr_version"]),
             ("look.section.detail", &["taa", "texture_detail", "heat_mirage", "bounced_light_fix", "+graphics_preset"]),
         ],
     ),
@@ -201,7 +201,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            super::shown(s.opts[o].def).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
