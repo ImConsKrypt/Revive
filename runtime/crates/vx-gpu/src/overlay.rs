@@ -20,6 +20,7 @@ pub mod hud;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub(crate) mod task;
 pub(crate) mod time_left;
 
 use std::sync::Mutex;

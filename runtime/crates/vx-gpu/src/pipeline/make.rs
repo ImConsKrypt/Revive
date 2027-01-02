@@ -52,6 +52,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::affinity;
+use crate::overlay::task::{Done, Task};
 use crate::overlay::time_left::{Shown, TimeLeft};
 
 use super::Shader;
@@ -2747,8 +2748,7 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("vx-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
-        let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-        let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut task = Task::new();
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool, Option<Shown>)> = None;
         let mut time_left = TimeLeft::new();
@@ -2811,9 +2811,11 @@ fn progress() {
             };
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
-            let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
-            let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // One passed over at the menu has its entry on disk: a cached one too.
+            let cached =
+                super::blobs::LOADED.load(Ordering::Relaxed) + super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+            let compiled = super::blobs::MADE.load(Ordering::Relaxed);
+            let loading_cache = task.loading(Instant::now(), Done { cached, compiled });
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 let settle = if LISTED_COUNT.load(Ordering::Relaxed) > 0 {
@@ -2861,9 +2863,8 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-                    // The next batch has a pace of its own.
+                    // The next batch has a task and a pace of its own.
+                    task = Task::new();
                     (time_left, said) = (TimeLeft::new(), Shown::Estimating);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
