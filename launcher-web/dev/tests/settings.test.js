@@ -61,6 +61,44 @@ const tests = {
     eq(summary('fsr', 'ultra performance'), 'Render 848 × 480 → 2560 × 1440');
     eq(summary('xess', 'native'), 'Native 2560 × 1440');
   },
+  async 'Fixes & tweaks sits above Launcher & look, warns, and each fix is a switch'() {
+    await openCat('Fixes & tweaks');
+    const names = $$('.cat').map((x) => x.textContent);
+    ok(names.at(-2).startsWith('Fixes & tweaks') && names.at(-1).startsWith('Launcher & look'), names.join());
+    ok($('.saves-card .info-line.attn').textContent.includes('Back up your saves'), 'the risk');
+    eq($$('.cat-body [data-row^="s:fix_"]').length, 21);
+    ok($$('.cat-body [data-row^="s:fix_"] .toggle').every((x) => x.getAttribute('aria-checked') === 'false'), 'all off');
+    calls.length = 0;
+    $('[data-row="s:fix_lost_lines"] .toggle').click();
+    await until(() => sets().length, 'set_setting');
+    eq(sets(), [['s:fix_lost_lines', '1']]);
+    await until(() => $('[data-row="s:fix_lost_lines"] .toggle').getAttribute('aria-checked') === 'true', 'on');
+    $('[data-row="s:fix_lost_lines"] .toggle').click();
+    await until(() => sets().length === 2, 'set_setting');
+    eq(sets()[1], ['s:fix_lost_lines', '0']);
+  },
+  async 'restoring saves asks before anything is replaced'() {
+    await openCat('Fixes & tweaks');
+    const { api } = await import('../../frontend/js/main.js');
+    const ask = api.confirm;
+    const done = () => calls.filter(([c]) => c === 'saves_restore_zip').map(([, a]) => a.path);
+    try {
+      for (const yes of [false, true]) {
+        calls.length = 0;
+        let asked = null;
+        api.confirm = async (x) => { ok(!done().length, 'asked first'); asked = x; return yes; };
+        $('[data-act="saves-restore"]').click();
+        await until(() => asked, 'the question');
+        ok(asked.danger && asked.text.includes('SaveGameBackup-') && asked.text.includes('62'), asked.text);
+        await sleep(60);
+        eq(done().length, yes ? 1 : 0, yes ? 'after yes' : 'after no');
+      }
+      calls.length = 0;
+      $('[data-act="saves-backup"]').click();
+      await until(() => calls.some(([c]) => c === 'saves_backup_zip'), 'saves_backup_zip');
+    } finally { api.confirm = ask; }
+    await openCat('Quick setup');
+  },
   async 'Settings opens on Quick setup with the backend\'s rows, grouped by category'() {
     eq(title(), 'Quick setup');
     eq(rowKeys(), QUICK);
@@ -108,8 +146,8 @@ const tests = {
     $('[data-key="cat-quick"]').focus();
     ok(press('ArrowDown').defaultPrevented, 'handled');
     eq(active().dataset.key, 'cat-0');
-    press('End'); eq(active().dataset.key, 'cat-7');
-    press('ArrowDown'); eq(active().dataset.key, 'cat-7');
+    press('End'); eq(active().dataset.key, 'cat-8');
+    press('ArrowDown'); eq(active().dataset.key, 'cat-8');
     press('Home'); eq(active().dataset.key, 'cat-quick');
   },
   async 'arrow keys move in a segmented control without changing it'() {

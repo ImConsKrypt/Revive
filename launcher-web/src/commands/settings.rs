@@ -66,7 +66,10 @@ struct Category {
 /// The performance overlay's category (it shows the HUD).
 const HUD_CATEGORY: usize = 4;
 
-static CATEGORIES: [Category; 8] = [
+/// The mission fixes' category (it shows the warning and the save backup).
+const FIXES_CATEGORY: usize = 7;
+
+static CATEGORIES: [Category; 9] = [
     Category {
         name: "Display",
         icon: "monitor",
@@ -156,6 +159,36 @@ static CATEGORIES: [Category; 8] = [
         about: "The menu over the game (F10): its look and language.",
         main: &[S("style"), S("see"), S("text"), G("language")],
         more: &[],
+    },
+    Category {
+        name: "Fixes & tweaks",
+        icon: "bandage",
+        about: "Corrects mistakes in the game's own missions. Each one is optional and off at first.",
+        main: &[
+            S("fix_lost_lines"),
+            S("fix_mission_mixups"),
+            S("fix_stuck_moments"),
+            S("fix_stunt_jumps"),
+            S("fix_script_time"),
+            S("fix_full_picks"),
+            S("fix_minigame_controls"),
+        ],
+        more: &[
+            S("fix_hideout_talks"),
+            S("fix_wanted_limit"),
+            S("fix_unsure_timing"),
+            S("fix_second_group"),
+            S("fix_own_dispute"),
+            S("fix_sleep_scene"),
+            S("fix_soft_triggers"),
+            S("fix_tiring_prompt"),
+            S("fix_tv_call"),
+            S("fix_water_level"),
+            S("fix_third_mood"),
+            S("fix_hideout_remark"),
+            S("fix_moved_furniture"),
+            S("fix_middle_lift"),
+        ],
     },
     Category {
         name: "Launcher & look",
@@ -446,6 +479,8 @@ fn start_row(c: &Core, k: &str) -> Option<Value> {
     let use_pills = !use_slider && o.values.len() <= 4 && total <= 34;
     let control = if speaker {
         speaker_control(o, &shown)
+    } else if o.key.starts_with("fix_") {
+        json!({"type": "toggle", "value": shown == "1"})
     } else if use_slider {
         json!({"type": "slider", "options": o.values.iter().map(|(v, n)| opt(*v, *n)).collect::<Vec<_>>(), "value": shown})
     } else if use_pills {
@@ -890,6 +925,7 @@ pub fn view(c: &mut Core) -> Value {
                 "main": main, "more": more, "more_changed": more_changed,
                 "untested": i == 2,
                 "hud": i == HUD_CATEGORY,
+                "saves": i == FIXES_CATEGORY,
             })
         })
         .collect();
@@ -1195,6 +1231,69 @@ pub fn import_settings(app: State<App>, h: AppHandle) -> Value {
         }
         c.persist();
         view(c)
+    })
+}
+
+/// Backup saves…: the saves as one zip, where the player wants it.
+#[tauri::command(async)]
+pub fn saves_backup_zip(app: State<App>, h: AppHandle) {
+    if with(&app, &h, |c| {
+        let playing = c.game.is_some();
+        if playing {
+            c.say("Close the game first: it may be writing a save.", "attn");
+        }
+        playing
+    }) {
+        return;
+    }
+    let path = rfd::FileDialog::new()
+        .set_title("Back up the saves")
+        .set_file_name(crate::save_zip::file_name())
+        .add_filter("Save backup", &["zip"])
+        .save_file();
+    let Some(path) = path else { return };
+    with(&app, &h, |c| {
+        if c.game.is_some() {
+            return c.say("Close the game first: it may be writing a save.", "attn");
+        }
+        match crate::save_zip::write(&c.data_dir(), &path) {
+            Ok(Some(_)) => c.say(format!("Saves backed up to {}.", path.display()), "ok"),
+            Ok(None) => c.say("There are no saves to back up yet.", "warn"),
+            Err(e) => c.say(format!("No backup made: {e}."), "err"),
+        }
+    })
+}
+
+/// Restore saves…: picks a zip and checks it whole. Nothing is changed: the page asks with what
+/// this returns, then calls [`saves_restore_zip`]. Null: nothing picked.
+#[tauri::command(async)]
+pub fn saves_pick_zip() -> Result<Value, String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Choose a save backup")
+        .add_filter("Save backup", &["zip"])
+        .pick_file();
+    let Some(path) = path else { return Ok(Value::Null) };
+    let found = crate::save_zip::check(&path).map_err(|e| format!("This file cannot be restored: {e}."))?;
+    Ok(json!({
+        "path": path.display().to_string(),
+        "name": path.file_name().map(|n| n.to_string_lossy()),
+        "files": found.files,
+        "size": crate::saves::size_text(found.size),
+    }))
+}
+
+/// Puts a zip's saves back (the page asked first). The saves there now are backed up first.
+#[tauri::command(async)]
+pub fn saves_restore_zip(app: State<App>, h: AppHandle, path: String) {
+    with(&app, &h, |c| {
+        if c.game.is_some() {
+            return c.say("Close the game first, then restore.", "attn");
+        }
+        match crate::save_zip::restore(&c.data_dir(), std::path::Path::new(&path)) {
+            Ok(()) => c.say("Saves restored. The ones they replaced are in Tools, under the save backups.", "ok"),
+            Err(e) => c.say(format!("Not restored: {e}."), "err"),
+        }
+        c.saves.at = None;
     })
 }
 

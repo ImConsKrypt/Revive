@@ -397,6 +397,38 @@ Each changes the title's code before it runs, only in the retail build whose byt
 | `REVIVE_OBJECT_ROOM` | `0`, `1` | `1` | The title's pool of the world's things that are there in full (records of 0x730 bytes, made once at boot for 1,500) is made for 3,000, so a crowded street with the crowd and the traffic at their most, or a longer draw distance, does not run it empty and end the run at the title's `int3` (`0x80000003` at title+0x515566B). Only the one call that makes the pool is given the larger count (title+0x5BB1122); all that hangs on the count is made from it there or read from the pool. Memory only (2.6 MB, once): nothing is drawn or simulated differently, and the draw distance and the densities are the title's. The record's size, the take that stops the title and the call itself are compared before anything is written. `0` leaves the title's pool. Ported from Xiaohu 4.1.0 3e0a7d7 (Darner's finding). |
 | `REVIVE_TITLE_ENDS` | `0`, `1`, or a list of `lookup`, `model`, `interior`, `requests`, `uploads`, `saves` | all six (unset, or `1`) | Six places where the title ends the run, or stands still for good, over something its own code does not look at; none changes what happens while the title's own code goes well. `lookup`: a search of the frame's table for a thing of the world that is gone ends at an empty place, as the title's other search of that kind does, instead of going round until the 30 s watchdog ends the run (title+0x50EB9D1). `model`: the check whether a model is loaded answers no for the handle of no model instead of reading 16 GB behind its table (title+0x4E685C1). `interior`: an interior not made whole yet gives an empty box, which the search passes over by itself, instead of a read at address 0x70 (title+0x50E7329). `requests`: a request emptied while the title waited for a lock is passed over instead of read at 0x28 (title+0x1EC8C3D). `uploads`: a job's list of loading queues ends with its last one instead of moving memory past the end of its stack (title+0x53FEB7B). `saves`: the title waits 400 of its frames for the memory a save needs instead of 100, which is under a second at 120 frames a second (title+0x1420E9C); a save whose memory comes is as quick as before. A list places only the guards it names (`lookup,model,interior,requests,uploads` is all but `saves`), `0` none; a name that is no guard's is said in the log. Each compares all the code it goes by before it writes. Ported from Xiaohu 4.1.0 3e0a7d7; who found what is in `CREDITS.md`. |
 
+### Mission fixes (all cards)
+
+Mistakes of the game's own mission scripts, corrected in memory when the game loads the script
+(build 1.0.2.1 only; no game file is changed). Each is off unless set to `1`; the launcher sets
+them under Settings > Fixes & tweaks. A mission that runs differently can end up in a save: back
+the saves up first. The original behaviour returns with the next start without the variable.
+Checked with unit tests; not confirmed in gameplay.
+
+| Variable | Values | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `REVIVE_FIX_LOST_LINES` | `1` | off | Spoken lines that never played are heard, and a few no longer repeat without end. |
+| `REVIVE_FIX_MISSION_MIXUPS` | `1` | off | In missions, orders meant for one person, car or lift no longer go to another. |
+| `REVIVE_FIX_STUCK_MOMENTS` | `1` | off | Trains run again after one mission, and a partner you call turns up. |
+| `REVIVE_FIX_STUNT_JUMPS` | `1` | off | Stunt jumps no longer stay off after one mission when you leave its car at the wrong moment. |
+| `REVIVE_FIX_SCRIPT_TIME` | `1` | off | Button prompts, waits and reactions in missions last as long at a high frame rate as at 30 FPS. |
+| `REVIVE_FIX_FULL_PICKS` | `1` | off | Random picks of a line, a place or a move can also give the last one on their list. |
+| `REVIVE_FIX_MINIGAME_CONTROLS` | `1` | off | The twin-stick arcade shooter also aims and fires straight up and down. |
+| `REVIVE_FIX_HIDEOUT_TALKS` | `1` | off | At six hideouts the talk starts half the time; in the original game it never does. May be intended. |
+| `REVIVE_FIX_WANTED_LIMIT` | `1` | off | After eight missions the wanted level stops at five stars again, not at six. May be intended. |
+| `REVIVE_FIX_UNSURE_TIMING` | `1` | off | More waits and steps last as long at a high frame rate as at 30 FPS. Some could become too slow. |
+| `REVIVE_FIX_SECOND_GROUP` | `1` | off | In one encounter you are set against a second group too, not twice against the first. May be intended. |
+| `REVIVE_FIX_OWN_DISPUTE` | `1` | off | In one encounter with cars, the second and third person end by their own dispute, not the first one's. May be intended. |
+| `REVIVE_FIX_SLEEP_SCENE` | `1` | off | Going to sleep shows its other scene, the one with the alarm, half the time. May be intended. |
+| `REVIVE_FIX_SOFT_TRIGGERS` | `1` | off | Meditation accepts both triggers pressed most of the way, not only fully. May be intended. |
+| `REVIVE_FIX_TIRING_PROMPT` | `1` | off | In one fight challenge each button prompt starts as easy as the first. May be intended. |
+| `REVIVE_FIX_TV_CALL` | `1` | off | The television comes on as soon as a phone call ends, not when the phone closes. |
+| `REVIVE_FIX_WATER_LEVEL` | `1` | off | A water level chosen at random can also be the normal one, not only low or high. May be intended. |
+| `REVIVE_FIX_THIRD_MOOD` | `1` | off | In story talks a third mood can come even when the two leads are not on good terms. Probably intended. |
+| `REVIVE_FIX_HIDEOUT_REMARK` | `1` | off | At one more hideout a general remark is heard half the time. The usual reminder can follow right after it. |
+| `REVIVE_FIX_MOVED_FURNITURE` | `1` | off | When the safehouse furniture is moved, the old set goes at once. Another set may then stay. |
+| `REVIVE_FIX_MIDDLE_LIFT` | `1` | off | In one mission the middle lift waits when you leave your companion in it. Risky: it may stay open and stop the mission. |
+
 <!-- batch B4 -->
 ### GPU correctness ports (batch B4)
 | Variable | Values | Default | Description |

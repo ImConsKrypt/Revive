@@ -633,6 +633,8 @@ retains its attribution comment):
   MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc.), and two lossless DXIL bitcode
   passes in `vx-shader` (`REVIVE_HOIST_BRANCH_READS` single-predecessor diamond pure read-only
   load hoisting and `REVIVE_ONE_LANE_ATOMICS` wave-coalesced 1-increment UAV counter atomics).
+  Its v3.2.0 mission script fixes are ported to `runtime/apps/victory/src/script_fixes.rs` and
+  `script_fixes/` (`REVIVE_FIX_*`, off by default).
 - **AMD FidelityFX SDK v2.4.0 (`ffx_denoiser.h` v1.2.1)**
   (`https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, MIT License, Copyright (c)
   2024–2025 Advanced Micro Devices, Inc.): C ABI descriptor layouts, surface format codes, and
