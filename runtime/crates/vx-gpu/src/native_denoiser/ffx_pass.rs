@@ -2576,6 +2576,48 @@ mod tests {
         ]
     }
 
+    /// Cards seen to answer with the mirrored name of a direction on the octahedral seam. Only the
+    /// NVIDIA GeForce RTX 3080 Ti so far; every other adapter is held to the exact answer.
+    fn answers_with_the_seam_mirror(vendor: u32, device: u32) -> bool {
+        (vendor, device) == (0x10DE, 0x2208)
+    }
+
+    /// Whether `got` is the encoding `expected`. On the left and right edge of the octahedral map
+    /// `(x, y)` and `(x, 1 - y)` are one direction, and the sign of a component that rounds to
+    /// about zero decides which comes out: `seam_mirror` accepts both there, and only there.
+    fn octahedron_matches(got: [f32; 2], expected: [f32; 2], tolerance: f32, seam_mirror: bool) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < tolerance;
+        let on_seam = near(expected[0], 0.0) || near(expected[0], 1.0);
+        near(got[0], expected[0])
+            && (near(got[1], expected[1]) || (seam_mirror && on_seam && near(got[1], 1.0 - expected[1])))
+    }
+
+    #[test]
+    fn the_seam_mirror_is_one_direction_and_is_accepted_only_on_the_seam_of_a_listed_card() {
+        let decode = |e: [f32; 2]| {
+            let (x, y) = (e[0] * 2.0 - 1.0, e[1] * 2.0 - 1.0);
+            let z = 1.0 - x.abs() - y.abs();
+            let t = (-z).max(0.0);
+            [x - t.copysign(x), y - t.copysign(y), z]
+        };
+        let seam = cpu_encode_octahedron_unorm([-0.6, 0.0, -0.8]);
+        let mirror = [seam[0], 1.0 - seam[1]];
+        for (a, b) in decode(seam).into_iter().zip(decode(mirror)) {
+            assert!((a - b).abs() < 1e-6, "{seam:?} and {mirror:?} are one direction");
+        }
+        assert!(octahedron_matches(mirror, seam, 4e-3, true));
+        assert!(!octahedron_matches(mirror, seam, 4e-3, false), "other cards: exact answer only");
+        assert!(!octahedron_matches([seam[0], 0.5], seam, 4e-3, true), "another direction");
+
+        let inside = cpu_encode_octahedron_unorm([0.3, 0.5, 0.8]);
+        assert!(octahedron_matches(inside, inside, 4e-3, true));
+        assert!(!octahedron_matches([inside[0], 1.0 - inside[1]], inside, 4e-3, true), "off the seam");
+
+        assert!(answers_with_the_seam_mirror(0x10DE, 0x2208), "RTX 3080 Ti");
+        assert!(!answers_with_the_seam_mirror(0x10DE, 0x2206), "RTX 3080");
+        assert!(!answers_with_the_seam_mirror(0x1002, 0x2208), "another maker's id");
+    }
+
     fn unpack_r10g10b10a2_unorm(word: u32) -> [f32; 4] {
         let r = (word & 0x3ff) as f32 / 1023.0;
         let g = ((word >> 10) & 0x3ff) as f32 / 1023.0;
@@ -3193,6 +3235,9 @@ mod tests {
         queue: ID3D12CommandQueue,
         fence: ID3D12Fence,
         fence_value: u64,
+        /// The card may answer with the other name of a direction on the octahedral seam
+        /// ([`octahedron_matches`]).
+        seam_mirror: bool,
     }
 
     impl GpuHarness {
@@ -3223,6 +3268,7 @@ mod tests {
                     continue;
                 }
                 if let Some(mut gpu) = Self::new(&adapter) {
+                    gpu.seam_mirror = answers_with_the_seam_mirror(desc.VendorId, desc.DeviceId);
                     let name = String::from_utf16_lossy(&desc.Description);
                     eprintln!("[ffx_pass gpu test] adapter: {}", name.trim_end_matches('\0'));
                     check(&mut gpu);
@@ -3249,6 +3295,7 @@ mod tests {
                     queue,
                     fence,
                     fence_value: 0,
+                    seam_mirror: false,
                 })
             }
         }
@@ -3870,7 +3917,7 @@ mod tests {
         let nr1 = unpack_r10g10b10a2_unorm(nr_words[1]);
         let exp_oct1 = cpu_encode_octahedron_unorm(n1);
         assert!(
-            (nr1[0] - exp_oct1[0]).abs() < 4e-3 && (nr1[1] - exp_oct1[1]).abs() < 4e-3,
+            octahedron_matches([nr1[0], nr1[1]], exp_oct1, 4e-3, gpu.seam_mirror),
             "neg-Z octahedral mismatch: got {nr1:?}, expected {exp_oct1:?}"
         );
         assert!((nr1[2] - 0.80).abs() < 5e-3 && nr1[3] == 0.0, "{nr1:?}");
