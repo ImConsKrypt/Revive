@@ -490,6 +490,7 @@ identify the controller, renderer and launcher work adapted here.
 | **fast-bcpack**, https://github.com/SergeAx/fast-bcpack, by **Sergey Aksenov** (`@SergeAx`, `skuza-oss/vodka#470`) | MIT OR Apache-2.0 | AVX2/scalar BCPack BC1–BC7 texture decompression (`runtime/crates/vx-formats/src/bcpack.rs`). |
 | **NVIDIA Image Scaling (NIS)** | MIT | `runtime/crates/vx-gpu/src/nis` (licence in the folder). |
 | **AMD FidelityFX SDK**, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK | MIT (API); AMD's licence (DLLs) | The API larp calls; the signed DLLs ship only in release packages. |
+| **MFG Unlocker**, https://github.com/dashdogy/MFG-Unlocker, by **dashdogy** | MIT | Nothing in the source. The external mod that lets DLSS frame generation run on RTX 20 and RTX 30 cards; the launcher can download its v1.8.2 release, with NVIDIA Streamline v2.14.16 (MIT). Neither is bundled. |
 | Rust crates | see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | Dependencies of the runtime and the launcher. |
 
 ## Ideas from victory-bogdy
