@@ -881,6 +881,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/host/meshtrim.rs", include_str!("host/meshtrim.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/make/prepare.rs", include_str!("make/prepare.rs")),
+    ("pipeline/make/work.rs", include_str!("make/work.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/split.rs", include_str!("split.rs")),
