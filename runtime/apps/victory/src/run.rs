@@ -501,6 +501,8 @@ pub fn run(
     // The title's thread priorities retuned (`REVIVE_TITLE_PRIO=lmb`, off by
     // default), on the known build only.
     vx_hle::modules::placement::title_prio::install(&hash, image.base());
+    // NVIDIA cards: the driver's command memory taken ahead, its background work ended.
+    vx_gpu::ready_for_play();
     // The render thread's fence poll asleep on the fence instead of spinning
     // `Sleep(0)` (`REVIVE_FENCE_POLL_SLEEP`, on by default; `0` leaves `Sleep(0)`);
     // every byte is compared first.

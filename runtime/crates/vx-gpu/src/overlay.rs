@@ -296,6 +296,11 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// Whether the settings menu is on the screen.
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
@@ -801,7 +806,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_cover};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -850,7 +855,16 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
     return c;
 }
+// How much the picture hides of what is under it, no colour.
+[RootSignature(RS)]
+float4 hides(float4 at : SV_Position) : SV_Target {
+    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
+    return float4(1.0, 1.0, 1.0, (picture.Load(p.y * pitch + p.x * 4) >> 24) / 255.0);
+}
 "#;
+
+    /// The target of `hides`, of one channel.
+    pub(super) const COVER: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 
     struct Pass {
         root: ID3D12RootSignature,
@@ -883,6 +897,16 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
             return p.clone();
         }
+        let hides = (format == COVER).then(|| crate::host::compile(SOURCE, s!("hides"), s!("ps_5_1")));
+        let ps = match &hides {
+            None => &pass.ps,
+            Some(Ok(ps)) => ps,
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "overlay: no pass for what the panels cover");
+                made.push((format.0, None));
+                return None;
+            }
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -903,7 +927,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&pass.root),
                 VS: code(&pass.vs[..]),
-                PS: code(&pass.ps[..]),
+                PS: code(&ps[..]),
                 BlendState: blend,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -927,7 +951,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     fn takes(format: DXGI_FORMAT) -> bool {
-        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]
+        [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, COVER]
             .contains(&format)
     }
 
@@ -1057,6 +1081,9 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        if crate::slfg::live() {
+            LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
@@ -1181,7 +1208,62 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        if crate::slfg::live() {
+            LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels: None, at: [x, y, f.Width, f.Height] });
+        }
         Some(buffer.clone())
+    }
+
+    /// A panel the present's list drew, for [`record_cover`]: its picture and the
+    /// bytes of a row of it (`None`: a solid one), and its place and size.
+    #[derive(Clone)]
+    struct Laid {
+        pixels: Option<(ID3D12Resource, u32)>,
+        at: [u32; 4],
+    }
+
+    // SAFETY: a D3D12 buffer, free-threaded.
+    unsafe impl Send for Laid {}
+
+    /// The panels of the last present with any, in the order drawn; kept only
+    /// where Streamline presents (`crate::slfg`).
+    static LAID: Mutex<Vec<Laid>> = Mutex::new(Vec::new());
+
+    /// Records into `list` how much the panels of this present hide of each pixel
+    /// under them, over what `cover` holds: a texture of one channel and of the
+    /// back buffer's size, in the copy-destination state. Returns the buffers
+    /// read, which the caller keeps until the list has run.
+    pub(crate) fn record_cover(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        cover: &ID3D12Resource,
+        [width, height]: [u32; 2],
+    ) -> Vec<ID3D12Resource> {
+        if !super::shown() {
+            return Vec::new();
+        }
+        let laid = LAID.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut read = Vec::new();
+        for Laid { pixels, at: [x, y, w, h] } in laid {
+            if let Some((pixels, pitch)) = pixels {
+                let format = super::blend::COVER;
+                if super::blend::draw(host, list, cover, format, (width, height), &pixels, pitch, (x, y), (w, h)) {
+                    read.push(pixels);
+                }
+                continue;
+            }
+            let (right, bottom) = ((x + w).min(width) as i32, (y + h).min(height) as i32);
+            let whole = windows::Win32::Foundation::RECT { left: x as i32, top: y as i32, right, bottom };
+            let (copied, drawn) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let view = host.rtv(0, Some(cover), None);
+            // SAFETY: the caller's open list and texture, and a view of that one.
+            unsafe {
+                list.ResourceBarrier(&[crate::host::transition(cover, copied, drawn)]);
+                list.ClearRenderTargetView(view, &[1.0; 4], Some(&[whole]));
+                list.ResourceBarrier(&[crate::host::transition(cover, drawn, copied)]);
+            }
+        }
+        read
     }
 
     /// The painted picture in `d`, blended over the output at `place` (the
@@ -1208,8 +1290,13 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, d.inset),
             Place::Pause => super::pause_origin(width, height, f.Width, f.Height),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        let drawn =
+            super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height));
+        if drawn && crate::slfg::live() {
+            let laid = Laid { pixels: Some((buffer.clone(), f.RowPitch)), at: [at.0, at.1, f.Width, f.Height] };
+            LAID.lock().unwrap_or_else(|e| e.into_inner()).push(laid);
+        }
+        drawn.then(|| buffer.clone())
     }
 
 }

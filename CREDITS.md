@@ -129,6 +129,15 @@ identify the controller, renderer and launcher work adapted here.
     carry float bits as `f32` joins, which drops the bitcasts on a loop's edges
     (`retype_float_phis`; a join that takes a signalling-NaN constant or is read as an
     integer stays `i32`).
+- **From Tequila v1.1.0** (commit 156812b6; GPL-3.0-or-later; parts of it from VODKA v0.9.0 and
+  larp-more-better, as its own credits say), all on NVIDIA cards only and with no switch back:
+  uploads in a list ahead of the frame's own instead of on the copy queue
+  (`host.rs` `uploads_ahead`); ray tracing builds side by side on scratch of their own, with
+  waits between them that name what they wait for (`rt_nvidia.rs`); the driver's command memory
+  taken before the title starts (`allocators.rs` `take_memory_ahead`) and its background shader
+  compiles ended then; what Streamline's frame generation is given and when it starts afresh
+  (`slfg/handover.rs`); and per-program shader profiles
+  (`vx-shader/src/emit/by_hash/nvidia_profiles.rs`).
 
 ## Fixes from jaxe
 
