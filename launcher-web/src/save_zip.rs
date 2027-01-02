@@ -127,7 +127,9 @@ fn pack(entries: &[Entry]) -> Result<Vec<u8>, String> {
 }
 
 fn u16_at(z: &[u8], at: usize) -> Option<usize> {
-    Some(usize::from(u16::from_le_bytes(z.get(at..at.checked_add(2)?)?.try_into().ok()?)))
+    Some(usize::from(u16::from_le_bytes(
+        z.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    )))
 }
 
 fn u32_at(z: &[u8], at: usize) -> Option<u32> {
@@ -266,9 +268,11 @@ pub fn write(data: &Path, to: &Path) -> Result<Option<Found>, String> {
         return Ok(None);
     }
     let dir = saves::saves_dir(data);
-    if to.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| {
-        dir.canonicalize().is_ok_and(|d| p.starts_with(d))
-    }) {
+    if to
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|p| dir.canonicalize().is_ok_and(|d| p.starts_with(d)))
+    {
         return Err("choose a place outside the game's own saves folder".into());
     }
     let mut entries = vec![Entry {
@@ -345,7 +349,10 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         assert_eq!(write(&data, &zip), Ok(None));
         let saves = saves::saves_dir(&data);
-        let (a, b) = (saves.join("slot~1").join("v2").join("0"), saves.join("slot~1").join("v2").join("empty"));
+        let (a, b) = (
+            saves.join("slot~1").join("v2").join("0"),
+            saves.join("slot~1").join("v2").join("empty"),
+        );
         std::fs::create_dir_all(saves.join("nothing")).unwrap();
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::write(&a, [7u8; 5000]).unwrap();
@@ -384,11 +391,27 @@ mod tests {
 
     #[test]
     fn names_that_leave_the_folder_are_refused() {
-        for n in ["../a", "saves/../../a", "/a", "C:/a", "saves\\a", "saves//a", "saves/a. ", "saves/NUL.txt", "saves/com1", ""] {
+        for n in [
+            "../a",
+            "saves/../../a",
+            "/a",
+            "C:/a",
+            "saves\\a",
+            "saves//a",
+            "saves/a. ",
+            "saves/NUL.txt",
+            "saves/com1",
+            "",
+        ] {
             assert!(!safe(n), "{n:?}");
             assert!(unpack(&pack(&[entry(n, b"x")]).unwrap()).is_err(), "{n:?}");
         }
-        for n in ["saves/", "saves/Player~333dc56d/v138/0", "saves/manifest", "revive-saves.txt"] {
+        for n in [
+            "saves/",
+            "saves/Player~333dc56d/v138/0",
+            "saves/manifest",
+            "revive-saves.txt",
+        ] {
             assert!(safe(n), "{n:?}");
         }
         // The same file twice, by Windows' rules.
